@@ -1137,7 +1137,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
       <div className="player-layout">
         <div className="player-main">
           {driveVideo ? (
-            <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} onProgressSaved={() => { void refresh(); void driveVideosQ.refetch(); }} />
+            <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} lessonTitle={lesson?.title} onProgressSaved={() => { void refresh(); void driveVideosQ.refetch(); }} />
           ) : video ? (
             <Video
               key={video.id}
@@ -1465,7 +1465,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                               <div className="inline" key={m.id} style={{ justifyContent: 'space-between' }}>
                                 <span className="inline" style={{ fontSize: '.84rem' }}>
                                   {m.mime === 'video/mp4' ? <Film size={14} /> : m.mime === 'text/vtt' ? <Subtitles size={14} /> : <FileText size={14} />}
-                                  {m.name}
+                                  {m.mime === 'video/mp4' ? 'Lesson video' : m.name}
                                 </span>
                                 <span className="media-chip">{m.mime === 'video/mp4' ? 'MP4' : m.mime === 'text/vtt' ? 'VTT' : 'PDF'}</span>
                               </div>

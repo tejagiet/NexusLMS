@@ -334,10 +334,11 @@ export function GoogleDriveVideoUploader({
 
   function enqueueFiles(files: FileList | null) {
     if (!files?.length || !lessonId) return;
+    const lessonTitle = lessons.find(l => l.id === lessonId)?.title || 'Lesson video';
     const items: UploadQueueItem[] = Array.from(files).map(file => ({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       file,
-      title: title.trim() || file.name.replace(/\.[^/.]+$/, ''),
+      title: title.trim() || lessonTitle,
       description: description.trim(),
       lessonId,
       uploadedBytes: 0,
@@ -372,14 +373,14 @@ export function GoogleDriveVideoUploader({
           </select>
         </label>
         <label>
-          Video title (optional for multi-upload)
-          <input value={title} onChange={e => setTitle(e.target.value)} placeholder="Defaults to file name" />
+          Video title (optional)
+          <input value={title} onChange={e => setTitle(e.target.value)} placeholder="Defaults to selected lesson title" />
         </label>
         <label>
           Replace existing video (optional)
           <select value={replaceVideoId} onChange={e => setReplaceVideoId(e.target.value)}>
             <option value="">New video</option>
-            {(videosQ.data ?? []).map(v => <option key={v.id} value={v.id}>{v.title} ({v.fileName})</option>)}
+            {(videosQ.data ?? []).map(v => <option key={v.id} value={v.id}>{v.title}</option>)}
           </select>
         </label>
       </div>
@@ -452,9 +453,9 @@ export function GoogleDriveVideoUploader({
           {videosQ.data!.map(v => (
             <div key={v.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div>
-                <strong>{v.title}</strong>
+                <strong>{lessons.find(l => l.id === v.lessonId)?.title || 'Lesson video'}</strong>
                 <small className="muted" style={{ display: 'block' }}>
-                  {v.fileName} · {fmtBytes(v.fileSize)} · Upload: {v.uploadStatus} · Visibility: {v.publicationStatus}
+                  {fmtBytes(v.fileSize)} · Upload: {v.uploadStatus} · Visibility: {v.publicationStatus}
                 </small>
               </div>
               <div className="inline">
@@ -484,9 +485,11 @@ export function GoogleDriveVideoUploader({
 
 export function GoogleDriveVideoPlayer({
   video,
+  lessonTitle,
   onProgressSaved
 }: {
   video: DriveVideoAsset;
+  lessonTitle?: string;
   onProgressSaved?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -530,7 +533,7 @@ export function GoogleDriveVideoPlayer({
     <div className="stack" style={{ gap: 8 }}>
       <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
         <div>
-          <strong className="inline"><Play size={15} /> {video.title}</strong>
+          {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
           {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
         </div>
         <div className="inline">
