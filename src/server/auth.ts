@@ -42,6 +42,23 @@ export function createStreamTicket(userId: string, sessionId: string, videoId: s
   });
 }
 
+export function createNotificationPollToken(userId: string, sessionId: string): string {
+  return jwt.sign({ sid: sessionId }, process.env.JWT_ACCESS_SECRET!, {
+    subject: userId,
+    issuer: 'nexus-lms',
+    audience: 'nexus-notif-poll',
+    expiresIn: '7d',
+    algorithm: 'HS256'
+  });
+}
+
+export async function authenticateNotificationPoll(db: Db, request: Request): Promise<Actor> {
+  const authorization = request.headers.authorization;
+  if (!authorization?.startsWith('Bearer ')) throw new UnauthorizedException();
+  const { sid, sub } = verifySessionToken(authorization.slice(7), 'nexus-notif-poll');
+  return resolveCachedSessionActor(db, sid, sub);
+}
+
 type CachedSession = { userId: string; actor: Actor; expiresAtMs: number; cachedUntil: number };
 const SESSION_CACHE_TTL_MS = 15_000;
 const SESSION_CACHE_MAX = 2000;
@@ -328,5 +345,12 @@ export class AuthController {
   @UseGuards(AuthGuard)
   me(@Req() request: AuthRequest) {
     return userFrom(request);
+  }
+
+  @Get('notification-token')
+  @UseGuards(AuthGuard)
+  notificationToken(@Req() request: AuthRequest) {
+    const actor = userFrom(request);
+    return { token: createNotificationPollToken(actor.id, request.sessionId!), userId: actor.id };
   }
 }

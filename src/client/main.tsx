@@ -22,6 +22,8 @@ import {
   sendMobileNotification,
   setActiveRole,
   syncDrawerState,
+  syncNativeNotificationSession,
+  syncNativeSeenNotifications,
   syncNativeStatusBar,
   updateMobileSettings
 } from './api';
@@ -350,8 +352,10 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
   useEffect(() => {
     if (!isNativeApp()) return;
     requestMobileNotificationPermission();
+    void syncNativeNotificationSession(user.id);
     (window as { __nexusOnPermissionResult?: (granted: boolean) => void }).__nexusOnPermissionResult = () => {
       setNotifPermTick(t => t + 1);
+      void syncNativeNotificationSession(user.id);
     };
     return () => {
       delete (window as { __nexusOnPermissionResult?: (granted: boolean) => void }).__nexusOnPermissionResult;
@@ -386,7 +390,9 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       }
     }
     if (nextSeen.length !== seen.size) {
-      localStorage.setItem(storageKey, JSON.stringify(nextSeen.slice(-150)));
+      const sliced = nextSeen.slice(-150);
+      localStorage.setItem(storageKey, JSON.stringify(sliced));
+      syncNativeSeenNotifications(sliced);
     }
   }, [user.id, notificationsQuery.data, notifPermTick]);
   const student = role === 'STUDENT';

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
 import { Body, Controller, ForbiddenException, Get, Inject, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
-import { AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
+import { authenticateNotificationPoll, AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
 import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
 import { queryMonitoringRows } from './learning';
 import type { Role } from './types';
@@ -839,6 +839,26 @@ export class OperationsController {
         : 0;
       return { ...inserted, dispatchedCount };
     });
+  }
+
+  @Get('notifications/device-feed')
+  async deviceNotificationFeed(@Req() req: AuthRequest) {
+    const actor = await authenticateNotificationPoll(this.db, req);
+    return this.db.queryAll<{
+      id: string;
+      kind: string;
+      title: string;
+      message: string;
+      link: string;
+      createdAt: Date;
+    }>(
+      `SELECT "id", "kind", "title", "message", "link", "created_at" AS "createdAt"
+       FROM "notifications"
+       WHERE "user_id" = $1 AND "read_at" IS NULL
+       ORDER BY "created_at" DESC
+       LIMIT 25`,
+      [actor.id]
+    );
   }
 
   @UseGuards(AuthGuard)

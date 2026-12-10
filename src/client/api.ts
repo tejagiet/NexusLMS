@@ -29,6 +29,9 @@ type NexusDeviceApi = {
   exitApp?: () => void;
   requestNotificationPermission?: () => boolean;
   showNotification?: (title: string, body: string) => boolean;
+  syncNotificationSession?: (userId: string, token: string, apiBase: string, seenIdsJson: string) => void;
+  markNotificationsSeen?: (idsJson: string) => void;
+  clearNotificationSession?: () => void;
 };
 
 function nexusBridge(): NexusDeviceApi | undefined {
@@ -102,6 +105,31 @@ export function sendMobileNotification(title: string, body: string): boolean {
   } catch {
     return false;
   }
+}
+
+export async function syncNativeNotificationSession(userId: string) {
+  if (!isNativeApp()) return;
+  try {
+    const res = await api<{ token: string; userId: string }>('/auth/notification-token');
+    const seenJson = typeof localStorage !== 'undefined'
+      ? (localStorage.getItem(`nexus_seen_notifs_${userId}`) || '[]')
+      : '[]';
+    nexusBridge()?.syncNotificationSession?.(userId, res.token, getApiOrigin(), seenJson);
+  } catch {}
+}
+
+export function syncNativeSeenNotifications(ids: string[]) {
+  if (!isNativeApp()) return;
+  try {
+    nexusBridge()?.markNotificationsSeen?.(JSON.stringify(ids.slice(-150)));
+  } catch {}
+}
+
+export function clearNativeNotificationSession() {
+  if (!isNativeApp()) return;
+  try {
+    nexusBridge()?.clearNotificationSession?.();
+  } catch {}
 }
 
 export function isNativeApp(): boolean {
@@ -232,6 +260,7 @@ export async function login(identifier: string, password: string) {
   return session.user;
 }
 export async function logout() {
+  clearNativeNotificationSession();
   await api('/auth/logout', 'POST');
   token = '';
   activeRole = '';

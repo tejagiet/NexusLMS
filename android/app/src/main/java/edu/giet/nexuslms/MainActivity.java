@@ -2,9 +2,6 @@ package edu.giet.nexuslms;
 
 import android.Manifest;
 import android.app.AlertDialog;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -21,16 +18,12 @@ import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
-import androidx.core.app.NotificationCompat;
-import androidx.core.app.NotificationManagerCompat;
-import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
 
-    private static final String PREFS = "nexus_mobile_prefs";
-    private static final String CHANNEL_ID = "nexus_academic_v2";
+    private static final String PREFS = NotificationHelper.PREFS;
     private static final String DEFAULT_BACK_ACTION = "double_back";
     private static final String DEFAULT_EXIT_MODE = "close";
     private static final int PREF_VERSION = 3;
@@ -57,7 +50,8 @@ public class MainActivity extends BridgeActivity {
                 .apply();
         }
 
-        createNotificationChannel();
+        NotificationHelper.ensureChannel(this);
+        NotificationHelper.scheduleIfAuthenticated(this);
         applyKeepScreenAwake(prefs().getBoolean("keepScreenAwake", true));
         applyTextScale(prefs().getInt("textScale", 100));
         maybeRequestNotificationPermission();
@@ -169,18 +163,10 @@ public class MainActivity extends BridgeActivity {
         performExitOrMinimize();
     }
 
-    private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                CHANNEL_ID,
-                "Academic & Verification Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            );
-            channel.setDescription("Academic notices, urgent alerts, physical notebook updates, and results");
-            channel.enableVibration(true);
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) manager.createNotificationChannel(channel);
-        }
+    @Override
+    public void onStop() {
+        super.onStop();
+        NotificationHelper.scheduleIfAuthenticated(this);
     }
 
     private void applyKeepScreenAwake(boolean enabled) {
@@ -200,10 +186,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private boolean isNotificationsGranted() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return NotificationManagerCompat.from(this).areNotificationsEnabled();
-        }
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+        return NotificationHelper.isNotificationsGranted(this);
     }
 
     private void maybeRequestNotificationPermission() {
@@ -306,34 +289,22 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean showNotification(String title, String body) {
-            if (!isNotificationsGranted()) return false;
-            Intent intent = new Intent(MainActivity.this, MainActivity.class)
-                .setAction(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                .putExtra("openRoute", "/notices");
-            int reqCode = (int) (System.currentTimeMillis() & 0x7fffffff);
-            PendingIntent pendingIntent = PendingIntent.getActivity(
-                MainActivity.this,
-                reqCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-            );
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle(title != null ? title : "NEXUS LMS")
-                .setContentText(body != null ? body : "")
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(body != null ? body : ""))
-                .setContentIntent(pendingIntent)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH);
-            try {
-                NotificationManagerCompat.from(MainActivity.this).notify(reqCode, builder.build());
-                return true;
-            } catch (SecurityException ignored) {
-                return false;
-            }
+            return NotificationHelper.postNotification(MainActivity.this, null, title, body);
+        }
+
+        @JavascriptInterface
+        public void syncNotificationSession(String userId, String token, String apiBase, String seenIdsJson) {
+            NotificationHelper.saveSession(MainActivity.this, userId, token, apiBase, seenIdsJson);
+        }
+
+        @JavascriptInterface
+        public void markNotificationsSeen(String seenIdsJson) {
+            NotificationHelper.mergeSeenIdsJson(MainActivity.this, seenIdsJson);
+        }
+
+        @JavascriptInterface
+        public void clearNotificationSession() {
+            NotificationHelper.clearSession(MainActivity.this);
         }
     }
 

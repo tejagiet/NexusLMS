@@ -247,6 +247,10 @@ test('course publication, private media, enrollment, physical notes verification
       .expect(201);
     const hodUrgent = await auth(api.get('/api/notifications'), hod).expect(200);
     assert.ok(hodUrgent.body.some((n: { kind: string; title: string }) => n.kind === 'URGENT_ALERT' && n.title === 'Faculty Academic Review Meeting'));
+    const hodPollTok = await auth(api.get('/api/auth/notification-token'), hod).expect(200);
+    const hodDeviceFeed = await api.get('/api/notifications/device-feed').set('Authorization', 'Bearer ' + hodPollTok.body.token).expect(200);
+    assert.ok(hodDeviceFeed.body.some((n: { title: string }) => n.title === 'Faculty Academic Review Meeting'));
+    await auth(api.get('/api/notifications/device-feed'), hod).expect(401);
     const studentUrgentCheck = await auth(api.get('/api/notifications'), student).expect(200);
     assert.ok(!studentUrgentCheck.body.some((n: { title: string }) => n.title === 'Faculty Academic Review Meeting'));
     await auth(api.post('/api/notifications/read-all'), student).expect(201);
@@ -269,9 +273,12 @@ test('course publication, private media, enrollment, physical notes verification
     await auth(api.get('/api/auth/me'), student).expect(401);
     const relogin = await api.post('/api/auth/login').send({ identifier: 'student@test.invalid', password: '12345678' }).expect(201);
     const refreshed = await api.post('/api/auth/refresh').set('Cookie', String(relogin.headers['set-cookie'][0]).split(';')[0]).expect(201);
+    const pollTok = await api.get('/api/auth/notification-token').set('Authorization', 'Bearer ' + refreshed.body.token).expect(200);
+    await api.get('/api/notifications/device-feed').set('Authorization', 'Bearer ' + pollTok.body.token).expect(200);
     await api.post('/api/auth/refresh').set('Cookie', String(relogin.headers['set-cookie'][0]).split(';')[0]).expect(401);
     await api.post('/api/auth/logout').set('Cookie', String(refreshed.headers['set-cookie'][0]).split(';')[0]).expect(201);
     await api.get('/api/auth/me').set('Authorization', 'Bearer ' + refreshed.body.token).expect(401);
+    await api.get('/api/notifications/device-feed').set('Authorization', 'Bearer ' + pollTok.body.token).expect(401);
   } finally {
     await app.close();
     await server.stop();
