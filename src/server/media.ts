@@ -128,11 +128,19 @@ export class MediaController {
   async complete(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
-    const { id } = input(z.object({ id: identifier }), body);
+    const { id, duration } = input(z.object({ id: identifier, duration: z.number().min(1).max(86400).optional() }), body);
     const media = await this.db.queryOne<MediaRow>(`SELECT * FROM "Media" WHERE "id" = $1`, [id]);
     if (!media) throw new ForbiddenException();
     await courseAccess(this.db, actor, media.courseId);
-    if (media.state === 'READY') return { id };
+    const syncLessonDuration = async () => {
+      if (media.lessonId && duration && Number.isFinite(duration)) {
+        await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [media.lessonId, Math.min(86400, Math.max(1, Math.round(duration)))]);
+      }
+    };
+    if (media.state === 'READY') {
+      await syncLessonDuration();
+      return { id };
+    }
     if (media.state !== 'PENDING' || new Date(media.expiresAt) <= new Date()) throw new ConflictException('Upload reservation expired');
     const size = await this.storage.provider(media.provider).size(media.key).catch(() => -1);
     if (size < 0 || BigInt(size) !== BigInt(media.bytes)) throw new BadRequestException('Uploaded size does not match the reservation');
@@ -141,6 +149,7 @@ export class MediaController {
       [id, new Date()]
     );
     if (!count) throw new ConflictException('Reservation changed');
+    await syncLessonDuration();
     return { id };
   }
 

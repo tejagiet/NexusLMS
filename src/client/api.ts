@@ -258,3 +258,27 @@ export function label(value?: string | null) {
   if (!value) return '—';
   return value.toLowerCase().replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
 }
+
+export function probeVideoDurationSeconds(file: File): Promise<number | undefined> {
+  if (typeof document === 'undefined' || (!file.type.startsWith('video/') && !/\.(mp4|webm|mov|mkv|m4v)$/i.test(file.name))) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const vid = document.createElement('video');
+    vid.preload = 'metadata';
+    const done = (val?: number) => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      vid.removeAttribute('src');
+      resolve(val);
+    };
+    const timer = setTimeout(() => done(undefined), 5000);
+    vid.onloadedmetadata = () => {
+      const sec = Number.isFinite(vid.duration) && vid.duration > 0 ? Math.min(86400, Math.max(1, Math.round(vid.duration))) : undefined;
+      done(sec);
+    };
+    vid.onerror = () => done(undefined);
+    vid.src = url;
+  });
+}

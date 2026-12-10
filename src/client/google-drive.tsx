@@ -4,7 +4,7 @@ import {
   Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, Film,
   HardDrive, Play, RefreshCw, RotateCcw, Trash2, Upload, X
 } from 'lucide-react';
-import { api, apiUploadChunk, resolveMediaUrl } from './api';
+import { api, apiUploadChunk, probeVideoDurationSeconds, resolveMediaUrl } from './api';
 import { Action, ErrorMessage, Loading } from './ui';
 
 type StorageStatusResponse = {
@@ -280,6 +280,7 @@ export function GoogleDriveVideoUploader({
         const st = await api<{ uploadedBytes: number }>(`/videos/upload/${videoId}/status`);
         offset = st.uploadedBytes || 0;
       } else {
+        const detectedDuration = await probeVideoDurationSeconds(item.file);
         const init = await api<{ videoId: string; chunkSize: number }>('/videos/upload/init', 'POST', {
           courseId,
           lessonId: item.lessonId,
@@ -288,6 +289,7 @@ export function GoogleDriveVideoUploader({
           fileName: item.file.name,
           fileSize: item.file.size,
           mimeType: item.file.type || 'video/mp4',
+          duration: detectedDuration,
           replaceVideoId: replaceVideoId || undefined
         });
         videoId = init.videoId;
@@ -573,9 +575,13 @@ export function GoogleDriveVideoPlayer({
             const el = e.currentTarget;
             el.playbackRate = speed;
             setStreamError('');
+            const actualDuration = Number.isFinite(el.duration) && el.duration >= 1 ? Math.round(el.duration) : 0;
             if (!restored.current && video.playbackPosition && video.playbackPosition > 0 && Number.isFinite(el.duration)) {
               restored.current = true;
               el.currentTime = Math.min(video.playbackPosition, Math.max(0, el.duration - 2));
+            }
+            if (actualDuration > 0 && actualDuration !== Math.round(video.duration ?? 0)) {
+              void saveProgress(el.currentTime || 0, actualDuration, true);
             }
           }}
           onTimeUpdate={e => {

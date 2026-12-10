@@ -481,7 +481,7 @@ export class CoursesController {
   async lesson(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
-    const data = input(z.object({ title: z.string().trim().min(1).max(160), unit: z.string().trim().min(1).max(120), chapter: z.string().trim().min(1).max(120), position: z.number().int().positive(), duration: z.number().int().min(1).max(86400) }), body);
+    const data = input(z.object({ title: z.string().trim().min(1).max(160), unit: z.string().trim().min(1).max(120), chapter: z.string().trim().min(1).max(120), position: z.number().int().positive(), duration: z.number().int().min(1).max(86400).optional().default(60) }), body);
     return this.db.transaction(async tx => {
       const sc = scopeSql(actor, 'c', 2);
       const course = await tx.queryOne(`SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" IN ('DRAFT', 'PUBLISHED', 'ACTIVE')`, [id, ...sc.params]);

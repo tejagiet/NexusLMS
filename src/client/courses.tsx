@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { academicDate, academicDeadline, api, label, resolveMediaUrl } from './api';
+import { academicDate, academicDeadline, api, label, probeVideoDurationSeconds, resolveMediaUrl } from './api';
 import { GoogleDriveVideoPlayer, GoogleDriveVideoUploader, type DriveVideoAsset } from './google-drive';
 import { CourseOperations } from './operations';
 import type { Course, CourseDetail, Lesson, Media, Student } from './types';
@@ -815,6 +815,7 @@ function UploadMedia({ courseId, lessonId, videoOnly, done }: { courseId: string
     try {
       const mime = file.type || (file.name.endsWith('.vtt') ? 'text/vtt' : '');
       if (videoOnly && mime !== 'video/mp4') throw new Error('Choose an MP4 video for this lesson');
+      const detectedDuration = mime.startsWith('video/') ? await probeVideoDurationSeconds(file) : undefined;
       const reservation = await api<{ id: string; url: string }>('/media/upload-url', 'POST', {
         courseId,
         lessonId,
@@ -833,7 +834,7 @@ function UploadMedia({ courseId, lessonId, videoOnly, done }: { courseId: string
         xhr.onabort = () => reject(new Error('Upload canceled'));
         xhr.send(file);
       });
-      await api('/media/complete-upload', 'POST', { id: reservation.id });
+      await api('/media/complete-upload', 'POST', { id: reservation.id, ...(detectedDuration ? { duration: detectedDuration } : {}) });
       await done();
       setComplete(true);
     } catch (failure) {
@@ -1136,7 +1137,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
       <div className="player-layout">
         <div className="player-main">
           {driveVideo ? (
-            <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} onProgressSaved={() => void refresh()} />
+            <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} onProgressSaved={() => { void refresh(); void driveVideosQ.refetch(); }} />
           ) : video ? (
             <Video
               key={video.id}
@@ -1400,7 +1401,6 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                           submit={async form => {
                             const topic = await api<{ id: string }>(root + '/lessons', 'POST', {
                               ...Object.fromEntries(form),
-                              duration: Number(form.get('duration')),
                               position: Math.max(0, ...course.lessons.map(item => item.position)) + 1
                             });
                             await refresh();
@@ -1412,7 +1412,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             <Field name="unit" title="Unit" />
                             <Field name="chapter" title="Chapter" />
                           </div>
-                          <Field name="duration" title="Video duration in seconds" type="number" min={1} />
+                          <small className="muted">Duration updates automatically from the uploaded video’s actual length.</small>
                         </Form>
                       </section>
                     )}
@@ -1428,8 +1428,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             await api(root + '/lessons/' + lesson.id, 'PATCH', {
                               title: String(form.get('title')),
                               unit: String(form.get('unit')),
-                              chapter: String(form.get('chapter')),
-                              duration: Number(form.get('duration'))
+                              chapter: String(form.get('chapter'))
                             });
                             await refresh();
                           }}
@@ -1439,7 +1438,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             <Field name="unit" title="Unit" defaultValue={lesson.unit} />
                             <Field name="chapter" title="Chapter" defaultValue={lesson.chapter} />
                           </div>
-                          <Field name="duration" title="Video duration in seconds" type="number" min={1} defaultValue={lesson.duration} />
+                          <small className="muted">Auto-detected duration: <strong>{formatDuration(lesson.duration)}</strong></small>
                         </Form>
                       </section>
                     )}

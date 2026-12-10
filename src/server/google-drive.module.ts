@@ -942,6 +942,10 @@ export class VideosController {
       throw new ServiceUnavailableException(`Failed to initiate Google Drive resumable upload (HTTP ${initRes.status})`);
     }
 
+    const detectedDuration = data.duration && Number.isFinite(data.duration) && data.duration >= 1
+      ? Math.min(86400, Math.round(data.duration))
+      : null;
+
     let videoId: string = randomUUID();
     if (data.replaceVideoId) {
       const existing = await this.db.queryOne<{ id: string; googleDriveFileId: string | null }>(
@@ -960,7 +964,7 @@ export class VideosController {
                "file_size" = $9, "mime_type" = $10, "duration" = $11, "upload_status" = 'UPLOADING',
                "uploaded_by" = $12, "updated_at" = NOW()
            WHERE "id" = $1`,
-          [videoId, account.id, subjectId, data.lessonId, folderId, data.title, data.description ?? null, data.fileName, String(data.fileSize), data.mimeType, data.duration ?? null, actor.id]
+          [videoId, account.id, subjectId, data.lessonId, folderId, data.title, data.description ?? null, data.fileName, String(data.fileSize), data.mimeType, detectedDuration, actor.id]
         );
       }
     }
@@ -973,8 +977,11 @@ export class VideosController {
            "title", "description", "file_name", "file_size", "mime_type", "duration",
            "upload_status", "publication_status", "uploaded_by"
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'UPLOADING', 'DRAFT', $13)`,
-        [videoId, account.id, data.courseId, subjectId, data.lessonId, folderId, data.title, data.description ?? null, data.fileName, String(data.fileSize), data.mimeType, data.duration ?? null, actor.id]
+        [videoId, account.id, data.courseId, subjectId, data.lessonId, folderId, data.title, data.description ?? null, data.fileName, String(data.fileSize), data.mimeType, detectedDuration, actor.id]
       );
+    }
+    if (detectedDuration) {
+      await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [data.lessonId, detectedDuration]);
     }
 
     const sessionId = randomUUID();
@@ -1334,9 +1341,13 @@ export class VideosController {
   async saveProgress(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
     const videoId = input(identifier, id);
-    const video = await this.db.queryOne<VideoAssetRow>(
-      `SELECT "id", "course_id" AS "courseId", "lesson_id" AS "lessonId", "duration", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus"
-       FROM "video_assets" WHERE "id" = $1`,
+    const video = await this.db.queryOne<VideoAssetRow & { lessonDuration: number | null }>(
+      `SELECT v."id", v."course_id" AS "courseId", v."lesson_id" AS "lessonId", v."duration",
+              v."upload_status" AS "uploadStatus", v."publication_status" AS "publicationStatus",
+              l."duration" AS "lessonDuration"
+       FROM "video_assets" v
+       LEFT JOIN "Lesson" l ON l."id" = v."lesson_id"
+       WHERE v."id" = $1`,
       [videoId]
     );
     if (!video) throw new NotFoundException('Video not found');
@@ -1349,7 +1360,19 @@ export class VideosController {
       completed: z.boolean().optional()
     }), body);
 
-    const effectiveDuration = data.duration && data.duration > 0 ? data.duration : (video.duration ?? 0);
+    const detectedDuration = data.duration && Number.isFinite(data.duration) && data.duration >= 1
+      ? Math.min(86400, Math.round(data.duration))
+      : null;
+    if (detectedDuration) {
+      if (video.duration !== detectedDuration) {
+        await this.db.execute(`UPDATE "video_assets" SET "duration" = $2, "updated_at" = NOW() WHERE "id" = $1`, [videoId, detectedDuration]);
+      }
+      if (video.lessonDuration !== detectedDuration) {
+        await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [video.lessonId, detectedDuration]);
+      }
+    }
+
+    const effectiveDuration = detectedDuration ?? (video.duration ?? 0);
     const pct = data.completed
       ? 100
       : effectiveDuration > 0
