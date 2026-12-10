@@ -116,6 +116,25 @@ test('course publication, private media, enrollment, physical notes verification
     const mediaUrl = new URL(playback.body.url);
     await api.get(mediaUrl.pathname + mediaUrl.search).set('Range', 'bytes=3-7').expect(206).expect('Content-Range', 'bytes 3-7/20');
 
+    // Allocate-all allocates course across all active students regardless of department
+    const otherDeptStudent = await login('cross-dept-student', 'STUDENT', true, 'CROSS-001');
+    const allocRes = await auth(api.post(electivePath + '/allocate-all'), hod).send({ collegeWide: true }).expect(201);
+    assert.equal(allocRes.body.collegeWide, true);
+    assert.ok(allocRes.body.totalEnrolled >= 4);
+    await auth(api.get(electivePath), otherDeptStudent).expect(200);
+    const allEligible = await auth(api.get(electivePath + '/eligible-students'), lecturer).expect(200);
+    assert.ok(allEligible.body.some((s: { id: string }) => s.id === otherDeptStudent.id));
+
+    // Publishing a course created with collegeWide: true automatically allocates all active students
+    const { body: autoAllCourse } = await auth(api.post('/api/courses'), lecturer).send({
+      title: 'College Wide Induction', description: 'For all students', category: 'MANDATORY',
+      branch: 'All', semester: 'Semester 3', subjectCode: 'ALL101', collegeWide: true
+    }).expect(201);
+    await auth(api.post('/api/courses/' + autoAllCourse.id + '/lessons'), lecturer).send(lessonData).expect(201);
+    await auth(api.post('/api/courses/' + autoAllCourse.id + '/lifecycle'), hod).send({ action: 'publish' }).expect(201);
+    await auth(api.get('/api/courses/' + autoAllCourse.id), otherDeptStudent).expect(200);
+    await auth(api.get('/api/courses/' + autoAllCourse.id), student).expect(200);
+
     const date = academicDate();
     const dailyData = {
       courseId: course.id, date, unit: 'Unit 1', topic: 'Introduction', objectives: 'Write handwritten notes',

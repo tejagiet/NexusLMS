@@ -11,12 +11,15 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -27,9 +30,10 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
 
     private static final String PREFS = "nexus_mobile_prefs";
-    private static final String CHANNEL_ID = "nexus_academic";
+    private static final String CHANNEL_ID = "nexus_academic_v2";
     private static final String DEFAULT_BACK_ACTION = "double_back";
-    private static final int PREF_VERSION = 2;
+    private static final String DEFAULT_EXIT_MODE = "close";
+    private static final int PREF_VERSION = 3;
     private static final int REQ_NOTIF = 1001;
 
     private volatile boolean drawerOpen = false;
@@ -48,12 +52,14 @@ public class MainActivity extends BridgeActivity {
         if (prefs().getInt("prefVersion", 0) < PREF_VERSION) {
             prefs().edit()
                 .putString("backAction", DEFAULT_BACK_ACTION)
+                .putString("exitMode", DEFAULT_EXIT_MODE)
                 .putInt("prefVersion", PREF_VERSION)
                 .apply();
         }
 
         createNotificationChannel();
         applyKeepScreenAwake(prefs().getBoolean("keepScreenAwake", true));
+        applyTextScale(prefs().getInt("textScale", 100));
         maybeRequestNotificationPermission();
 
         if (getBridge() != null && getBridge().getWebView() != null) {
@@ -65,6 +71,7 @@ public class MainActivity extends BridgeActivity {
             public void handleOnBackPressed() {
                 if (drawerOpen) {
                     drawerOpen = false;
+                    triggerHaptic();
                     runOnUiThread(() -> {
                         if (getBridge() != null && getBridge().getWebView() != null) {
                             getBridge().getWebView().evaluateJavascript("window.__nexusCloseDrawer && window.__nexusCloseDrawer()", null);
@@ -79,10 +86,12 @@ public class MainActivity extends BridgeActivity {
                         "(function(){try{return window.__nexusHandleBack ? window.__nexusHandleBack() : 'missing';}catch(e){return 'error';}})()",
                         result -> {
                             if ("\"handled\"".equals(result)) {
+                                triggerHaptic();
                                 return;
                             }
                             if ("\"missing\"".equals(result) || "\"error\"".equals(result)) {
                                 if (webView.canGoBack()) {
+                                    triggerHaptic();
                                     webView.goBack();
                                     return;
                                 }
@@ -98,11 +107,32 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private void triggerHaptic() {
+        if (!prefs().getBoolean("hapticFeedback", true)) return;
+        runOnUiThread(() -> {
+            View root = getWindow().getDecorView();
+            if (root != null) {
+                root.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            }
+        });
+    }
+
+    private void performExitOrMinimize() {
+        String exitMode = prefs().getString("exitMode", DEFAULT_EXIT_MODE);
+        if ("minimize".equals(exitMode)) {
+            moveTaskToBack(true);
+        } else {
+            finish();
+        }
+    }
+
     private void handleRootBack() {
         long now = System.currentTimeMillis();
         String sensitivity = prefs().getString("sensitivity", "standard");
-        long debounceMs = "relaxed".equals(sensitivity) ? 450L : ("responsive".equals(sensitivity) ? 100L : 250L);
+        long debounceMs = "relaxed".equals(sensitivity) ? 450L : ("responsive".equals(sensitivity) ? 80L : 250L);
         String backAction = prefs().getString("backAction", DEFAULT_BACK_ACTION);
+        String exitMode = prefs().getString("exitMode", DEFAULT_EXIT_MODE);
+        String verb = "minimize".equals(exitMode) ? "minimize" : "exit";
 
         if (!"double_back".equals(backAction) && now - lastRootHandledTime < debounceMs) {
             return;
@@ -110,29 +140,33 @@ public class MainActivity extends BridgeActivity {
         lastRootHandledTime = now;
 
         if ("confirm".equals(backAction)) {
+            triggerHaptic();
             new AlertDialog.Builder(MainActivity.this)
                 .setTitle("NEXUS LMS")
-                .setMessage("Minimize to background or close app?")
+                .setMessage("Stay in NEXUS LMS, minimize to background, or close app?")
                 .setPositiveButton("Minimize", (d, w) -> moveTaskToBack(true))
                 .setNeutralButton("Stay", null)
-                .setNegativeButton("Close app", (d, w) -> finish())
+                .setNegativeButton("Exit app", (d, w) -> finish())
                 .show();
             return;
         }
 
         if ("minimize".equals(backAction)) {
-            moveTaskToBack(true);
+            triggerHaptic();
+            performExitOrMinimize();
             return;
         }
 
-        long windowMs = "relaxed".equals(sensitivity) ? 2500L : ("responsive".equals(sensitivity) ? 1200L : 1800L);
+        long windowMs = "relaxed".equals(sensitivity) ? 2600L : ("responsive".equals(sensitivity) ? 1200L : 1800L);
         if (now - lastBackTime > windowMs) {
             lastBackTime = now;
-            Toast.makeText(MainActivity.this, "Swipe back again to minimize NEXUS LMS", Toast.LENGTH_SHORT).show();
+            triggerHaptic();
+            Toast.makeText(MainActivity.this, "Swipe back again to " + verb + " NEXUS LMS", Toast.LENGTH_SHORT).show();
             return;
         }
         lastBackTime = 0L;
-        moveTaskToBack(true);
+        triggerHaptic();
+        performExitOrMinimize();
     }
 
     private void createNotificationChannel() {
@@ -140,9 +174,10 @@ public class MainActivity extends BridgeActivity {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
                 "Academic & Verification Alerts",
-                NotificationManager.IMPORTANCE_DEFAULT
+                NotificationManager.IMPORTANCE_HIGH
             );
-            channel.setDescription("Physical notebook updates, announcements, and academic reminders");
+            channel.setDescription("Academic notices, urgent alerts, physical notebook updates, and results");
+            channel.enableVibration(true);
             NotificationManager manager = getSystemService(NotificationManager.class);
             if (manager != null) manager.createNotificationChannel(channel);
         }
@@ -152,6 +187,15 @@ public class MainActivity extends BridgeActivity {
         runOnUiThread(() -> {
             if (enabled) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+    }
+
+    private void applyTextScale(int scale) {
+        int safeScale = Math.max(85, Math.min(130, scale));
+        runOnUiThread(() -> {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().getSettings().setTextZoom(safeScale);
+            }
         });
     }
 
@@ -171,14 +215,29 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF && getBridge() != null && getBridge().getWebView() != null) {
+            boolean granted = isNotificationsGranted();
+            runOnUiThread(() -> getBridge().getWebView().evaluateJavascript(
+                "window.__nexusOnPermissionResult && window.__nexusOnPermissionResult(" + granted + ")",
+                null
+            ));
+        }
+    }
+
     public class NexusDeviceBridge {
         @JavascriptInterface
         public String getSettings() {
             try {
                 JSONObject json = new JSONObject();
                 json.put("backAction", prefs().getString("backAction", DEFAULT_BACK_ACTION));
+                json.put("exitMode", prefs().getString("exitMode", DEFAULT_EXIT_MODE));
                 json.put("sensitivity", prefs().getString("sensitivity", "standard"));
                 json.put("keepScreenAwake", prefs().getBoolean("keepScreenAwake", true));
+                json.put("hapticFeedback", prefs().getBoolean("hapticFeedback", true));
+                json.put("textScale", prefs().getInt("textScale", 100));
                 json.put("notificationsGranted", isNotificationsGranted());
                 json.put("sdkInt", Build.VERSION.SDK_INT);
                 return json.toString();
@@ -188,15 +247,21 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void updateSettings(String backAction, String sensitivity, boolean keepScreenAwake) {
+        public void updateSettings(String backAction, String sensitivity, boolean keepScreenAwake, String exitMode, boolean hapticFeedback, int textScale) {
             String safeBack = ("minimize".equals(backAction) || "confirm".equals(backAction)) ? backAction : "double_back";
             String safeSens = ("relaxed".equals(sensitivity) || "responsive".equals(sensitivity)) ? sensitivity : "standard";
+            String safeExit = "minimize".equals(exitMode) ? "minimize" : "close";
+            int safeScale = Math.max(85, Math.min(130, textScale > 0 ? textScale : 100));
             prefs().edit()
                 .putString("backAction", safeBack)
                 .putString("sensitivity", safeSens)
+                .putString("exitMode", safeExit)
                 .putBoolean("keepScreenAwake", keepScreenAwake)
+                .putBoolean("hapticFeedback", hapticFeedback)
+                .putInt("textScale", safeScale)
                 .apply();
             applyKeepScreenAwake(keepScreenAwake);
+            applyTextScale(safeScale);
         }
 
         @JavascriptInterface
@@ -207,6 +272,11 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void minimizeApp() {
             runOnUiThread(() -> moveTaskToBack(true));
+        }
+
+        @JavascriptInterface
+        public void exitApp() {
+            runOnUiThread(() -> finish());
         }
 
         @JavascriptInterface
@@ -235,8 +305,8 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void showNotification(String title, String body) {
-            if (!isNotificationsGranted()) return;
+        public boolean showNotification(String title, String body) {
+            if (!isNotificationsGranted()) return false;
             Intent intent = new Intent(MainActivity.this, MainActivity.class)
                 .setAction(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -249,18 +319,21 @@ public class MainActivity extends BridgeActivity {
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
-            boolean urgent = title != null && title.startsWith("Urgent");
             NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(title != null ? title : "NEXUS LMS")
                 .setContentText(body != null ? body : "")
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body != null ? body : ""))
                 .setContentIntent(pendingIntent)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setAutoCancel(true)
-                .setPriority(urgent ? NotificationCompat.PRIORITY_HIGH : NotificationCompat.PRIORITY_DEFAULT);
+                .setPriority(NotificationCompat.PRIORITY_HIGH);
             try {
                 NotificationManagerCompat.from(MainActivity.this).notify(reqCode, builder.build());
-            } catch (SecurityException ignored) {}
+                return true;
+            } catch (SecurityException ignored) {
+                return false;
+            }
         }
     }
 

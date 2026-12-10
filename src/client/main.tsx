@@ -2,11 +2,12 @@ import { Component, lazy, type ReactNode, StrictMode, Suspense, useEffect, useRe
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { Activity, ArrowRight, Award, BarChart3, Bell, BookOpen, Building2, CalendarDays, ChevronRight, ClipboardCheck, GraduationCap, Layers, LayoutDashboard, LogOut, Menu, Moon, Plus, Scale, Search, Settings, Sun, Trophy, UserCircle, Users, X } from 'lucide-react';
+import { Activity, ArrowRight, Award, BarChart3, Bell, BookOpen, Building2, CalendarDays, CheckCircle2, ChevronRight, ClipboardCheck, Download, GraduationCap, Layers, LayoutDashboard, Lock, LogOut, Menu, Moon, Plus, Scale, Search, Settings, ShieldCheck, Smartphone, Sun, Trophy, UserCircle, Users, X } from 'lucide-react';
 import { useAcademicContext } from './academic-context';
 import {
   academicDate,
   api,
+  exitMobileApp,
   getMobileSettings,
   getServerBaseUrl,
   isNativeApp,
@@ -15,6 +16,7 @@ import {
   logout,
   minimizeMobileApp,
   type MobileBackAction,
+  type MobileExitMode,
   type MobileSensitivity,
   requestMobileNotificationPermission,
   restore,
@@ -66,18 +68,81 @@ const portal: Record<string, string> = { STUDENT: 'Student', LECTURER: 'Lecturer
 
 function Brand() { return <div className="brand"><span className="brand-mark"><GraduationCap size={24}/></span><div><strong>NEXUS<span> LMS</span></strong><small>Academic workspace</small></div></div>; }
 
+function DownloadApkPage() {
+  useEffect(() => { syncNativeStatusBar('LIGHT'); }, []);
+  return (
+    <main className="content" style={{ maxWidth: 880, margin: '0 auto' }}>
+      <div className="section-head" style={{ marginBottom: 16 }}>
+        <PageTitle
+          tag="Mobile Application"
+          title="Download NEXUS LMS for Android (.apk)"
+          description="Install the official Android app configured for https://lms.gietpoly.in with real-time notifications, gesture controls, and Google Drive video streaming."
+        />
+        <Link className="secondary" to="/login">
+          Open Portal <ArrowRight size={16} />
+        </Link>
+      </div>
+
+      <section className="hero" style={{ marginBottom: 18 }}>
+        <div>
+          <span className="eyebrow">Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <h2>NEXUS LMS Mobile App</h2>
+          <p>
+            Direct mobile portal connecting to <strong>https://lms.gietpoly.in</strong> right after sign-in—with push academic alerts,
+            physical notebook verification tracking, and customizable swipe sensitivity.
+          </p>
+          <a className="hero-button" href="/downloads/NEXUS-LMS.apk" download="NEXUS-LMS.apk">
+            <Download size={18} /> Download NEXUS-LMS.apk
+          </a>
+        </div>
+        <div className="hero-art"><i /><i /><i /><Smartphone size={82} strokeWidth={1.1} /></div>
+      </section>
+
+      <div className="split">
+        <section className="panel stack">
+          <h3><CheckCircle2 size={17} /> Included mobile features</h3>
+          <ul className="list">
+            <li><ShieldCheck size={16} /> Direct sign-in to <strong>https://lms.gietpoly.in</strong> portal &amp; video servers</li>
+            <li><Bell size={16} /> High-priority heads-up push alerts for academic notices &amp; verification</li>
+            <li><Settings size={16} /> Swipe double-to-exit / minimize guard, edge sensitivity, haptics &amp; text scale</li>
+            <li><Lock size={16} /> Fixed locked bottom navigation bar &amp; persistent keep-screen-awake option</li>
+          </ul>
+        </section>
+        <section className="panel stack">
+          <h3>How to install on Android</h3>
+          <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 8, color: 'var(--muted)' }}>
+            <li>Tap <strong>Download NEXUS-LMS.apk</strong> above to save the installer to your phone.</li>
+            <li>Open the downloaded <code>NEXUS-LMS.apk</code> and allow installs from your browser if prompted.</li>
+            <li>Sign in with your PIN, Employee ID, or Email and tap <strong>Allow</strong> on Notifications.</li>
+          </ol>
+        </section>
+      </div>
+    </main>
+  );
+}
+
 function MobileBehaviourSettings() {
   const [settings, setSettings] = useState(() => getMobileSettings());
   const [saved, setSaved] = useState(false);
   if (!isNativeApp()) return null;
 
-  const save = (patch: Partial<{ backAction: MobileBackAction; sensitivity: MobileSensitivity; keepScreenAwake: boolean }>) => {
+  const save = (patch: Partial<{
+    backAction: MobileBackAction;
+    exitMode: MobileExitMode;
+    sensitivity: MobileSensitivity;
+    keepScreenAwake: boolean;
+    hapticFeedback: boolean;
+    textScale: number;
+  }>) => {
     const next = { ...settings, ...patch };
     setSettings(next);
     updateMobileSettings({
       backAction: next.backAction,
+      exitMode: next.exitMode,
       sensitivity: next.sensitivity,
-      keepScreenAwake: next.keepScreenAwake
+      keepScreenAwake: next.keepScreenAwake,
+      hapticFeedback: next.hapticFeedback,
+      textScale: next.textScale
     });
     setSaved(true);
   };
@@ -87,7 +152,7 @@ function MobileBehaviourSettings() {
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <div>
           <h3>App Controls, Sensitivity &amp; Notifications</h3>
-          <small className="muted">Configure back gesture protection, minimize behavior, screen wake, and device alerts.</small>
+          <small className="muted">Configure double-swipe to exit/minimize, gesture sensitivity, text zoom, haptics, screen wake, and alerts.</small>
         </div>
         <span className="pill">{settings.notificationsGranted ? 'Notifications Allowed' : 'Notifications Off'}</span>
       </div>
@@ -95,23 +160,45 @@ function MobileBehaviourSettings() {
         <label>
           Back gesture at home screen
           <select value={settings.backAction} onChange={e => save({ backAction: e.target.value as MobileBackAction })}>
-            <option value="double_back">Double-swipe back to minimize (Recommended)</option>
-            <option value="confirm">Ask before closing or minimizing</option>
-            <option value="minimize">Minimize immediately on Home screen</option>
+            <option value="double_back">Double-swipe back to exit / minimize (Recommended)</option>
+            <option value="confirm">Ask before exiting or minimizing</option>
+            <option value="minimize">Single-swipe action on Home screen</option>
           </select>
         </label>
         <label>
-          Back swipe sensitivity
+          Exit behavior when triggered
+          <select value={settings.exitMode} onChange={e => save({ exitMode: e.target.value as MobileExitMode })}>
+            <option value="close">Exit / close app</option>
+            <option value="minimize">Minimize to background</option>
+          </select>
+        </label>
+      </div>
+      <div className="form-row">
+        <label>
+          Back swipe sensitivity &amp; double-tap speed
           <select value={settings.sensitivity} onChange={e => save({ sensitivity: e.target.value as MobileSensitivity })}>
-            <option value="relaxed">Relaxed (Anti-accidental edge guard)</option>
-            <option value="standard">Standard (Balanced)</option>
-            <option value="responsive">Responsive (Immediate)</option>
+            <option value="relaxed">Relaxed (450ms edge guard · 2.6s double-swipe window)</option>
+            <option value="standard">Standard (Balanced · 1.8s window)</option>
+            <option value="responsive">Responsive (Immediate · 1.2s window)</option>
+          </select>
+        </label>
+        <label>
+          Display text size (%)
+          <select value={String(settings.textScale)} onChange={e => save({ textScale: Number(e.target.value) })}>
+            <option value="90">Compact (90%)</option>
+            <option value="100">Standard (100%)</option>
+            <option value="110">Large (110%)</option>
+            <option value="120">Extra Large (120%)</option>
           </select>
         </label>
       </div>
       <label className="check">
         <input type="checkbox" checked={settings.keepScreenAwake} onChange={e => save({ keepScreenAwake: e.target.checked })} />
         Keep screen awake during courses &amp; lectures
+      </label>
+      <label className="check">
+        <input type="checkbox" checked={settings.hapticFeedback} onChange={e => save({ hapticFeedback: e.target.checked })} />
+        Haptic vibration feedback on back gesture &amp; drawer navigation
       </label>
       <div className="inline" style={{ flexWrap: 'wrap' }}>
         {!settings.notificationsGranted ? (
@@ -129,13 +216,16 @@ function MobileBehaviourSettings() {
           <button
             type="button"
             className="secondary"
-            onClick={() => sendMobileNotification('NEXUS LMS', 'Device notifications are active for updates and verification alerts.')}
+            onClick={() => sendMobileNotification('NEXUS LMS', 'Device notifications are active for updates, academic notices, and verification alerts.')}
           >
             Test Notification
           </button>
         )}
         <button type="button" className="secondary" onClick={() => minimizeMobileApp()}>
           Minimize App
+        </button>
+        <button type="button" className="secondary" onClick={() => exitMobileApp()}>
+          Exit App
         </button>
       </div>
       {saved && <small className="success">Mobile control settings updated.</small>}
@@ -149,16 +239,17 @@ function MobileServerConfig({ onSaved }: { onSaved?: () => void }) {
   if (!isNativeApp()) return null;
   return (
     <details className="mobile-server-box">
-      <summary>Direct API &amp; Video Server ({url})</summary>
+      <summary>Connected Portal &amp; API Server ({url})</summary>
       <div className="stack" style={{ marginTop: 10 }}>
         <label>
           Server URL (API, Database &amp; Video Host)
-          <input value={url} onChange={e => { setUrl(e.target.value); setSaved(false); }} placeholder="http://192.168.137.1:3001" />
+          <input value={url} onChange={e => { setUrl(e.target.value); setSaved(false); }} placeholder="https://lms.gietpoly.in" />
         </label>
         <div className="inline" style={{ flexWrap: 'wrap' }}>
           <button type="button" className="primary" onClick={() => { setServerBaseUrl(url); setSaved(true); onSaved?.(); }}>Save server</button>
-          <button type="button" className="secondary" onClick={() => { const next = 'http://192.168.137.1:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Hotspot (192.168.137.1)</button>
+          <button type="button" className="secondary" onClick={() => { const next = 'https://lms.gietpoly.in'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Cloud (lms.gietpoly.in)</button>
           <button type="button" className="secondary" onClick={() => { const next = 'http://192.168.1.33:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Home Wi-Fi (192.168.1.33)</button>
+          <button type="button" className="secondary" onClick={() => { const next = 'http://192.168.137.1:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Hotspot (192.168.137.1)</button>
           <button type="button" className="secondary" onClick={() => { const next = 'http://127.0.0.1:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>ADB Reverse (127.0.0.1)</button>
         </div>
         {saved && <small className="success">Server endpoint saved. Sign in or reload to connect.</small>}
@@ -174,6 +265,11 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
       <Form reset={false} text="Sign in" submit={async data => { onLogin(await login(String(data.get('identifier')), String(data.get('password')))); }}>
         <Field name="identifier" title="Email, student PIN or employee ID"/><Field name="password" title="Password" type="password"/>
       </Form>
+      {!isNativeApp() && (
+        <div style={{ marginTop: 14 }}>
+          <Link className="text-link" to="/download-apk"><Smartphone size={15}/> Download NEXUS Android App (.apk)</Link>
+        </div>
+      )}
       <MobileServerConfig />
     </div></main>;
 }
@@ -274,13 +370,20 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
   const notificationsQuery = useQuery({
     queryKey: ['my-notifications', user.id],
     queryFn: () => api<{ id: string; kind: string; title: string; message: string; readAt: string | null }[]>('/notifications'),
-    refetchInterval: 12_000
+    refetchInterval: 8_000
   });
   const unreadNotifCount = (notificationsQuery.data ?? []).filter(item => !item.readAt).length;
+  const [notifPermTick, setNotifPermTick] = useState(0);
 
   useEffect(() => {
     if (!isNativeApp()) return;
     requestMobileNotificationPermission();
+    (window as { __nexusOnPermissionResult?: (granted: boolean) => void }).__nexusOnPermissionResult = () => {
+      setNotifPermTick(t => t + 1);
+    };
+    return () => {
+      delete (window as { __nexusOnPermissionResult?: (granted: boolean) => void }).__nexusOnPermissionResult;
+    };
   }, [user.id]);
 
   useEffect(() => {
@@ -304,14 +407,16 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
     const nextSeen = [...seen];
     for (const item of notificationsQuery.data) {
       if (!item.readAt && !seen.has(item.id)) {
-        sendMobileNotification(`${label(item.kind)}: ${item.title}`, item.message);
-        nextSeen.push(item.id);
+        const posted = sendMobileNotification(`${label(item.kind)}: ${item.title}`, item.message);
+        if (posted) {
+          nextSeen.push(item.id);
+        }
       }
     }
     if (nextSeen.length !== seen.size) {
       localStorage.setItem(storageKey, JSON.stringify(nextSeen.slice(-150)));
     }
-  }, [user.id, notificationsQuery.data]);
+  }, [user.id, notificationsQuery.data, notifPermTick]);
   const student = role === 'STUDENT';
   const execRole = ['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL', 'HOD'].includes(role);
   const facultyRole = ['ADMIN', 'LECTURER', 'HOD', 'PRINCIPAL', 'VICE_PRINCIPAL'].includes(role);
@@ -341,6 +446,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
     { to: '/notices', name: student ? 'Notifications' : 'Academic notices', icon: Bell },
     ...(role === 'ADMIN' ? [{ to: '/admin', name: 'Administration', icon: Settings }] : []),
     ...(facultyRole ? [{ to: '/students', name: 'Students', icon: UserCircle }, { to: '/students/analytics', name: 'Student analytics', icon: Activity }] : []),
+    ...(!isNativeApp() ? [{ to: '/download-apk', name: 'Download Android APK', icon: Smartphone }] : []),
     { to: '/profile', name: 'Profile', icon: UserCircle }
   ];
   const mobileTabs = student
@@ -412,6 +518,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       }}><Field name="currentPassword" title="Current password" type="password"/><Field name="newPassword" title="New password" type="password"/><Field name="confirmation" title="Confirm new password" type="password"/></Form></section>
       <MobileBehaviourSettings />
       <MobileServerConfig onSaved={() => { void client.invalidateQueries(); }} /></div></>}/>
+      {!isNativeApp() && <Route path="/download-apk" element={<DownloadApkPage/>}/>}
       <Route path="*" element={<Navigate to="/" replace/>}/>
     </Routes></Suspense></main></div>
     <nav className="mobile-tabbar" aria-label="Bottom navigation">{mobileTabs.map(({ to, name, icon: Icon }) => <NavLink to={to} end={to === '/'} key={to} onClick={() => setDrawer(false)}><Icon size={20}/><span>{name}</span></NavLink>)}</nav></div>;
@@ -468,6 +575,7 @@ function App() {
     return () => { mounted = false; };
   }, []);
   if (user === undefined) return <div className="boot-loading"><Loading/></div>;
+  if (!user && location.pathname === '/download-apk' && !isNativeApp()) return <DownloadApkPage/>;
   return user ? <Workspace user={user} onProfile={setNormalizedUser} onLogout={() => { client.clear(); setUser(null); }}/> : (location.pathname === '/' && !isNativeApp()) ? <Landing/> : <SignIn onLogin={setNormalizedUser}/>;
 }
 

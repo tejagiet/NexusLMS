@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
+  Download,
   GraduationCap,
   Layers,
   Lock,
   Moon,
   Scale,
   ShieldCheck,
+  Smartphone,
   Sun,
   Trophy,
   Users
@@ -123,6 +125,9 @@ export function Landing() {
           </nav>
 
           <div className="landing-nav-actions">
+            <Link className="secondary" to="/download-apk">
+              <Smartphone size={16} /> Android App
+            </Link>
             <button
               type="button"
               className="icon"
@@ -156,6 +161,9 @@ export function Landing() {
               <div className="landing-cta-row">
                 <Link className="landing-cta-primary" to="/login">
                   Open Academic Portal <ArrowRight size={18} />
+                </Link>
+                <Link className="landing-cta-secondary" to="/download-apk">
+                  <Download size={17} /> Download Android APK
                 </Link>
                 <a className="landing-cta-secondary" href="#workflows">
                   Explore Capabilities

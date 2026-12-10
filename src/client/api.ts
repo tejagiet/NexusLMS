@@ -1,29 +1,33 @@
-const SERVER_URL_STORAGE_KEY = 'nexus_server_url';
-const DEFAULT_MOBILE_SERVER = 'http://127.0.0.1:3001';
+const SERVER_URL_STORAGE_KEY = 'nexus_server_url_v2';
+const DEFAULT_MOBILE_SERVER = 'https://lms.gietpoly.in';
 const KNOWN_MOBILE_SERVERS = [
-  'http://127.0.0.1:3001',
-  'http://192.168.137.1:3001',
+  'https://lms.gietpoly.in',
   'http://192.168.1.33:3001',
-  'http://172.17.16.162:3001'
+  'http://192.168.137.1:3001'
 ];
 
 export type MobileBackAction = 'minimize' | 'double_back' | 'confirm';
+export type MobileExitMode = 'close' | 'minimize';
 export type MobileSensitivity = 'relaxed' | 'standard' | 'responsive';
 export type MobileDeviceSettings = {
   backAction: MobileBackAction;
+  exitMode: MobileExitMode;
   sensitivity: MobileSensitivity;
   keepScreenAwake: boolean;
+  hapticFeedback: boolean;
+  textScale: number;
   notificationsGranted: boolean;
   sdkInt?: number;
 };
 
 type NexusDeviceApi = {
   getSettings?: () => string;
-  updateSettings?: (backAction: string, sensitivity: string, keepScreenAwake: boolean) => void;
+  updateSettings?: (backAction: string, sensitivity: string, keepScreenAwake: boolean, exitMode: string, hapticFeedback: boolean, textScale: number) => void;
   setDrawerOpen?: (open: boolean) => void;
   minimizeApp?: () => void;
+  exitApp?: () => void;
   requestNotificationPermission?: () => boolean;
-  showNotification?: (title: string, body: string) => void;
+  showNotification?: (title: string, body: string) => boolean;
 };
 
 function nexusBridge(): NexusDeviceApi | undefined {
@@ -38,19 +42,30 @@ export function getMobileSettings(): MobileDeviceSettings {
       const parsed = JSON.parse(raw) as Partial<MobileDeviceSettings>;
       return {
         backAction: parsed.backAction ?? 'double_back',
+        exitMode: parsed.exitMode ?? 'close',
         sensitivity: parsed.sensitivity ?? 'standard',
         keepScreenAwake: parsed.keepScreenAwake ?? true,
+        hapticFeedback: parsed.hapticFeedback ?? true,
+        textScale: typeof parsed.textScale === 'number' ? parsed.textScale : 100,
         notificationsGranted: Boolean(parsed.notificationsGranted),
         sdkInt: parsed.sdkInt
       };
     }
   } catch {}
-  return { backAction: 'double_back', sensitivity: 'standard', keepScreenAwake: true, notificationsGranted: false };
+  return {
+    backAction: 'double_back',
+    exitMode: 'close',
+    sensitivity: 'standard',
+    keepScreenAwake: true,
+    hapticFeedback: true,
+    textScale: 100,
+    notificationsGranted: false
+  };
 }
 
-export function updateMobileSettings(next: Pick<MobileDeviceSettings, 'backAction' | 'sensitivity' | 'keepScreenAwake'>) {
+export function updateMobileSettings(next: Pick<MobileDeviceSettings, 'backAction' | 'exitMode' | 'sensitivity' | 'keepScreenAwake' | 'hapticFeedback' | 'textScale'>) {
   try {
-    nexusBridge()?.updateSettings?.(next.backAction, next.sensitivity, next.keepScreenAwake);
+    nexusBridge()?.updateSettings?.(next.backAction, next.sensitivity, next.keepScreenAwake, next.exitMode, next.hapticFeedback, next.textScale);
   } catch {}
 }
 
@@ -66,6 +81,12 @@ export function minimizeMobileApp() {
   } catch {}
 }
 
+export function exitMobileApp() {
+  try {
+    nexusBridge()?.exitApp?.();
+  } catch {}
+}
+
 export function requestMobileNotificationPermission() {
   try {
     return Boolean(nexusBridge()?.requestNotificationPermission?.());
@@ -74,14 +95,17 @@ export function requestMobileNotificationPermission() {
   }
 }
 
-export function sendMobileNotification(title: string, body: string) {
+export function sendMobileNotification(title: string, body: string): boolean {
   try {
-    nexusBridge()?.showNotification?.(title, body);
-  } catch {}
+    return Boolean(nexusBridge()?.showNotification?.(title, body));
+  } catch {
+    return false;
+  }
 }
 
 export function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
+  if (nexusBridge()) return true;
   const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
   return Boolean(cap?.isNativePlatform?.());
 }
@@ -121,6 +145,9 @@ export function getApiOrigin(): string {
 
 export function resolveMediaUrl(url: string): string {
   if (!url || !isNativeApp()) return url;
+  if (url.startsWith('/')) {
+    return getServerBaseUrl() + url;
+  }
   try {
     const parsed = new URL(url);
     if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
@@ -161,6 +188,33 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
   }
   return (await checked(response)).json();
 }
+
+export async function apiUploadChunk<T>(
+  path: string,
+  chunk: Blob,
+  contentRange: string,
+  signal?: AbortSignal
+): Promise<T> {
+  const send = () =>
+    fetch(getApiOrigin() + path, {
+      method: 'PATCH',
+      credentials: 'include',
+      signal,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': contentRange,
+        ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...(activeRole ? { 'X-Nexus-Role': activeRole } : {})
+      },
+      body: chunk
+    });
+  let response = await send();
+  if (response.status === 401) {
+    await restore();
+    response = await send();
+  }
+  return (await checked(response)).json();
+}
 async function probeHealth(baseUrl: string, timeoutMs = 2000): Promise<string> {
   const timer = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs));
   const check = fetch(`${baseUrl}/api/health`).then(res => {
@@ -191,6 +245,13 @@ export function restore() {
       }, 4500);
     });
     const reqPromise = request('/auth/refresh', 'POST', undefined, controller?.signal)
+      .then(async res => {
+        if (isNativeApp() && (res.status >= 500 || res.status === 404)) {
+          await resolveWorkingMobileServer();
+          return request('/auth/refresh', 'POST', undefined, controller?.signal);
+        }
+        return res;
+      })
       .catch(async () => {
         await resolveWorkingMobileServer();
         return request('/auth/refresh', 'POST', undefined, controller?.signal);
@@ -213,7 +274,9 @@ export async function login(identifier: string, password: string) {
   try {
     session = await api<Session>('/auth/login', 'POST', { identifier, password });
   } catch (err) {
-    if (!isNativeApp() || !(err instanceof TypeError || String(err).toLowerCase().includes('fetch') || String(err).toLowerCase().includes('connect'))) {
+    const msg = String(err).toLowerCase();
+    const retryable = err instanceof TypeError || msg.includes('fetch') || msg.includes('connect') || msg.includes('not been configured') || msg.includes('unreachable') || msg.includes('(50');
+    if (!isNativeApp() || !retryable) {
       throw err;
     }
     await resolveWorkingMobileServer();

@@ -1,9 +1,25 @@
 {
   "framework": "vite",
-  "buildCommand": "pnpm build:web",
+  "buildCommand": "pnpm exec tsc -p tsconfig.server.build.json && pnpm build:web",
   "outputDirectory": "dist",
+  "functions": {
+    "api/nexus.mjs": {
+      "maxDuration": 60,
+      "includeFiles": "dist-server/**"
+    }
+  },
+  "headers": [
+    {
+      "source": "/downloads/(.*\\.apk)",
+      "headers": [
+        { "key": "Content-Type", "value": "application/vnd.android.package-archive" },
+        { "key": "Content-Disposition", "value": "attachment; filename=\"NEXUS-LMS.apk\"" }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/api/:nexusPath*", "destination": "/api/nexus?nexusPath=:nexusPath*" },
-    { "source": "/((?!api/).*)", "destination": "/index.html" }
+    { "source": "/auth/callback", "destination": "/api/nexus?nexusPath=__auth_callback" },
+    { "source": "/((?!api/|downloads/).*)", "destination": "/index.html" }
   ]
 }

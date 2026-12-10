@@ -8,4 +8,5 @@ media-data/
 api-runtime*.log
 docs/.render/
 .env.*.local
+client_secret*.json
 docs/documentation/Private_Demo_Logins.docx

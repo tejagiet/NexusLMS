@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, CheckCircle2, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users } from 'lucide-react';
 import { academicDate, academicDeadline, api, label } from './api';
+import { GoogleDriveStorageDashboard } from './google-drive';
 import type { CourseDetail, StudentAlert } from './types';
 import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
 
@@ -861,7 +862,9 @@ export function Administration({ userId }: { userId: string }) {
         )}
 
         {activeKey === 'storage' && (
-          <section className="panel stack">
+          <div className="stack">
+            <GoogleDriveStorageDashboard />
+            <section className="panel stack">
             <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
               <div>
                 <h3><HardDrive size={18} /> Media capacity &amp; quota</h3>
@@ -909,7 +912,8 @@ export function Administration({ userId }: { userId: string }) {
                 </div>
               </>
             )}
-          </section>
+            </section>
+          </div>
         )}
       </div>
     </>

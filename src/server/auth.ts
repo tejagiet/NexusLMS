@@ -32,6 +32,71 @@ function checkOrigin(request: Request) {
 const parseRoles = (raw: Role[] | string): Role[] =>
   (Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.replace(/^\{|\}$/g, '').split(',').filter(Boolean) : []) as Role[];
 
+export function createStreamTicket(userId: string, sessionId: string, videoId: string, expiresInSeconds = 3600): string {
+  return jwt.sign({ sid: sessionId, vid: videoId }, process.env.JWT_ACCESS_SECRET!, {
+    subject: userId,
+    issuer: 'nexus-lms',
+    audience: 'nexus-drive-stream',
+    expiresIn: expiresInSeconds,
+    algorithm: 'HS256'
+  });
+}
+
+export async function authenticateStreamRequest(db: Db, request: AuthRequest, expectedVideoId?: string): Promise<Actor> {
+  const rawTicket = typeof request.query?.ticket === 'string' ? request.query.ticket : undefined;
+  if (rawTicket) {
+    let payload: jwt.JwtPayload;
+    try {
+      const decoded = jwt.verify(rawTicket, process.env.JWT_ACCESS_SECRET!, {
+        algorithms: ['HS256'],
+        issuer: 'nexus-lms',
+        audience: 'nexus-drive-stream'
+      });
+      if (typeof decoded === 'string' || !decoded.sub || typeof decoded.sid !== 'string') throw new Error();
+      if (expectedVideoId && decoded.vid !== expectedVideoId) throw new Error();
+      payload = decoded;
+    } catch {
+      throw new UnauthorizedException();
+    }
+    const row = await db.queryOne<{ id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
+      `SELECT u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
+       FROM "Session" s JOIN "User" u ON u."id" = s."userId"
+       WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
+      [payload.sid, payload.sub]
+    );
+    if (!row) throw new UnauthorizedException();
+    return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
+  }
+  const authorization = request.headers.authorization;
+  if (authorization?.startsWith('Bearer ')) {
+    let payload: jwt.JwtPayload;
+    try {
+      const decoded = jwt.verify(authorization.slice(7), process.env.JWT_ACCESS_SECRET!, { algorithms: ['HS256'], issuer: 'nexus-lms', audience: 'nexus-web' });
+      if (typeof decoded === 'string' || !decoded.sub || typeof decoded.sid !== 'string') throw new Error();
+      payload = decoded;
+    } catch {
+      throw new UnauthorizedException();
+    }
+    const row = await db.queryOne<{ id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
+      `SELECT u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
+       FROM "Session" s JOIN "User" u ON u."id" = s."userId"
+       WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
+      [payload.sid, payload.sub]
+    );
+    if (!row) throw new UnauthorizedException();
+    return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
+  }
+  const [sid, secret] = readRefresh(request);
+  const row = await db.queryOne<{ secretHash: string; id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
+    `SELECT s."secretHash", u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
+     FROM "Session" s JOIN "User" u ON u."id" = s."userId"
+     WHERE s."id" = $1 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
+    [sid]
+  );
+  if (!row || row.secretHash !== digest(secret)) throw new UnauthorizedException();
+  return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
+}
+
 type CachedSession = { userId: string; actor: Actor; expiresAtMs: number; cachedUntil: number };
 const SESSION_CACHE_TTL_MS = 15_000;
 const SESSION_CACHE_MAX = 2000;

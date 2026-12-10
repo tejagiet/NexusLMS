@@ -2,7 +2,7 @@ import { BadRequestException, Body, ConflictException, Controller, ForbiddenExce
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { AuthGuard, AuthRequest } from './auth';
-import { canCreate, courseAccess, type CourseRecord, Db, has, identifier, input, institution, scopeSql, userFrom } from './core';
+import { canCreate, courseAccess, type CourseRecord, Db, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
 import type { Category, CourseStatus } from './types';
 
 const published: CourseStatus[] = ['PUBLISHED', 'ACTIVE', 'COMPLETED'];
@@ -19,6 +19,86 @@ const courseInput = z.object({
 @UseGuards(AuthGuard)
 export class CoursesController {
   constructor(@Inject(Db) private readonly db: Db) {}
+
+  private async allocateMatchingStudents(
+    client: QueryClient,
+    course: Pick<CourseRecord, 'id' | 'departmentId' | 'audienceSectionId' | 'college_wide'>
+  ): Promise<{ allocatedCount: number; totalEnrolled: number }> {
+    const hasTargets = !course.college_wide && Boolean(
+      await client.queryOne<{ id: string }>(`SELECT "id" FROM "course_targets" WHERE "course_id" = $1 LIMIT 1`, [course.id])
+    );
+
+    let studentIds: { id: string }[] = [];
+    if (course.college_wide) {
+      studentIds = await client.queryAll<{ id: string }>(
+        `SELECT DISTINCT u."id"
+         FROM "User" u
+         WHERE u."active" = true
+           AND 'STUDENT'::"Role" = ANY(u."roles")`
+      );
+    } else if (hasTargets) {
+      studentIds = await client.queryAll<{ id: string }>(
+        `SELECT DISTINCT u."id"
+         FROM "User" u
+         LEFT JOIN "student_section_assignments" ssa ON ssa."student_id" = u."id" AND ssa."active" = true
+         LEFT JOIN "AcademicSection" s ON s."id" = COALESCE(ssa."section_id", u."sectionId")
+         LEFT JOIN "Branch" b ON b."id" = s."branchId"
+         WHERE u."active" = true
+           AND 'STUDENT'::"Role" = ANY(u."roles")
+           AND (
+             (s."id" IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = $1 AND ct."section_id" = s."id"))
+             OR (s."branchId" IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = $1 AND ct."branch_id" = s."branchId" AND ct."section_id" IS NULL))
+             OR (COALESCE(b."departmentId", u."departmentId") IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = $1 AND ct."department_id" = COALESCE(b."departmentId", u."departmentId") AND ct."branch_id" IS NULL AND ct."section_id" IS NULL))
+             OR (s."semester_id" IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = $1 AND ct."semester_id" = s."semester_id" AND ct."section_id" IS NULL))
+             OR (s."year_of_study_id" IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = $1 AND ct."year_of_study_id" = s."year_of_study_id" AND ct."semester_id" IS NULL AND ct."section_id" IS NULL))
+           )`,
+        [course.id]
+      );
+    } else if (course.audienceSectionId) {
+      studentIds = await client.queryAll<{ id: string }>(
+        `SELECT DISTINCT u."id"
+         FROM "User" u
+         LEFT JOIN "student_section_assignments" ssa ON ssa."student_id" = u."id" AND ssa."active" = true
+         WHERE u."active" = true
+           AND 'STUDENT'::"Role" = ANY(u."roles")
+           AND COALESCE(ssa."section_id", u."sectionId") = $1`,
+        [course.audienceSectionId]
+      );
+    } else if (course.departmentId) {
+      studentIds = await client.queryAll<{ id: string }>(
+        `SELECT DISTINCT u."id"
+         FROM "User" u
+         WHERE u."active" = true
+           AND 'STUDENT'::"Role" = ANY(u."roles")
+           AND u."departmentId" = $1`,
+        [course.departmentId]
+      );
+    } else {
+      studentIds = await client.queryAll<{ id: string }>(
+        `SELECT DISTINCT u."id"
+         FROM "User" u
+         WHERE u."active" = true
+           AND 'STUDENT'::"Role" = ANY(u."roles")`
+      );
+    }
+
+    let allocatedCount = 0;
+    if (studentIds.length) {
+      const ids = studentIds.map(() => randomUUID());
+      const userIds = studentIds.map(s => s.id);
+      allocatedCount = await client.execute(
+        `INSERT INTO "Enrollment" ("id", "courseId", "userId")
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[])
+         ON CONFLICT ("courseId", "userId") DO NOTHING`,
+        [ids, userIds.map(() => course.id), userIds]
+      );
+    }
+    const countRow = await client.queryOne<{ count: number }>(
+      `SELECT COUNT(*)::int AS "count" FROM "Enrollment" WHERE "courseId" = $1`,
+      [course.id]
+    );
+    return { allocatedCount, totalEnrolled: countRow?.count ?? 0 };
+  }
 
   @Get()
   async list(@Req() req: AuthRequest, @Query('status') status?: string, @Query('sectionId') sectionId?: string) {
@@ -186,6 +266,7 @@ export class CoursesController {
     const data = input(z.object({
       collegeWide: z.boolean().optional(),
       sequentialUnlock: z.boolean().optional(),
+      allocateAll: z.boolean().optional(),
       subjectIds: z.array(identifier).optional(),
       targets: z.array(z.object({
         departmentId: identifier.optional().nullable(),
@@ -216,15 +297,20 @@ export class CoursesController {
         `UPDATE "Course"
          SET "college_wide" = COALESCE($1, "college_wide"),
              "sequential_unlock" = COALESCE($2, "sequential_unlock"),
+             "audienceSectionId" = CASE WHEN COALESCE($1, false) = true THEN NULL ELSE "audienceSectionId" END,
              "subject_id" = CASE WHEN $3::boolean THEN $4 ELSE "subject_id" END
          WHERE "id" = $5 RETURNING *`,
         [data.collegeWide ?? null, data.sequentialUnlock ?? null, Boolean(data.subjectIds), data.subjectIds?.[0] ?? null, id]
       );
+      let allocation: { allocatedCount: number; totalEnrolled: number } | undefined;
+      if (data.allocateAll && updated && ['PUBLISHED', 'ACTIVE'].includes(updated.status)) {
+        allocation = await this.allocateMatchingStudents(tx, updated);
+      }
       const [targets, mappings] = await Promise.all([
         tx.queryAll(`SELECT * FROM "course_targets" WHERE "course_id" = $1`, [id]),
         tx.queryAll<{ id: string; code: string; name: string }>(`SELECT s."id", s."code", s."name" FROM "course_subjects" cs JOIN "subjects" s ON s."id" = cs."subject_id" WHERE cs."course_id" = $1`, [id])
       ]);
-      return { ...updated, targets, subjectMappings: mappings.map(s => ({ subject: s })) };
+      return { ...updated, ...allocation, targets, subjectMappings: mappings.map(s => ({ subject: s })) };
     });
   }
 
@@ -232,19 +318,20 @@ export class CoursesController {
   async audience(@Req() req: AuthRequest, @Param('id') id: string) {
     const actor = userFrom(req);
     const sc = scopeSql(actor, 'c', 2);
-    const course = await this.db.queryOne<{ departmentId: string | null; audienceSectionId: string | null }>(
-      `SELECT c."departmentId", c."audienceSectionId" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
+    const course = await this.db.queryOne<{ departmentId: string | null; audienceSectionId: string | null; college_wide: boolean }>(
+      `SELECT c."departmentId", c."audienceSectionId", c."college_wide" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
       [id, ...sc.params]
     );
     if (!course) throw new ForbiddenException();
+    const filterDept = course.college_wide || institution(actor) ? null : course.departmentId;
     const sections = await this.db.queryAll<{ id: string; semester: string; name: string; branchName: string; deptName: string }>(
       `SELECT s."id", s."semester", s."name", b."name" AS "branchName", d."name" AS "deptName"
        FROM "AcademicSection" s
        JOIN "Branch" b ON b."id" = s."branchId"
        JOIN "Department" d ON d."id" = b."departmentId"
        WHERE ($1::text IS NULL OR b."departmentId" = $1)
-       ORDER BY s."semester" ASC, s."name" ASC`,
-      [course.departmentId]
+       ORDER BY d."name" ASC, s."semester" ASC, s."name" ASC`,
+      [filterDept]
     );
     return {
       sectionId: course.audienceSectionId,
@@ -324,6 +411,9 @@ export class CoursesController {
       const status = targets[action];
       const count = await tx.execute(`UPDATE "Course" SET "status" = $1 WHERE "id" = $2 AND "status" = $3`, [status, id, course.status]);
       if (!count) throw new ConflictException('Course changed concurrently');
+      if (action === 'publish' && course.college_wide) {
+        await this.allocateMatchingStudents(tx, course);
+      }
       await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, $4)`, [randomUUID(), actor.id, id, 'COURSE_' + action.toUpperCase() + '_FROM_' + course.status]);
       return { id, status };
     });
@@ -427,10 +517,42 @@ export class CoursesController {
     return { id: lessonId };
   }
 
+  @Post(':id/allocate-all')
+  async allocateAll(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const { collegeWide } = input(z.object({ collegeWide: z.boolean().optional().default(true) }), body ?? {});
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne<CourseRecord>(
+        `SELECT c.* FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
+        [id, ...sc.params]
+      );
+      if (!course || ['DELETED', 'ARCHIVED'].includes(course.status)) throw new ForbiddenException();
+      const updated = collegeWide
+        ? (await tx.queryOne<CourseRecord>(
+            `UPDATE "Course" SET "college_wide" = true, "audienceSectionId" = NULL WHERE "id" = $1 RETURNING *`,
+            [id]
+          ))!
+        : course;
+      const result = ['PUBLISHED', 'ACTIVE'].includes(updated.status)
+        ? await this.allocateMatchingStudents(tx, updated)
+        : { allocatedCount: 0, totalEnrolled: 0 };
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'COURSE_ALLOCATE_ALL', $3)`,
+        [randomUUID(), actor.id, id]
+      );
+      return { ...result, collegeWide: updated.college_wide };
+    });
+  }
+
   @Post(':id/enroll')
   async enroll(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
-    const { studentId } = input(z.object({ studentId: identifier.optional() }), body ?? {});
+    const { studentId, all } = input(z.object({ studentId: identifier.optional(), all: z.boolean().optional() }), body ?? {});
+    if (canCreate(actor) && all) {
+      return this.allocateAll(req, id, { collegeWide: true });
+    }
     const staff = Boolean(canCreate(actor) && studentId);
     const placement = staff ? null : await this.db.queryOne<{
       sectionId: string | null; branchId: string | null; deptId: string | null; semesterId: string | null; yearOfStudyId: string | null;
@@ -516,6 +638,9 @@ export class CoursesController {
       if (to === 'PENDING_REVIEW' && Number(course.lessonCount) === 0) throw new BadRequestException('Add a lesson before submitting');
       const count = await tx.execute(`UPDATE "Course" SET "status" = $1 WHERE "id" = $2 AND "status" = $3`, [to, id, from]);
       if (!count) throw new ConflictException();
+      if (to === 'PUBLISHED' && course.college_wide) {
+        await this.allocateMatchingStudents(tx, course);
+      }
       await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, $3, $4)`, [randomUUID(), actor.id, to, id]);
       return { status: to };
     }, 'SERIALIZABLE');
@@ -535,9 +660,9 @@ export class CoursesController {
     const course = await courseAccess(this.db, actor, id);
     return this.db.queryAll<{ id: string; name: string; pin: string | null }>(
       `SELECT "id", "name", "pin" FROM "User"
-       WHERE "active" = true AND 'STUDENT' = ANY("roles") AND ($1::text IS NULL OR "departmentId" = $1)
-       ORDER BY "name" ASC LIMIT 100`,
-      [course.departmentId]
+       WHERE "active" = true AND 'STUDENT' = ANY("roles") AND ($1::boolean = true OR $2::text IS NULL OR "departmentId" = $2)
+       ORDER BY "name" ASC LIMIT 500`,
+      [Boolean(course.college_wide), course.departmentId]
     );
   }
 }

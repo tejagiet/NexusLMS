@@ -4,6 +4,7 @@ import { ArgumentsHost, BadRequestException, Catch, ConflictException, Exception
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
+import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
@@ -12,6 +13,7 @@ import { AuthController, AuthGuard } from './auth';
 import { Db, isPgError, permittedOrigins } from './core';
 import { CoursesController } from './courses';
 import { EvaluationModule } from './evaluation.module';
+import { GoogleDriveModule } from './google-drive.module';
 import { LearningController } from './learning';
 import { MediaController, Storage, StorageController } from './media';
 import { OperationsController } from './operations';
@@ -62,13 +64,31 @@ export class DatabaseErrors implements ExceptionFilter {
 class DatabaseModule {}
 
 @Module({
-  imports: [DatabaseModule, AcademicsModule, EvaluationModule],
+  imports: [DatabaseModule, AcademicsModule, EvaluationModule, GoogleDriveModule],
   controllers: [AuthController, CoursesController, LearningController, MediaController, StorageController, OperationsController],
   providers: [AuthGuard, Storage]
 })
 export class AppModule {}
 
 function validateEnvironment() {
+  if (process.env.VERCEL) {
+    const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+    if (!process.env.FRONTEND_URL?.trim() && vercelHost?.trim()) {
+      process.env.FRONTEND_URL = `https://${vercelHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+    }
+    if (!process.env.DIRECT_DATABASE_URL?.trim() && process.env.DATABASE_URL?.trim()) {
+      process.env.DIRECT_DATABASE_URL = process.env.DATABASE_URL;
+    }
+    if (!process.env.STORAGE_PROVIDER?.trim()) {
+      process.env.STORAGE_PROVIDER = 'local';
+    }
+    if (process.env.STORAGE_PROVIDER === 'local') {
+      if (!process.env.LOCAL_STORAGE_PATH?.trim()) process.env.LOCAL_STORAGE_PATH = '/tmp/nexus-media';
+      if (!process.env.MEDIA_SERVER_URL?.trim() && process.env.FRONTEND_URL?.trim()) {
+        process.env.MEDIA_SERVER_URL = process.env.FRONTEND_URL.trim();
+      }
+    }
+  }
   const config = z.object({
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     FRONTEND_URL: z.string().url().default('http://localhost:5173'),
@@ -109,10 +129,10 @@ async function connectWithRetry(db: Db) {
   throw lastError;
 }
 
-async function bootstrap() {
+export async function createServerApp() {
   const config = validateEnvironment();
   const app = await NestFactory.create(AppModule);
-  app.setGlobalPrefix('api');
+  app.setGlobalPrefix('api', { exclude: ['auth/callback'] });
   app.use((req: Request, res: Response, next: () => void) => {
     const accept = req.headers['accept-encoding'];
     if (typeof accept !== 'string' || !/\bgzip\b/i.test(accept)) return next();
@@ -135,10 +155,57 @@ async function bootstrap() {
   app.useGlobalFilters(new DatabaseErrors());
   app.enableShutdownHooks();
   await connectWithRetry(app.get(Db));
-  const swagger = new DocumentBuilder().setTitle('NEXUS LMS').setVersion('0.1').addBearerAuth().build();
-  SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
+  if (!process.env.VERCEL) {
+    const swagger = new DocumentBuilder().setTitle('NEXUS LMS').setVersion('0.1').addBearerAuth().build();
+    SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
+  }
+  return { app, config };
+}
+
+let vercelHandlerPromise: Promise<(req: Request, res: Response) => unknown> | undefined;
+
+export function getVercelHandler() {
+  if (!vercelHandlerPromise) {
+    vercelHandlerPromise = createServerApp()
+      .then(async ({ app }) => {
+        await app.init();
+        return app.getHttpAdapter().getInstance() as (req: Request, res: Response) => unknown;
+      })
+      .catch(error => {
+        vercelHandlerPromise = undefined;
+        throw error;
+      });
+  }
+  return vercelHandlerPromise;
+}
+
+async function bootstrap() {
+  const { app, config } = await createServerApp();
   const host = process.env.HOST?.trim() || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
   await app.listen(config.PORT, host);
+  startOAuthCallbackBridge(config.PORT);
+}
+
+function startOAuthCallbackBridge(targetPort: number) {
+  if (process.env.NODE_ENV === 'production') return;
+  const rawRedirect = process.env.GOOGLE_REDIRECT_URI?.trim() || 'http://localhost:3000/auth/callback';
+  try {
+    const parsed = new URL(rawRedirect);
+    const redirectPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+    if (parsed.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(parsed.hostname)) return;
+    if (!Number.isInteger(redirectPort) || redirectPort <= 0 || redirectPort === targetPort) return;
+    const bridge = createServer((req, res) => {
+      const reqUrl = req.url || '/auth/callback';
+      const destination = `http://${parsed.hostname}:${targetPort}${reqUrl.startsWith('/') ? reqUrl : '/' + reqUrl}`;
+      res.writeHead(307, { Location: destination });
+      res.end();
+    });
+    bridge.on('error', () => {});
+    bridge.listen(redirectPort, '127.0.0.1');
+    const shutdown = () => { bridge.close(); };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  } catch {}
 }
 
 if (require.main === module) void bootstrap().catch(error => {

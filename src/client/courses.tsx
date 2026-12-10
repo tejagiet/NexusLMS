@@ -25,6 +25,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { academicDate, academicDeadline, api, label, resolveMediaUrl } from './api';
+import { GoogleDriveVideoPlayer, GoogleDriveVideoUploader, type DriveVideoAsset } from './google-drive';
 import { CourseOperations } from './operations';
 import type { Course, CourseDetail, Lesson, Media, Student } from './types';
 import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
@@ -533,7 +534,7 @@ export function NewCourse() {
                   checked={collegeWide}
                   onChange={e => setCollegeWide(e.target.checked)}
                 />
-                College-wide access (visible across all departments &amp; sections)
+                Allocate for all (College-wide: all departments, branches, sections &amp; auto-enroll on publish)
               </label>
               {!collegeWide && sectionsQ.data && sectionsQ.data.length > 0 && (
                 <label>
@@ -685,7 +686,7 @@ function CourseAudience({ course, refresh }: { course: CourseDetail; refresh: ()
             <div className="form-row">
               <label className="check">
                 <input type="checkbox" checked={collegeWide} onChange={e => setCollegeWide(e.target.checked)} />
-                College-wide access (all branches &amp; sections)
+                Allocate for all (College-wide — all departments, branches &amp; sections)
               </label>
               <label className="check">
                 <input type="checkbox" checked={sequentialUnlock} onChange={e => setSequentialUnlock(e.target.checked)} />
@@ -695,11 +696,27 @@ function CourseAudience({ course, refresh }: { course: CourseDetail; refresh: ()
 
             <fieldset className="stack">
               <legend>Target multiple sections ({selectedSections.length} selected)</legend>
-              <input
-                placeholder="Filter sections by department, branch, or name"
-                value={sectionSearch}
-                onChange={e => setSectionSearch(e.target.value)}
-              />
+              <div className="row wrap">
+                <input
+                  style={{ flex: '1 1 220px' }}
+                  placeholder="Filter sections by department, branch, or name"
+                  value={sectionSearch}
+                  onChange={e => setSectionSearch(e.target.value)}
+                />
+                {filteredSections.length > 0 && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      const allIds = filteredSections.map(s => s.id);
+                      const allSelected = allIds.every(sid => selectedSections.includes(sid));
+                      setSelectedSections(allSelected ? [] : [...new Set([...selectedSections, ...allIds])]);
+                    }}
+                  >
+                    {filteredSections.every(s => selectedSections.includes(s.id)) ? 'Clear sections' : 'Select all sections'}
+                  </button>
+                )}
+              </div>
               <div className="check-scroll">
                 {filteredSections.map(sec => (
                   <label key={sec.id} className="check">
@@ -736,7 +753,7 @@ function CourseAudience({ course, refresh }: { course: CourseDetail; refresh: ()
               </fieldset>
             )}
 
-            <div className="inline">
+            <div className="row wrap">
               <Action
                 run={async () => {
                   setSavedMsg('');
@@ -752,6 +769,25 @@ function CourseAudience({ course, refresh }: { course: CourseDetail; refresh: ()
               >
                 Save multi-target mapping
               </Action>
+              {['PUBLISHED', 'ACTIVE'].includes(course.status) && (
+                <Action
+                  className="secondary"
+                  run={async () => {
+                    setSavedMsg('');
+                    const res = await api<{ allocatedCount?: number; totalEnrolled?: number }>('/courses/' + course.id + '/targets', 'PATCH', {
+                      collegeWide,
+                      sequentialUnlock,
+                      allocateAll: true,
+                      subjectIds: selectedSubjects,
+                      targets: selectedSections.map(sectionId => ({ sectionId }))
+                    });
+                    await refresh();
+                    setSavedMsg(`Mapping saved & allocated (${res.allocatedCount ?? 0} newly enrolled, ${res.totalEnrolled ?? 0} total).`);
+                  }}
+                >
+                  Save &amp; Allocate to All Matching Students
+                </Action>
+              )}
               {savedMsg && <span className="success">{savedMsg}</span>}
             </div>
           </div>
@@ -965,6 +1001,11 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const client = useQueryClient();
   const refresh = () => Promise.all([client.invalidateQueries({ queryKey: ['courses'] }), client.invalidateQueries({ queryKey: ['course', id] })]);
   const query = useQuery({ queryKey: ['course', id], queryFn: () => api<CourseDetail>('/courses/' + id) });
+  const driveVideosQ = useQuery({
+    queryKey: ['course-drive-videos', id],
+    queryFn: () => api<DriveVideoAsset[]>('/videos/course/' + id),
+    enabled: Boolean(query.data)
+  });
   const eligible = useQuery({
     queryKey: ['eligible', id],
     queryFn: () => api<Student[]>('/courses/' + id + '/eligible-students'),
@@ -975,12 +1016,15 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const [tab, setTab] = useState('Overview');
   const [manageTab, setManageTab] = useState<'curriculum' | 'visibility' | 'daily' | 'lifecycle'>('curriculum');
   const [dailyLessonIds, setDailyLessonIds] = useState<string[]>([]);
+  const [allocMsg, setAllocMsg] = useState('');
 
   const course = query.data;
   if (!course) return query.isPending ? <Loading /> : <ErrorMessage error={query.error} />;
 
   const lesson = course.lessons.find(item => item.id === selection) ?? course.lessons[0];
   const index = course.lessons.findIndex(item => item.id === lesson?.id);
+  const driveVideos = driveVideosQ.data ?? [];
+  const driveVideo = driveVideos.find(v => v.lessonId === lesson?.id && v.uploadStatus === 'COMPLETED' && (!student || v.publicationStatus === 'PUBLISHED'));
   const video = lesson?.media.find(item => item.mime === 'video/mp4');
   const lessonPdfs = lesson?.media.filter(item => item.mime === 'application/pdf') ?? [];
   const otherPdfs = course.lessons
@@ -991,7 +1035,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const isReviewer = ['HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'].includes(role);
   const completedCount = course.lessons.filter(l => l.progress[0]?.completed).length;
   const completionPct = course.lessons.length ? Math.round((completedCount / course.lessons.length) * 100) : 0;
-  const hasReadyVideo = course.lessons.some(l => l.media.some(m => m.mime === 'video/mp4'));
+  const hasReadyVideo = course.lessons.some(l => l.media.some(m => m.mime === 'video/mp4') || driveVideos.some(v => v.lessonId === l.id && v.uploadStatus === 'COMPLETED'));
   const hasTargets = Boolean(course.collegeWide || course.audienceSectionId || course.targets?.length);
   const videoLessons = course.lessons.filter(item => item.media.some(media => media.mime === 'video/mp4'));
 
@@ -1091,7 +1135,9 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
 
       <div className="player-layout">
         <div className="player-main">
-          {video ? (
+          {driveVideo ? (
+            <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} onProgressSaved={() => void refresh()} />
+          ) : video ? (
             <Video
               key={video.id}
               media={video}
@@ -1434,6 +1480,12 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                           videoOnly={course.status !== 'DRAFT'}
                           done={refresh}
                         />
+                        <GoogleDriveVideoUploader
+                          courseId={course.id}
+                          lessons={course.lessons}
+                          selectedLessonId={lesson.id}
+                          onDone={refresh}
+                        />
                         <small className="muted">
                           {course.status === 'DRAFT'
                             ? 'In Draft, attach MP4 lecture video, PDF study materials, or WebVTT captions.'
@@ -1460,9 +1512,33 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                       <div className="panel-head">
                         <div>
                           <h3>Enrolled students ({course.enrollments.length})</h3>
-                          <small className="muted">Unlock this course for individual eligible students in the department.</small>
+                          <small className="muted">Allocate this course to everyone across all departments, enroll all matching students in scope, or unlock for a single student.</small>
                         </div>
                       </div>
+                      <div className="row wrap">
+                        <Action
+                          run={async () => {
+                            setAllocMsg('');
+                            const res = await api<{ allocatedCount: number; totalEnrolled: number }>(root + '/allocate-all', 'POST', { collegeWide: true });
+                            await Promise.all([refresh(), eligible.refetch()]);
+                            setAllocMsg(`Allocated for all students (${res.allocatedCount} newly enrolled, ${res.totalEnrolled} total enrolled).`);
+                          }}
+                        >
+                          Allocate for All Students (College-wide)
+                        </Action>
+                        <Action
+                          className="secondary"
+                          run={async () => {
+                            setAllocMsg('');
+                            const res = await api<{ allocatedCount: number; totalEnrolled: number }>(root + '/allocate-all', 'POST', { collegeWide: false });
+                            await Promise.all([refresh(), eligible.refetch()]);
+                            setAllocMsg(`Enrolled all eligible students in scope (${res.allocatedCount} newly enrolled, ${res.totalEnrolled} total enrolled).`);
+                          }}
+                        >
+                          Enroll All in Current Scope
+                        </Action>
+                      </div>
+                      {allocMsg && <p className="success" style={{ margin: 0 }}>{allocMsg}</p>}
                       <Form
                         text="Unlock and enroll"
                         submit={async form => {

@@ -1,0 +1,11 @@
+android/
+media-data/
+dist/
+dist-server/
+docs/
+tests/
+.render/
+*.log
+client_secret*.json
+.env
+.env.*.local

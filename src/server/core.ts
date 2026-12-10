@@ -117,27 +117,32 @@ export const identifier = z.string().uuid();
 export const deadline = z.string().datetime({ offset: true });
 
 export function allowedOrigins(): string[] {
+  const origins: string[] = [];
   const base = process.env.FRONTEND_URL;
-  if (!base) return [];
-  const origins = [base];
-  if (process.env.NODE_ENV !== 'production') {
-    try {
-      const parsed = new URL(base);
-      if (parsed.hostname === '127.0.0.1') {
-        parsed.hostname = 'localhost';
-        origins.push(parsed.origin);
-      } else if (parsed.hostname === 'localhost') {
-        parsed.hostname = '127.0.0.1';
-        origins.push(parsed.origin);
-      }
-    } catch {}
+  if (base) origins.push(base);
+  for (const host of [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]) {
+    if (host?.trim()) origins.push(`https://${host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
   }
-  return origins;
+  if (process.env.NODE_ENV !== 'production') {
+    if (base) {
+      try {
+        const parsed = new URL(base);
+        if (parsed.hostname === '127.0.0.1') {
+          parsed.hostname = 'localhost';
+          origins.push(parsed.origin);
+        } else if (parsed.hostname === 'localhost') {
+          parsed.hostname = '127.0.0.1';
+          origins.push(parsed.origin);
+        }
+      } catch {}
+    }
+  }
+  return [...new Set(origins)];
 }
 
 export function permittedOrigins(): string[] {
   const base = allowedOrigins();
   const extra = (process.env.CORS_EXTRA_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean);
-  const mobile = process.env.NODE_ENV !== 'production' ? ['http://localhost', 'https://localhost', 'capacitor://localhost'] : [];
+  const mobile = ['http://localhost', 'https://localhost', 'capacitor://localhost'];
   return [...new Set([...base, ...extra, ...mobile])];
 }
