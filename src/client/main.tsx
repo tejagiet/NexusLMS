@@ -17,6 +17,7 @@ import {
   type MobileBackAction,
   type MobileExitMode,
   type MobileSensitivity,
+  requestMobileBackgroundActivity,
   requestMobileNotificationPermission,
   restore,
   sendMobileNotification,
@@ -124,6 +125,16 @@ function DownloadApkPage() {
 function MobileBehaviourSettings() {
   const [settings, setSettings] = useState(() => getMobileSettings());
   const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    const refresh = () => setSettings(getMobileSettings());
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
   if (!isNativeApp()) return null;
 
   const save = (patch: Partial<{
@@ -154,7 +165,10 @@ function MobileBehaviourSettings() {
           <h3>App Controls, Sensitivity &amp; Notifications</h3>
           <small className="muted">Configure double-swipe to exit/minimize, gesture sensitivity, text zoom, haptics, screen wake, and alerts.</small>
         </div>
-        <span className="pill">{settings.notificationsGranted ? 'Notifications Allowed' : 'Notifications Off'}</span>
+        <div className="inline" style={{ flexWrap: 'wrap' }}>
+          <span className="pill">{settings.notificationsGranted ? 'Notifications Allowed' : 'Notifications Off'}</span>
+          <span className="pill">{settings.backgroundAllowed ? 'Background Unrestricted' : 'Background Restricted'}</span>
+        </div>
       </div>
       <div className="form-row">
         <label>
@@ -219,6 +233,18 @@ function MobileBehaviourSettings() {
             onClick={() => sendMobileNotification('NEXUS LMS', 'Device notifications are active for updates, academic notices, and verification alerts.')}
           >
             Test Notification
+          </button>
+        )}
+        {!settings.backgroundAllowed && (
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              requestMobileBackgroundActivity();
+              setTimeout(() => setSettings(getMobileSettings()), 1200);
+            }}
+          >
+            Allow Background Activity
           </button>
         )}
         <button type="button" className="secondary" onClick={() => minimizeMobileApp()}>

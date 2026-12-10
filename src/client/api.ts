@@ -18,6 +18,7 @@ export type MobileDeviceSettings = {
   hapticFeedback: boolean;
   textScale: number;
   notificationsGranted: boolean;
+  backgroundAllowed: boolean;
   sdkInt?: number;
 };
 
@@ -28,6 +29,7 @@ type NexusDeviceApi = {
   minimizeApp?: () => void;
   exitApp?: () => void;
   requestNotificationPermission?: () => boolean;
+  requestBackgroundActivityPermission?: () => boolean;
   showNotification?: (title: string, body: string) => boolean;
   syncNotificationSession?: (userId: string, token: string, apiBase: string, seenIdsJson: string) => void;
   markNotificationsSeen?: (idsJson: string) => void;
@@ -52,6 +54,7 @@ export function getMobileSettings(): MobileDeviceSettings {
         hapticFeedback: parsed.hapticFeedback ?? true,
         textScale: typeof parsed.textScale === 'number' ? parsed.textScale : 100,
         notificationsGranted: Boolean(parsed.notificationsGranted),
+        backgroundAllowed: Boolean(parsed.backgroundAllowed),
         sdkInt: parsed.sdkInt
       };
     }
@@ -63,7 +66,8 @@ export function getMobileSettings(): MobileDeviceSettings {
     keepScreenAwake: true,
     hapticFeedback: true,
     textScale: 100,
-    notificationsGranted: false
+    notificationsGranted: false,
+    backgroundAllowed: false
   };
 }
 
@@ -94,6 +98,14 @@ export function exitMobileApp() {
 export function requestMobileNotificationPermission() {
   try {
     return Boolean(nexusBridge()?.requestNotificationPermission?.());
+  } catch {
+    return false;
+  }
+}
+
+export function requestMobileBackgroundActivity() {
+  try {
+    return Boolean(nexusBridge()?.requestBackgroundActivityPermission?.());
   } catch {
     return false;
   }

@@ -5,8 +5,10 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -55,6 +57,7 @@ public class MainActivity extends BridgeActivity {
         applyKeepScreenAwake(prefs().getBoolean("keepScreenAwake", true));
         applyTextScale(prefs().getInt("textScale", 100));
         maybeRequestNotificationPermission();
+        maybeRequestBackgroundActivity();
 
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().addJavascriptInterface(new NexusDeviceBridge(), "NexusDevice");
@@ -189,6 +192,35 @@ public class MainActivity extends BridgeActivity {
         return NotificationHelper.isNotificationsGranted(this);
     }
 
+    private boolean isIgnoringBatteryOptimizations() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        PowerManager pm = getSystemService(PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void launchBatteryOptimizationPrompt() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception ignored) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        .setData(Uri.parse("package:" + getPackageName())));
+                } catch (Exception ignored2) {}
+            }
+        });
+    }
+
+    private void maybeRequestBackgroundActivity() {
+        if (!isIgnoringBatteryOptimizations() && !prefs().getBoolean("askedBgOnce", false)) {
+            prefs().edit().putBoolean("askedBgOnce", true).apply();
+            launchBatteryOptimizationPrompt();
+        }
+    }
+
     private void maybeRequestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationsGranted()) {
             if (!prefs().getBoolean("askedNotifOnce", false)) {
@@ -222,6 +254,7 @@ public class MainActivity extends BridgeActivity {
                 json.put("hapticFeedback", prefs().getBoolean("hapticFeedback", true));
                 json.put("textScale", prefs().getInt("textScale", 100));
                 json.put("notificationsGranted", isNotificationsGranted());
+                json.put("backgroundAllowed", isIgnoringBatteryOptimizations());
                 json.put("sdkInt", Build.VERSION.SDK_INT);
                 return json.toString();
             } catch (Exception e) {
@@ -285,6 +318,13 @@ public class MainActivity extends BridgeActivity {
                 });
             }
             return isNotificationsGranted();
+        }
+
+        @JavascriptInterface
+        public boolean requestBackgroundActivityPermission() {
+            if (isIgnoringBatteryOptimizations()) return true;
+            launchBatteryOptimizationPrompt();
+            return isIgnoringBatteryOptimizations();
         }
 
         @JavascriptInterface
