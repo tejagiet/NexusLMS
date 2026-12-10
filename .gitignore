@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-server/
+.env
+.env.local
+.env.*.local
+!.env.example
+!.env.cloud.example
+*.tsbuildinfo
+*.log
+api-runtime*.log
+media-data/
+docs/.render/
+docs/documentation/Private_Demo_Logins.docx
+android/app/build/
+android/.gradle/

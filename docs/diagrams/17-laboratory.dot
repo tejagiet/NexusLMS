@@ -1,0 +1,18 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Practical verification", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Course scope"];
+n1 [label="Student enrollment"];
+n2 [label="Technician records activity"];
+n3 [label="Store observations"];
+n4 [label="Scoped verifier"];
+n5 [label="Verified record"];
+n6 [label="Student views own record"];
+n0 -> n2;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n5 -> n6;
+}

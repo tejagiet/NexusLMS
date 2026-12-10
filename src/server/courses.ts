@@ -1,0 +1,543 @@
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { AuthGuard, AuthRequest } from './auth';
+import { canCreate, courseAccess, type CourseRecord, Db, has, identifier, input, institution, scopeSql, userFrom } from './core';
+import type { Category, CourseStatus } from './types';
+
+const published: CourseStatus[] = ['PUBLISHED', 'ACTIVE', 'COMPLETED'];
+const courseInput = z.object({
+  title: z.string().trim().min(3).max(160),
+  description: z.string().trim().min(3).max(5000),
+  subjectCode: z.string().trim().min(1).max(30),
+  semester: z.string().trim().min(1).max(80),
+  branch: z.string().trim().min(1).max(100),
+  category: z.enum(['MANDATORY', 'ELECTIVE', 'ADDITIONAL'])
+});
+
+@Controller('courses')
+@UseGuards(AuthGuard)
+export class CoursesController {
+  constructor(@Inject(Db) private readonly db: Db) {}
+
+  @Get()
+  async list(@Req() req: AuthRequest, @Query('status') status?: string, @Query('sectionId') sectionId?: string) {
+    const actor = userFrom(req);
+    let studentSectionId: string | null = null;
+    let studentBranchId: string | null = null;
+    let studentDeptId: string | null = actor.departmentId;
+    let studentSemId: string | null = null;
+    let studentYearId: string | null = null;
+
+    if (!canCreate(actor)) {
+      const placement = await this.db.queryOne<{
+        sectionId: string | null; branchId: string | null; deptId: string | null; semesterId: string | null; yearOfStudyId: string | null;
+      }>(
+        `SELECT COALESCE(ssa."section_id", u."sectionId") AS "sectionId",
+                s."branchId" AS "branchId",
+                b."departmentId" AS "deptId",
+                s."semester_id" AS "semesterId",
+                s."year_of_study_id" AS "yearOfStudyId"
+         FROM "User" u
+         LEFT JOIN "student_section_assignments" ssa ON ssa."student_id" = u."id" AND ssa."active" = true
+         LEFT JOIN "AcademicSection" s ON s."id" = COALESCE(ssa."section_id", u."sectionId")
+         LEFT JOIN "Branch" b ON b."id" = s."branchId"
+         WHERE u."id" = $1
+         LIMIT 1`,
+        [actor.id]
+      );
+      studentSectionId = placement?.sectionId ?? null;
+      studentBranchId = placement?.branchId ?? null;
+      studentDeptId = placement?.deptId ?? actor.departmentId;
+      studentSemId = placement?.semesterId ?? null;
+      studentYearId = placement?.yearOfStudyId ?? null;
+    }
+
+    let courses: (CourseRecord & { ownerName: string; subId: string | null; subCode: string | null; subName: string | null; lessonCount: string })[];
+    if (canCreate(actor)) {
+      const sc = scopeSql(actor, 'c', 1);
+      const params: unknown[] = [...sc.params];
+      let filter = sc.sql;
+      if (status) {
+        const validatedStatus = input(z.enum(['DELETED', 'HIDDEN', 'DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED', 'ACTIVE', 'COMPLETED', 'ARCHIVED']), status);
+        params.push(validatedStatus);
+        filter += ` AND c."status"::text = $${params.length}`;
+      } else {
+        filter += ` AND c."status" NOT IN ('DELETED', 'ARCHIVED')`;
+      }
+      if (sectionId) {
+        params.push(sectionId);
+        const p = `$${params.length}`;
+        filter += ` AND (c."audienceSectionId" = ${p} OR EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."section_id" = ${p}) OR c."college_wide" = true)`;
+      }
+      courses = await this.db.queryAll(
+        `SELECT c.*, u."name" AS "ownerName", s."id" AS "subId", s."code" AS "subCode", s."name" AS "subName",
+                (SELECT COUNT(*) FROM "Lesson" l WHERE l."courseId" = c."id")::text AS "lessonCount"
+         FROM "Course" c
+         JOIN "User" u ON u."id" = c."ownerId"
+         LEFT JOIN "subjects" s ON s."id" = c."subject_id"
+         WHERE ${filter}
+         ORDER BY c."createdAt" DESC
+         LIMIT 100`,
+        params
+      );
+    } else {
+      const params: unknown[] = [actor.id, published, studentDeptId, studentSectionId, studentBranchId, studentSemId, studentYearId];
+      courses = await this.db.queryAll(
+        `SELECT c.*, u."name" AS "ownerName", s."id" AS "subId", s."code" AS "subCode", s."name" AS "subName",
+                (SELECT COUNT(*) FROM "Lesson" l WHERE l."courseId" = c."id")::text AS "lessonCount"
+         FROM "Course" c
+         JOIN "User" u ON u."id" = c."ownerId"
+         LEFT JOIN "subjects" s ON s."id" = c."subject_id"
+         WHERE c."status"::text = ANY($2)
+           AND (
+             EXISTS (SELECT 1 FROM "Enrollment" e WHERE e."courseId" = c."id" AND e."userId" = $1)
+             OR c."college_wide" = true
+             OR (
+               (c."departmentId" IS NULL OR c."departmentId" = $3)
+               AND (c."audienceSectionId" IS NULL OR c."audienceSectionId" = $4)
+               AND (
+                 NOT EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id")
+                 OR ($4::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."section_id" = $4))
+                 OR ($5::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."branch_id" = $5 AND ct."section_id" IS NULL))
+                 OR ($3::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."department_id" = $3 AND ct."branch_id" IS NULL AND ct."section_id" IS NULL))
+                 OR ($6::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."semester_id" = $6 AND ct."section_id" IS NULL))
+                 OR ($7::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."year_of_study_id" = $7 AND ct."semester_id" IS NULL AND ct."section_id" IS NULL))
+               )
+             )
+           )
+         ORDER BY c."createdAt" DESC
+         LIMIT 100`,
+        params
+      );
+    }
+
+    if (!courses.length) return [];
+    const courseIds = courses.map(c => c.id);
+    const [mappings, targets, enrollments] = await Promise.all([
+      this.db.queryAll<{ course_id: string; id: string; code: string; name: string }>(
+        `SELECT cs."course_id", s."id", s."code", s."name"
+         FROM "course_subjects" cs JOIN "subjects" s ON s."id" = cs."subject_id"
+         WHERE cs."course_id" = ANY($1)`,
+        [courseIds]
+      ),
+      this.db.queryAll<{ course_id: string; departmentId: string | null; branchId: string | null; yearOfStudyId: string | null; semesterId: string | null; sectionId: string | null }>(
+        `SELECT "course_id", "department_id" AS "departmentId", "branch_id" AS "branchId", "year_of_study_id" AS "yearOfStudyId", "semester_id" AS "semesterId", "section_id" AS "sectionId"
+         FROM "course_targets" WHERE "course_id" = ANY($1)`,
+        [courseIds]
+      ),
+      this.db.queryAll<{ id: string; courseId: string }>(
+        `SELECT "id", "courseId" FROM "Enrollment" WHERE "userId" = $1 AND "courseId" = ANY($2)`,
+        [actor.id, courseIds]
+      )
+    ]);
+
+    return courses.map(c => ({
+      ...c,
+      subjectId: c.subject_id,
+      collegeWide: c.college_wide,
+      sequentialUnlock: c.sequential_unlock,
+      owner: { name: c.ownerName },
+      subject: c.subId ? { id: c.subId, code: c.subCode!, name: c.subName! } : null,
+      subjectMappings: mappings.filter(m => m.course_id === c.id).map(m => ({ subject: { id: m.id, code: m.code, name: m.name } })),
+      targets: targets.filter(t => t.course_id === c.id).map(({ course_id: _cid, ...rest }) => rest),
+      enrollments: enrollments.filter(e => e.courseId === c.id).map(e => ({ id: e.id })),
+      _count: { lessons: Number(c.lessonCount) }
+    }));
+  }
+
+  @Post()
+  async create(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor) || (!actor.departmentId && !institution(actor))) throw new ForbiddenException();
+    const data = input(courseInput.extend({
+      subjectId: identifier.optional(),
+      subjectIds: z.array(identifier).optional(),
+      sectionId: identifier.optional(),
+      collegeWide: z.boolean().optional(),
+      sequentialUnlock: z.boolean().optional()
+    }), body);
+    const { subjectId, subjectIds, sectionId, collegeWide, sequentialUnlock, ...base } = data;
+    const allSubjects = [...new Set([...(subjectId ? [subjectId] : []), ...(subjectIds ?? [])])];
+    const courseId = randomUUID();
+    return this.db.transaction(async tx => {
+      const created = await tx.queryOne<CourseRecord>(
+        `INSERT INTO "Course" ("id", "title", "description", "subjectCode", "semester", "branch", "category", "status", "ownerId", "departmentId", "subject_id", "audienceSectionId", "college_wide", "sequential_unlock")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8, $9, $10, $11, $12, $13)
+         RETURNING *`,
+        [courseId, base.title, base.description, base.subjectCode, base.semester, base.branch, base.category, actor.id, actor.departmentId, allSubjects[0] ?? null, sectionId ?? null, Boolean(collegeWide), Boolean(sequentialUnlock)]
+      );
+      for (const sid of allSubjects) {
+        await tx.execute(`INSERT INTO "course_subjects" ("id", "course_id", "subject_id") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [randomUUID(), courseId, sid]);
+      }
+      if (sectionId) {
+        await tx.execute(`INSERT INTO "course_targets" ("id", "course_id", "section_id") VALUES ($1, $2, $3)`, [randomUUID(), courseId, sectionId]);
+      }
+      return created;
+    });
+  }
+
+  @Patch(':id/targets')
+  async setTargets(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const sc = scopeSql(actor, 'c', 2);
+    const course = await this.db.queryOne<CourseRecord>(`SELECT c.* FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`, [id, ...sc.params]);
+    if (!course) throw new ForbiddenException();
+    const data = input(z.object({
+      collegeWide: z.boolean().optional(),
+      sequentialUnlock: z.boolean().optional(),
+      subjectIds: z.array(identifier).optional(),
+      targets: z.array(z.object({
+        departmentId: identifier.optional().nullable(),
+        branchId: identifier.optional().nullable(),
+        yearOfStudyId: identifier.optional().nullable(),
+        semesterId: identifier.optional().nullable(),
+        sectionId: identifier.optional().nullable()
+      })).optional()
+    }), body);
+
+    return this.db.transaction(async tx => {
+      if (data.targets) {
+        await tx.execute(`DELETE FROM "course_targets" WHERE "course_id" = $1`, [id]);
+        for (const t of data.targets) {
+          await tx.execute(
+            `INSERT INTO "course_targets" ("id", "course_id", "department_id", "branch_id", "year_of_study_id", "semester_id", "section_id") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [randomUUID(), id, t.departmentId ?? null, t.branchId ?? null, t.yearOfStudyId ?? null, t.semesterId ?? null, t.sectionId ?? null]
+          );
+        }
+      }
+      if (data.subjectIds) {
+        await tx.execute(`DELETE FROM "course_subjects" WHERE "course_id" = $1`, [id]);
+        for (const subjectId of data.subjectIds) {
+          await tx.execute(`INSERT INTO "course_subjects" ("id", "course_id", "subject_id") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [randomUUID(), id, subjectId]);
+        }
+      }
+      const updated = await tx.queryOne<CourseRecord>(
+        `UPDATE "Course"
+         SET "college_wide" = COALESCE($1, "college_wide"),
+             "sequential_unlock" = COALESCE($2, "sequential_unlock"),
+             "subject_id" = CASE WHEN $3::boolean THEN $4 ELSE "subject_id" END
+         WHERE "id" = $5 RETURNING *`,
+        [data.collegeWide ?? null, data.sequentialUnlock ?? null, Boolean(data.subjectIds), data.subjectIds?.[0] ?? null, id]
+      );
+      const [targets, mappings] = await Promise.all([
+        tx.queryAll(`SELECT * FROM "course_targets" WHERE "course_id" = $1`, [id]),
+        tx.queryAll<{ id: string; code: string; name: string }>(`SELECT s."id", s."code", s."name" FROM "course_subjects" cs JOIN "subjects" s ON s."id" = cs."subject_id" WHERE cs."course_id" = $1`, [id])
+      ]);
+      return { ...updated, targets, subjectMappings: mappings.map(s => ({ subject: s })) };
+    });
+  }
+
+  @Get(':id/audience')
+  async audience(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    const sc = scopeSql(actor, 'c', 2);
+    const course = await this.db.queryOne<{ departmentId: string | null; audienceSectionId: string | null }>(
+      `SELECT c."departmentId", c."audienceSectionId" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
+      [id, ...sc.params]
+    );
+    if (!course) throw new ForbiddenException();
+    const sections = await this.db.queryAll<{ id: string; semester: string; name: string; branchName: string; deptName: string }>(
+      `SELECT s."id", s."semester", s."name", b."name" AS "branchName", d."name" AS "deptName"
+       FROM "AcademicSection" s
+       JOIN "Branch" b ON b."id" = s."branchId"
+       JOIN "Department" d ON d."id" = b."departmentId"
+       WHERE ($1::text IS NULL OR b."departmentId" = $1)
+       ORDER BY s."semester" ASC, s."name" ASC`,
+      [course.departmentId]
+    );
+    return {
+      sectionId: course.audienceSectionId,
+      sections: sections.map(s => ({ id: s.id, semester: s.semester, name: s.name, branch: { name: s.branchName, department: { name: s.deptName } } }))
+    };
+  }
+
+  @Patch(':id/audience')
+  async setAudience(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const { sectionId } = input(z.object({ sectionId: identifier.nullable() }), body);
+    const sc = scopeSql(actor, 'c', 2);
+    const course = await this.db.queryOne<CourseRecord>(`SELECT c.* FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`, [id, ...sc.params]);
+    if (!course || ['DELETED', 'ARCHIVED'].includes(course.status)) throw new ForbiddenException();
+    if (sectionId) {
+      const ok = await this.db.queryOne(
+        `SELECT s."id" FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1 AND ($2::text IS NULL OR b."departmentId" = $2)`,
+        [sectionId, course.departmentId]
+      );
+      if (!ok) throw new BadRequestException('Choose a section in the course department');
+    }
+    await this.db.execute(`UPDATE "Course" c SET "audienceSectionId" = $1 WHERE c."id" = $2 AND (${scopeSql(actor, 'c', 3).sql}) AND c."status" NOT IN ('DELETED', 'ARCHIVED')`, [sectionId, id, ...scopeSql(actor, 'c', 3).params]);
+    return { sectionId };
+  }
+
+  @Get('counts')
+  async counts(@Req() req: AuthRequest) {
+    const sc = scopeSql(userFrom(req), 'c', 1);
+    const rows = await this.db.queryAll<{ status: string; cnt: string }>(
+      `SELECT c."status"::text AS "status", COUNT(*)::text AS "cnt" FROM "Course" c WHERE ${sc.sql} GROUP BY c."status"`,
+      sc.params
+    );
+    return Object.fromEntries(rows.map(row => [row.status, Number(row.cnt)]));
+  }
+
+  @Patch(':id')
+  async edit(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const data = input(courseInput.partial().strict(), body);
+    const entries = Object.entries(data).filter(([, v]) => v !== undefined);
+    const actor = userFrom(req);
+    const sc = scopeSql(actor, 'c', entries.length + 2);
+    const sets = entries.map(([k], idx) => `"${k}" = $${idx + 1}`).join(', ');
+    if (!sets) return { id };
+    const count = await this.db.execute(
+      `UPDATE "Course" c SET ${sets} WHERE c."id" = $${entries.length + 1} AND c."status" = 'DRAFT' AND (${sc.sql})`,
+      [...entries.map(([, v]) => v), id, ...sc.params]
+    );
+    if (!count) throw new ConflictException('No editable draft in your course scope');
+    return { id };
+  }
+
+  @Post(':id/lifecycle')
+  async lifecycle(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const { action } = input(z.object({ action: z.enum(['delete', 'restore', 'hide', 'archive', 'unpublish', 'publish']) }), body);
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne<CourseRecord & { lessonCount: string }>(
+        `SELECT c.*, (SELECT COUNT(*) FROM "Lesson" l WHERE l."courseId" = c."id")::text AS "lessonCount"
+         FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
+        [id, ...sc.params]
+      );
+      if (!course) throw new ForbiddenException();
+      const authority = has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL', 'HOD');
+      if (!authority && !(action === 'delete' && course.status === 'DRAFT')) throw new ForbiddenException();
+      const targets = { delete: 'DELETED', restore: course.status === 'HIDDEN' ? 'PUBLISHED' : 'DRAFT', hide: 'HIDDEN', archive: 'ARCHIVED', unpublish: 'DRAFT', publish: 'PUBLISHED' } as const;
+      const sources: Record<typeof action, CourseStatus[]> = {
+        delete: ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED', 'ACTIVE', 'COMPLETED', 'HIDDEN', 'ARCHIVED'],
+        restore: ['HIDDEN', 'DELETED', 'ARCHIVED'],
+        hide: ['PUBLISHED', 'ACTIVE'],
+        archive: ['DRAFT', 'COMPLETED', 'PUBLISHED', 'ACTIVE', 'HIDDEN'],
+        unpublish: ['PUBLISHED', 'ACTIVE'],
+        publish: ['DRAFT', 'APPROVED']
+      };
+      if (!sources[action].includes(course.status)) throw new ConflictException('Course status changed. Refresh and retry.');
+      if (action === 'publish' && Number(course.lessonCount) === 0) throw new BadRequestException('Add a topic before publishing');
+      const status = targets[action];
+      const count = await tx.execute(`UPDATE "Course" SET "status" = $1 WHERE "id" = $2 AND "status" = $3`, [status, id, course.status]);
+      if (!count) throw new ConflictException('Course changed concurrently');
+      await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, $4)`, [randomUUID(), actor.id, id, 'COURSE_' + action.toUpperCase() + '_FROM_' + course.status]);
+      return { id, status };
+    });
+  }
+
+  @Get(':id')
+  async details(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    await courseAccess(this.db, actor, id);
+    const course = await this.db.queryOne<CourseRecord & { ownerName: string; subId: string | null; subCode: string | null; subName: string | null }>(
+      `SELECT c.*, u."name" AS "ownerName", s."id" AS "subId", s."code" AS "subCode", s."name" AS "subName"
+       FROM "Course" c JOIN "User" u ON u."id" = c."ownerId" LEFT JOIN "subjects" s ON s."id" = c."subject_id"
+       WHERE c."id" = $1`,
+      [id]
+    );
+    if (!course) throw new NotFoundException('Course not found');
+
+    const [mappings, targets, lessons, media, progressRows, enrollments] = await Promise.all([
+      this.db.queryAll<{ id: string; code: string; name: string }>(
+        `SELECT s."id", s."code", s."name" FROM "course_subjects" cs JOIN "subjects" s ON s."id" = cs."subject_id" WHERE cs."course_id" = $1`,
+        [id]
+      ),
+      this.db.queryAll<{ departmentId: string | null; branchId: string | null; yearOfStudyId: string | null; semesterId: string | null; sectionId: string | null }>(
+        `SELECT "department_id" AS "departmentId", "branch_id" AS "branchId", "year_of_study_id" AS "yearOfStudyId", "semester_id" AS "semesterId", "section_id" AS "sectionId" FROM "course_targets" WHERE "course_id" = $1`,
+        [id]
+      ),
+      this.db.queryAll<{ id: string; title: string; unit: string; chapter: string; position: number; duration: number }>(
+        `SELECT "id", "title", "unit", "chapter", "position", "duration" FROM "Lesson" WHERE "courseId" = $1 ORDER BY "position" ASC`,
+        [id]
+      ),
+      this.db.queryAll<{ id: string; lessonId: string; name: string; mime: string }>(
+        `SELECT "id", "lessonId", "name", "mime" FROM "Media" WHERE "courseId" = $1 AND "state" = 'READY' ORDER BY "createdAt" DESC, "id" DESC`,
+        [id]
+      ),
+      this.db.queryAll<{ lessonId: string; position: number; completed: boolean }>(
+        `SELECT p."lessonId", p."position", p."completed" FROM "Progress" p JOIN "Lesson" l ON l."id" = p."lessonId" WHERE l."courseId" = $1 AND p."userId" = $2`,
+        [id, actor.id]
+      ),
+      this.db.queryAll<{ id: string; name: string; pin: string | null }>(
+        `SELECT u."id", u."name", u."pin" FROM "Enrollment" e JOIN "User" u ON u."id" = e."userId"
+         WHERE e."courseId" = $1 ${canCreate(actor) ? '' : 'AND e."userId" = $2'}`,
+        canCreate(actor) ? [id] : [id, actor.id]
+      )
+    ]);
+
+    return {
+      ...course,
+      subjectId: course.subject_id,
+      collegeWide: course.college_wide,
+      sequentialUnlock: course.sequential_unlock,
+      owner: { name: course.ownerName },
+      subject: course.subId ? { id: course.subId, code: course.subCode!, name: course.subName! } : null,
+      subjectMappings: mappings.map(subject => ({ subject })),
+      targets,
+      lessons: lessons.map(l => ({
+        ...l,
+        media: media.filter(m => m.lessonId === l.id).map(({ lessonId: _lid, ...m }) => m),
+        progress: progressRows.filter(p => p.lessonId === l.id).map(({ position, completed }) => ({ position, completed }))
+      })),
+      enrollments: enrollments.map(user => ({ user }))
+    };
+  }
+
+  @Post(':id/lessons')
+  async lesson(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({ title: z.string().trim().min(1).max(160), unit: z.string().trim().min(1).max(120), chapter: z.string().trim().min(1).max(120), position: z.number().int().positive(), duration: z.number().int().min(1).max(86400) }), body);
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne(`SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" IN ('DRAFT', 'PUBLISHED', 'ACTIVE')`, [id, ...sc.params]);
+      if (!course) throw new ForbiddenException('This course is outside your scope or does not accept new topics');
+      return tx.queryOne(
+        `INSERT INTO "Lesson" ("id", "courseId", "title", "unit", "chapter", "position", "duration") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+        [randomUUID(), id, data.title, data.unit, data.chapter, data.position, data.duration]
+      );
+    }, 'SERIALIZABLE');
+  }
+
+  @Patch(':id/lessons/:lessonId')
+  async updateLesson(@Req() req: AuthRequest, @Param('id') id: string, @Param('lessonId') lessonId: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      title: z.string().trim().min(1).max(160),
+      unit: z.string().trim().min(1).max(120),
+      chapter: z.string().trim().min(1).max(120),
+      duration: z.number().int().min(1).max(86400)
+    }).partial().strict(), body);
+    const sc = scopeSql(actor, 'c', 2);
+    const course = await this.db.queryOne(`SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" IN ('DRAFT', 'PUBLISHED', 'ACTIVE')`, [id, ...sc.params]);
+    if (!course) throw new ForbiddenException('This course is outside your scope or cannot be edited');
+    const entries = Object.entries(data).filter(([, v]) => v !== undefined);
+    if (!entries.length) return { id: lessonId };
+    const sets = entries.map(([k], idx) => `"${k}" = $${idx + 1}`).join(', ');
+    const count = await this.db.execute(
+      `UPDATE "Lesson" SET ${sets} WHERE "id" = $${entries.length + 1} AND "courseId" = $${entries.length + 2}`,
+      [...entries.map(([, v]) => v), lessonId, id]
+    );
+    if (!count) throw new BadRequestException('Lesson not found in this course');
+    return { id: lessonId };
+  }
+
+  @Post(':id/enroll')
+  async enroll(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const { studentId } = input(z.object({ studentId: identifier.optional() }), body ?? {});
+    const staff = Boolean(canCreate(actor) && studentId);
+    const placement = staff ? null : await this.db.queryOne<{
+      sectionId: string | null; branchId: string | null; deptId: string | null; semesterId: string | null; yearOfStudyId: string | null;
+    }>(
+      `SELECT COALESCE(ssa."section_id", u."sectionId") AS "sectionId",
+              s."branchId" AS "branchId",
+              b."departmentId" AS "deptId",
+              s."semester_id" AS "semesterId",
+              s."year_of_study_id" AS "yearOfStudyId"
+       FROM "User" u
+       LEFT JOIN "student_section_assignments" ssa ON ssa."student_id" = u."id" AND ssa."active" = true
+       LEFT JOIN "AcademicSection" s ON s."id" = COALESCE(ssa."section_id", u."sectionId")
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE u."id" = $1
+       LIMIT 1`,
+      [actor.id]
+    );
+    const studentDeptId = placement?.deptId ?? actor.departmentId;
+    const studentSectionId = placement?.sectionId ?? null;
+    const studentBranchId = placement?.branchId ?? null;
+    const studentSemId = placement?.semesterId ?? null;
+    const studentYearId = placement?.yearOfStudyId ?? null;
+
+    let course: CourseRecord | null = null;
+    if (staff) {
+      const sc = scopeSql(actor, 'c', 3);
+      course = await this.db.queryOne<CourseRecord>(
+        `SELECT c.* FROM "Course" c WHERE c."id" = $1 AND c."status"::text = ANY($2) AND (${sc.sql})`,
+        [id, published, ...sc.params]
+      );
+    } else {
+      course = await this.db.queryOne<CourseRecord>(
+        `SELECT c.* FROM "Course" c
+         WHERE c."id" = $1 AND c."status"::text = ANY($2) AND c."category" <> 'MANDATORY'
+           AND (
+             c."college_wide" = true
+             OR (
+               (c."departmentId" IS NULL OR c."departmentId" = $3)
+               AND (c."audienceSectionId" IS NULL OR c."audienceSectionId" = $4)
+               AND (
+                 NOT EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id")
+                 OR ($4::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."section_id" = $4))
+                 OR ($5::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."branch_id" = $5 AND ct."section_id" IS NULL))
+                 OR ($3::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."department_id" = $3 AND ct."branch_id" IS NULL AND ct."section_id" IS NULL))
+                 OR ($6::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."semester_id" = $6 AND ct."section_id" IS NULL))
+                 OR ($7::text IS NOT NULL AND EXISTS (SELECT 1 FROM "course_targets" ct WHERE ct."course_id" = c."id" AND ct."year_of_study_id" = $7 AND ct."semester_id" IS NULL AND ct."section_id" IS NULL))
+               )
+             )
+           )`,
+        [id, published, studentDeptId, studentSectionId, studentBranchId, studentSemId, studentYearId]
+      );
+    }
+    if (!staff && course && !course.college_wide && course.audienceSectionId && course.audienceSectionId !== studentSectionId) {
+      throw new ForbiddenException('This course is assigned to another section');
+    }
+    if (!course || (!staff && !has(actor, 'STUDENT'))) throw new ForbiddenException();
+    const userId = staff ? studentId! : actor.id;
+    const validUser = await this.db.queryOne(
+      `SELECT "id" FROM "User" WHERE "id" = $1 AND "active" = true AND 'STUDENT'::"Role" = ANY("roles")
+         AND ($2::boolean = true OR $3::text IS NULL OR "departmentId" = $3)`,
+      [userId, Boolean(course.college_wide), course.departmentId]
+    );
+    if (!validUser) throw new ForbiddenException();
+    return this.db.queryOne(
+      `INSERT INTO "Enrollment" ("id", "courseId", "userId") VALUES ($1, $2, $3)
+       ON CONFLICT ("courseId", "userId") DO UPDATE SET "courseId" = EXCLUDED."courseId"
+       RETURNING *`,
+      [randomUUID(), id, userId]
+    );
+  }
+
+  private async transition(actor: ReturnType<typeof userFrom>, id: string, from: CourseStatus, to: CourseStatus) {
+    if (to === 'PENDING_REVIEW' ? !canCreate(actor) : !has(actor, 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN')) throw new ForbiddenException();
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne<CourseRecord & { lessonCount: string }>(
+        `SELECT c.*, (SELECT COUNT(*) FROM "Lesson" l WHERE l."courseId" = c."id")::text AS "lessonCount"
+         FROM "Course" c WHERE c."id" = $1 AND (${sc.sql})`,
+        [id, ...sc.params]
+      );
+      if (!course) throw new ForbiddenException();
+      if (course.status !== from) throw new ConflictException('Course is not in the expected status');
+      if (to === 'PENDING_REVIEW' && Number(course.lessonCount) === 0) throw new BadRequestException('Add a lesson before submitting');
+      const count = await tx.execute(`UPDATE "Course" SET "status" = $1 WHERE "id" = $2 AND "status" = $3`, [to, id, from]);
+      if (!count) throw new ConflictException();
+      await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, $3, $4)`, [randomUUID(), actor.id, to, id]);
+      return { status: to };
+    }, 'SERIALIZABLE');
+  }
+
+  @Post(':id/submit-review')
+  submit(@Req() req: AuthRequest, @Param('id') id: string) { return this.transition(userFrom(req), id, 'DRAFT', 'PENDING_REVIEW'); }
+  @Post(':id/approve')
+  approve(@Req() req: AuthRequest, @Param('id') id: string) { return this.transition(userFrom(req), id, 'PENDING_REVIEW', 'APPROVED'); }
+  @Post(':id/publish')
+  publish(@Req() req: AuthRequest, @Param('id') id: string) { return this.transition(userFrom(req), id, 'APPROVED', 'PUBLISHED'); }
+
+  @Get(':id/eligible-students')
+  async students(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const course = await courseAccess(this.db, actor, id);
+    return this.db.queryAll<{ id: string; name: string; pin: string | null }>(
+      `SELECT "id", "name", "pin" FROM "User"
+       WHERE "active" = true AND 'STUDENT' = ANY("roles") AND ($1::text IS NULL OR "departmentId" = $1)
+       ORDER BY "name" ASC LIMIT 100`,
+      [course.departmentId]
+    );
+  }
+}

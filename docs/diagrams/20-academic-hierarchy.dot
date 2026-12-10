@@ -1,0 +1,20 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="GIET Polytechnic academic hierarchy", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="GIET Polytechnic College"];
+n1 [label="Department"];
+n2 [label="Branch / Sub-branch"];
+n3 [label="Academic Year & Semester"];
+n4 [label="Academic Section"];
+n5 [label="Class Teacher & Subject Faculty"];
+n6 [label="Section Subjects & Courses"];
+n7 [label="Registered Students (PIN)"];
+n0 -> n1;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n4 -> n6;
+n4 -> n7;
+}

@@ -1,0 +1,20 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Proposed NEXUS integration", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="College identity service"];
+n1 [label="Academic directory"];
+n2 [label="Institutional notifications"];
+n3 [label="Identity adapter"];
+n4 [label="Academic data adapter"];
+n5 [label="Notification adapter"];
+n6 [label="LMS portal and API"];
+n7 [label="Independent LMS database"];
+n0 -> n3;
+n1 -> n4;
+n2 -> n5;
+n3 -> n6;
+n4 -> n6;
+n6 -> n5;
+n6 -> n7;
+}

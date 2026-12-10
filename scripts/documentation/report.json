@@ -1,0 +1,238 @@
+[
+  [
+    "NEXUS LMS — GIET Polytechnic College",
+    "Centralized academic hierarchy, section workspaces, physical notebook evaluation engine and competition ranking platform."
+  ],
+  [
+    "Abstract",
+    "NEXUS LMS integrates GIET Polytechnic College's institutional academic structure into one unified workspace spanning Institution, Department, Branch, Academic Year, Year of Study, Semester and Section. Faculty author multi-targeted courses, publish them through departmental approval workflows, assign daily lessons, and evaluate handwritten student physical notebooks via rubric-backed Evaluation Registers.",
+    "The backend evaluation engine enforces strict separation between browser video telemetry (unique covered duration), mandatory daily activity completion, laboratory practical observations, assignment scores, and physical notebook verification. Configurable weighted evaluation schemes (defaulting to 20% Physical Notes, 20% Assignments, 20% Practicals and 40% Internal Exams) compute subject totals while marking missing required assessments as INCOMPLETE rather than zero.",
+    "After final result publication, published marks remain immutable unless amended through an approved ResultCorrection workflow. A competition RANK() engine produces cohort standings across Section, Class, Branch and Department scopes, while an optional alias-protected Achievement Leaderboard protects student privacy. All 9 migrations deployed non-destructively to live Neon PostgreSQL."
+  ],
+  [
+    "Table of contents",
+    "Cover and abstract, pages 1–2",
+    "Table of contents and list of figures, pages 3–4",
+    "Introduction, hierarchy objectives and scope, pages 5–8",
+    "Academic structure, section workspace and faculty roles, pages 9–14",
+    "Architecture, UML, physical verification and marks engine, pages 15–21",
+    "Database schema, Neon migration and ER design, pages 22–26",
+    "Backend APIs, frontend portals and source code guide, pages 27–32",
+    "Security, automated testing and Neon results, pages 33–35",
+    "Application workspaces and screenshots, pages 36–38",
+    "Future enhancements, conclusion and references, pages 39–40"
+  ],
+  [
+    "List of figures",
+    "Figure 1. Institutional hierarchy (GIET Polytechnic), page 8",
+    "Figure 2. Course enrollment & multi-targeting, page 10",
+    "Figure 3. System architecture & storage boundary, page 15",
+    "Figure 4. Portal use cases across seven roles, page 16",
+    "Figure 5. Backend controller & service relationships, page 17",
+    "Figure 6. Physical notes verification sequence, page 18",
+    "Figure 7. Weighted marks & result engine, page 19",
+    "Figure 8. Competition ranking & privacy architecture, page 20",
+    "Figure 9. Normalized Neon entity relationships, page 22",
+    "Figure 10. Data flow level 1, page 23",
+    "Figure 11. Authentication & refresh rotation, page 28",
+    "Figure 12. Presigned B2 upload workflow, page 29",
+    "Figure 13. HTTP Range video streaming & resume, page 30",
+    "Figure 14. Daily learning & physical notebook workflow, page 31",
+    "Figure 15. Student portal & results dashboard, page 36",
+    "Figure 16. Lecturer workspace & verification register, page 37",
+    "Figure 17. Principal executive & department telemetry, page 38",
+    "Figure 18. Future institutional enhancements, page 39"
+  ],
+  [
+    "Introduction",
+    "Diploma engineering education at GIET Polytechnic College requires coordinated tracking of theory lectures, laboratory experiments, handwritten physical notebooks and multi-section assessments.",
+    "NEXUS LMS replaces disconnected spreadsheets by linking every student PIN, Class Teacher appointment, Subject Faculty allocation, Laboratory Technician mapping, multi-target course, physical notebook requirement, evaluation register, marks ledger and rank snapshot to one shared PostgreSQL hierarchy.",
+    "Digital note editors, rich-text editors, draft autosaving and digital student note uploads remain permanently excluded so students prepare handwritten notebooks verified directly by subject faculty.",
+    "Who uses NEXUS LMS? Students, Lecturers (Class Teachers and Subject Faculty), Laboratory Technicians, HODs, Vice Principals, Principals and System Administrators.",
+    "Why store PINs as strings? String PINs (such as 0024-CS-001) preserve leading zeros and sort naturally across alphanumeric ranges."
+  ],
+  [
+    "Project objectives and institutional scope",
+    "Anchor every academic module to GIET Polytechnic College's canonical hierarchy: Institution -> Department -> Branch -> Academic Year -> Year of Study -> Semester -> Section, while delivering a 17-tab Section Workspace with persistent Zustand context.",
+    "Included: Argon2id authentication (8+ character passwords), role-adaptive portals, Academic Explorer, Class Teacher & Subject Faculty allocation, Complete Student Directory, Multi-Target Courses, Backblaze B2 / local HTTP Range playback, rubric-backed Physical Notes Evaluation Register across 10 statuses, configurable 100%-weight marks schemes, Result Publication & Corrections, Competition Rankings & Alias Leaderboards, Executive Recharts telemetry, Certificates and CSV/PDF reports.",
+    "Intentionally excluded: Online rich-text notes editors, digital note file attachments, handwritten notes photo uploads and student self-verification. SMTP notifications remain disabled (SMTP_ENABLED=false) until manually configured."
+  ],
+  [
+    "Institutional hierarchy and reference workflow",
+    "GIET Polytechnic College sits at the root of the academic model, owning Departments, Branches (including nested sub-branches), Academic Years (e.g. 2026-2027), Years of Study, Semesters and Academic Sections.",
+    "Every Section links directly to its active Class Teacher, mapped Section Subjects, Theory/Practical Subject Faculty assignments, Laboratory Technicians, active student placements (StudentSectionAssignment), published courses, physical notebook registers and cohort results.",
+    "#20-academic-hierarchy",
+    "How are unplaced legacy records surfaced? GET /api/academics/incomplete-mappings highlights students without sections, sections without class teachers and courses missing subject mappings."
+  ],
+  [
+    "Centralized Academic Explorer and persisted context",
+    "Authorized faculty, HODs, Vice Principals, Principals and Administrators browse Departments, Branches, Academic Years, Semesters and Sections in the centralized Academic Explorer (/academics).",
+    "Selecting any section persists departmentId, branchId, academicYearId, semesterId, sectionId, subjectId and evaluationPeriodId in a Zustand localStorage store (useAcademicContext) so switching tabs or workspaces never loses context.",
+    "What problem does persisted academic context solve? Faculty avoid repeatedly re-selecting the same department, branch, semester and section while grading."
+  ],
+  [
+    "Section Workspace and multi-target courses",
+    "Opening any section launches its 17-tab Section Workspace: Overview, Students, Class Teacher, Subject Faculty, Subjects, Courses, Study Materials, Assignments, Practicals, Physical Notes, Evaluation Register, Marks Register, Academic Results, Rankings, Leaderboard, Announcements and Reports.",
+    "Multi-target course mapping allows one course to serve college-wide cohorts, multiple branches, multiple semesters, or selected sections via CourseTarget and CourseSubject, with optional sequential video lesson unlocking.",
+    "#10-course-enrollment",
+    "#11-course-publication"
+  ],
+  [
+    "Complete Student Directory and Academic Profile",
+    "Every section lists its active registered students in natural alphanumeric PIN order alongside serial number, email, assigned class teacher, enrolled courses, physical notes status, published percentage, section rank and account status.",
+    "Clicking any student's PIN or name opens the Student Academic Profile (/students/:id/profile) combining personal details, institutional placement history, course progress, physical notebook remarks, assignments, practicals, published results, cohort ranks and certificates.",
+    "Authorized Class Teachers and HODs register students directly into a section; students cannot self-modify their PIN, email or institutional placement."
+  ],
+  [
+    "Class Teacher and Subject Faculty governance",
+    "HODs and Administrators assign any active lecturer as primary Class Teacher to a section, automatically closing any prior active tenure with an endDate and logging an AcademicAssignmentHistory event.",
+    "Subject Faculty allocations map faculty to a Subject and Section by responsibility (THEORY or PRACTICAL) with effective start and end dates. One lecturer can teach multiple subjects across sections, while separate faculty can handle Theory and Practical instruction.",
+    "Important authorization rule: Class Teachers oversee section students and reports, but cannot modify subject marks or physical notebook evaluations belonging to another subject lecturer (HTTP 403 Forbidden)."
+  ],
+  [
+    "Laboratory Technician integration and practical boundaries",
+    "Laboratory Technicians assigned to a section access practical sessions via courseAccess allocation queries, recording experiment topics, observations and physical practical notebook receipt on PracticalRecord entries.",
+    "Final practical marks remain exclusively controlled by mapped Subject Faculty, HODs, Vice Principals or Principals; calls from LAB_TECHNICIAN to PATCH /api/practicals/:id/grade return HTTP 403 Forbidden.",
+    "#17-laboratory"
+  ],
+  [
+    "Limitations of fragmented tracking systems",
+    "When video links live online while physical notebook checks remain on paper, instructors cannot tell whether students finished assigned video lessons before submitting notebooks, and manual mark sheets invite arithmetic errors or silent zeroing of pending exams.",
+    "NEXUS LMS prevents both failures by computing server-side video completion from merged watched intervals (90% threshold) and refusing to treat missing required evaluation components as zero."
+  ],
+  [
+    "System architecture and layered stack",
+    "React 19 + TypeScript + Vite render the client portal alongside TanStack Query, React Router, Zustand and Recharts. NestJS 11 + Zod validate REST JSON requests and enforce JWT + RBAC guards.",
+    "Prisma ORM executes typed ACID queries and advisory locks against Neon PostgreSQL, while Backblaze B2 S3 presigned URLs and local signed HTTP Range tickets stream course videos and PDF study materials.",
+    "#01-system-architecture"
+  ],
+  [
+    "Role-based use cases across seven portals",
+    "Adaptive navigation presents tailored menus per role: Students open My Results & Ranks, Leaderboard, Catalog and Daily Learning; Lecturers open Academic Explorer, My Classes (displaying Class Teacher desk only when assigned), My Subjects and Verification; HODs, Vice Principals and Principals open Executive Monitoring and Corrections.",
+    "#03-use-cases"
+  ],
+  [
+    "Backend controllers and domain services",
+    "Seven controllers expose the REST surface: AuthController, CoursesController, LearningController, OperationsController, AcademicStructureController, SectionsController and EvaluationController.",
+    "AcademicScopeService manages section/department/grading authorization and natural PIN collation; evaluation-engine.ts houses reusable calculation, weight validation, ranking and PDF builder helpers.",
+    "#04-class-model"
+  ],
+  [
+    "Physical Notes Evaluation Register workflow",
+    "Faculty open the spreadsheet-style Physical Notes Evaluation Register to score physical notebooks individually or in bulk with confirmation across all ten statuses: NOT_SUBMITTED, RECEIVED, UNDER_EVALUATION, EVALUATED, CORRECTIONS_REQUIRED, RESUBMISSION_PENDING, RESUBMITTED, VERIFIED, OVERDUE and EXEMPTED.",
+    "#06-review-sequence",
+    "#15-notes-review"
+  ],
+  [
+    "Weighted evaluation engine and completeness rules",
+    "Weighted Evaluation Schemes configure component categories (default 20% Physical Notes, 20% Assignments, 20% Practicals, 40% Internal Exam, summing to 100%). Validation rejects negative or out-of-range marks before persistence.",
+    "During result calculation, calculateSubjectEvaluation scales each category accurately and marks any student missing a required category as INCOMPLETE rather than averaging missing assessments as zero.",
+    "#21-evaluation-marks-engine"
+  ],
+  [
+    "Competition ranking engine and privacy leaderboard",
+    "The ranking engine evaluates PostgreSQL RANK() window logic alongside deterministic tie-aware ranking (95 -> #1, 90 -> #2, 90 -> #2, 85 -> #4) across SECTION, CLASS, BRANCH and DEPARTMENT scopes.",
+    "Incomplete candidates receive rank: null and PENDING_RESULT; multi-section cohorts check scheme comparability first; and peer leaderboards honor student opt-in preferences and custom display aliases.",
+    "#22-ranking-architecture"
+  ],
+  [
+    "Database schema and Neon entity relationships",
+    "The normalized Prisma schema models 32 institutional entities including Institution, Department, Branch, AcademicYear, YearOfStudy, Semester, AcademicSection, Subject, SectionSubject, StudentSectionAssignment, ClassTeacherAssignment, SubjectFacultyAssignment, EvaluationScheme, StudentSubjectMark, StudentAcademicResult, StudentRankSnapshot and ResultCorrection.",
+    "#02-entity-relationship"
+  ],
+  [
+    "Data flow across academic and media paths",
+    "Academic operations travel over authenticated REST endpoints into Neon PostgreSQL, whereas binary video and PDF study materials bypass the Node server via time-limited signed Backblaze B2 URLs.",
+    "#08-data-flow-level-1",
+    "Database fields in AcademicSection — id String, branchId String, academicYearId String?, yearOfStudyId String?, semesterId String?, name String, semester String, createdAt DateTime."
+  ],
+  [
+    "Non-destructive Neon database migration",
+    "Migration 20261204000000_academic_architecture_restructuring executed safely on live Neon PostgreSQL, creating all new academic tables, seeding GIET Polytechnic College, 2026-2027, 8 evaluation categories, and the default 20/20/20/40 scheme while backfilling existing sections, subjects, courses and submissions.",
+    "Zero existing user accounts, courses, lessons or enrollments on Neon were dropped or truncated."
+  ],
+  [
+    "Physical verification, audit logs and constraints",
+    "Every notebook evaluation appends immutable snapshots to physical_notes_verifications and physical_notes_review_history, and automatically synchronizes published scores into EvaluationRecord under the PHYSICAL_NOTES category.",
+    "Database fields in PhysicalNoteSubmission — id, requirementId, studentId, courseId, sectionId, subjectId, evaluationPeriodId, academicDate, expectedDate, actualSubmissionDate, status, submissionStatus, maxMarks, awardedMarks, isDraft, publishedAt, facultyId, verifiedAt, remarks, correctionsRequired."
+  ],
+  [
+    "Result publication and approved correction governance",
+    "Once POST /api/results/publish freezes StudentAcademicResult snapshots and issues student notifications, attempts to silently edit EvaluationRecord return 409 Conflict.",
+    "Faculty must submit a justified ResultCorrection request; only HODs, Vice Principals or Principals can approve/reject via POST /api/results/corrections/:id/approve, updating resultVersion and recalculating downstream StudentSubjectMark and StudentAcademicResult totals."
+  ],
+  [
+    "Academic structure and section APIs",
+    "GET /api/academics/tree returns the full hierarchy, evaluation periods, categories, weighted schemes and ranking configs; POST endpoints manage departments, branches, years, periods, sections and subjects.",
+    "Section endpoints (/sections/:id/overview, /students, /students/assign, /faculty, /class-teacher, /subject-faculty, /lab-technicians, /subjects) drive every tab of the Section Workspace.",
+    "Database fields in EvaluationScheme — id, name, subjectId?, courseId?, sectionId?, evaluationPeriodId?, version, isDefault, active, components EvaluationSchemeComponent[]."
+  ],
+  [
+    "Authentication and session security implementation",
+    "AuthController authenticates via institutional email, student PIN or employee ID using Argon2id hashes (minimum 8-character passwords), rotated HTTP-only refresh cookies and active-account AuthGuard verification.",
+    "#09-authentication"
+  ],
+  [
+    "Media reservations, advisory locks and B2 uploads",
+    "PostgreSQL advisory locks serialize storage quota checks during concurrent media reservations. Presigned PUT URLs direct lesson MP4s and study PDFs straight to Backblaze B2 without buffering large streams in API memory.",
+    "#12-video-upload",
+    "Database fields in Media — id, courseId, lessonId?, key, name, provider, mime, bytes, state, expiresAt, createdAt."
+  ],
+  [
+    "HTTP 206 video streaming and unique coverage",
+    "Authorized learners receive short-lived playback URLs supporting byte-range seeking and automatic resume. Reported intervals are deduplicated on the server to calculate exact lesson completion percentage.",
+    "#13-video-streaming"
+  ],
+  [
+    "Daily learning tracker and rubric scoring",
+    "Students inspect read-only daily learning checklists showing lesson coverage percentage, activity completion confirmation, physical notebook verification remarks and personal notifications via GET /api/daily-learning/notifications.",
+    "#14-daily-learning",
+    "Database fields in EvaluationRubric — id, name, subjectId?, courseId?, evaluationPeriodId?, maxMarks, criteria JSON, createdById."
+  ],
+  [
+    "Executive monitoring, Recharts telemetry and PDF/CSV reports",
+    "GET /api/monitoring/executive aggregates institutional and departmental metrics, rendered in ExecutiveDashboardPage alongside responsive Recharts comparison bar charts of student rosters, verified notebooks and average percentages.",
+    "GET /api/reports/academic streams formula-neutralized CSV registers and formatted multi-row A4 landscape PDF documents via buildSimplePdf for RESULTS, RANKINGS, PHYSICAL_NOTES and FACULTY_ALLOCATION.",
+    "#16-authority-monitoring"
+  ],
+  [
+    "Role-based access control and data protection",
+    "All sensitive routes verify role authority and departmental/section scope before touching Prisma models. Cross-department HOD requests, student self-verification calls, Lab Technician grading attempts and cross-subject Class Teacher edits return HTTP 403 Forbidden.",
+    "Connection errors and single-connection pool contention inside interactive transactions were hardened by caching schemes prior to transaction boundaries and passing transaction clients explicitly."
+  ],
+  [
+    "Automated verification, build and Neon results",
+    "Unit suites (evaluation-engine.test.ts and rules.test.ts) verify 10 test groups: mark bounds, weight validation, INCOMPLETE vs exempted evaluation, tie-aware RANK(), scheme comparability guards, natural alphanumeric PIN collation, PDF generation, Kolkata dates, video overlap merging and CSV formula safety.",
+    "Two full NestJS + PGlite integration suites (workflow.test.ts) verify every acceptance workflow across all 30+ requirements — totaling 12/12 passing tests with 0 failures in 16.2s. @nexus/api tsc compilation succeeded (0 errors), @nexus/web Vite built 2,061 modules cleanly, and live Neon PostgreSQL executed migration 20261204000000 with zero data loss."
+  ],
+  [
+    "Student portal and published results workspace",
+    "Students inspect personal marks, consolidated percentages, physical notebook remarks, official Section/Class/Branch/Department ranks, optional display alias controls and issued GIET Polytechnic certificates.",
+    "#student-dashboard.png",
+    "Use My Results & Ranks (/my-results) alongside Daily Learning (/daily) during student demonstrations."
+  ],
+  [
+    "Lecturer Class Teacher desk and Verification Register",
+    "Lecturers navigate My Classes and My Subjects, manage section rosters when appointed Class Teacher, and score physical notebooks inside the Section Evaluation Register.",
+    "#lecturer-dashboard.png",
+    "#video-player.png"
+  ],
+  [
+    "Principal executive portal and laboratory practicals",
+    "Institutional leadership views Recharts departmental comparison bar charts, executive counts, weighted scheme administration, approved result correction queues, ranking registers and PDF report exports.",
+    "#principal-dashboard.png",
+    "#laboratory-dashboard.png"
+  ],
+  [
+    "Future enhancements and conclusion",
+    "NEXUS LMS achieves full centralization of GIET Polytechnic College's academic hierarchy, faculty governance, physical notebook evaluation registers, weighted evaluation engine and competition rankings on Neon PostgreSQL.",
+    "Future institutional milestones include live Backblaze B2 bucket credential cutover verification, optional institutional SMTP activation and campus SSO identity synchronization.",
+    "#18-future-nexus"
+  ],
+  [
+    "References",
+    "GIET Polytechnic College — Complete Academic Architecture Restructuring and Student Evaluation Engine Specification.",
+    "Checked-in implementation: apps/api, apps/web, apps/api/prisma/migrations/20261204000000_academic_architecture_restructuring, and automated suites under apps/api/tests.",
+    "React (https://react.dev), NestJS (https://docs.nestjs.com), Prisma (https://www.prisma.io/docs), Neon (https://neon.com/docs), Backblaze B2 S3 API, Recharts and Zustand."
+  ]
+]

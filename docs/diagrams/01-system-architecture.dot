@@ -1,0 +1,18 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="System architecture", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Portal browser"];
+n1 [label="NestJS REST API"];
+n2 [label="Prisma client"];
+n3 [label="PostgreSQL"];
+n4 [label="Private Backblaze B2"];
+n5 [label="Local media adapter"];
+n0 -> n1 [label="HTTPS"];
+n1 -> n2 [label="typed queries"];
+n2 -> n3 [label="SQL"];
+n1 -> n4 [label="sign and verify"];
+n0 -> n4 [label="direct PUT / GET"];
+n1 -> n5 [label="signed Range"];
+n0 -> n5 [label="local GET"];
+}

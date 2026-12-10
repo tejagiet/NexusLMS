@@ -1,0 +1,20 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Evaluation, weighted marks & result engine", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Physical Notes (20%)"];
+n1 [label="Assignments (20%)"];
+n2 [label="Practicals (20%)"];
+n3 [label="Internal Exam (40%)"];
+n4 [label="Weighted Scheme Engine"];
+n5 [label="Result Completeness Guard"];
+n6 [label="Published Academic Result"];
+n7 [label="Approved Result Correction"];
+n0 -> n4;
+n1 -> n4;
+n2 -> n4;
+n3 -> n4;
+n4 -> n5 [label="missing -> INCOMPLETE"];
+n5 -> n6 [label="publish + snapshot"];
+n6 -> n7 [label="HOD/Principal approves"];
+}

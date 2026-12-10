@@ -1,0 +1,18 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Video upload", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Instructor selects MP4"];
+n1 [label="Validate course and lesson"];
+n2 [label="Reserve quota"];
+n3 [label="Presign PUT"];
+n4 [label="Browser uploads bytes"];
+n5 [label="Verify object size"];
+n6 [label="Attach ready media"];
+n0 -> n1;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n5 -> n6;
+}

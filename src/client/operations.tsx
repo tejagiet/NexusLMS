@@ -1,0 +1,935 @@
+import { Link, useParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Building2, CheckCircle2, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users } from 'lucide-react';
+import { academicDate, academicDeadline, api, label } from './api';
+import type { CourseDetail, StudentAlert } from './types';
+import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
+
+type Submission = { id: string; body: string; score: number | null; feedback: string | null; user: { name: string } };
+type Assignment = { id: string; title: string; instructions: string; deadline: string; submissions: Submission[] };
+type Practical = { id: string; topic: string; date: string; observations: string; notebookReceived?: boolean; marks?: number | null; maxMarks?: number; verifiedAt: string | null; student: { name: string; pin?: string | null } };
+
+export function CourseOperations({ course, student, kind, role = '' }: { course: CourseDetail; student: boolean; kind: 'Assignments' | 'Practicals'; role?: string }) {
+  const path = '/courses/' + course.id + '/' + kind.toLowerCase();
+  const query = useQuery({ queryKey: [path], queryFn: () => api<(Assignment | Practical)[]>(path) });
+  const refresh = () => query.refetch();
+  const canGradePractical = ['LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL'].includes(role);
+  return <div className="stack"><ErrorMessage error={query.error}/>{query.isPending && <Loading/>}
+    {!student && <section className="panel"><h3>{kind === 'Assignments' ? 'Create assignment' : 'Record a practical'}</h3>
+      {kind === 'Assignments' ? <Form text="Create assignment" submit={async form => {
+        await api(path, 'POST', { ...Object.fromEntries(form), deadline: academicDeadline(form.get('deadline')) }); await refresh();
+      }}><Field name="title" title="Title"/><Area name="instructions" title="Instructions"/><Field name="deadline" title="Deadline (India time)" type="datetime-local"/></Form>
+      : <Form text="Record practical" submit={async form => {
+        await api(path, 'POST', {
+          ...Object.fromEntries(form),
+          notebookReceived: form.get('notebookReceived') === 'on',
+          maxMarks: Number(form.get('maxMarks') || 20)
+        });
+        await refresh();
+      }}>
+        <label>Student<select required name="studentId"><option value="">Select an enrolled student</option>{course.enrollments.map(({ user }) => <option key={user.id} value={user.id}>{user.pin ? `${user.pin} — ` : ''}{user.name}</option>)}</select></label>
+        <div className="form-row"><Field name="topic" title="Experiment"/><Field name="date" title="Academic date" type="date" defaultValue={academicDate()}/><Field name="maxMarks" title="Max Marks" type="number" min={1} defaultValue={20}/></div>
+        <label className="check"><input type="checkbox" name="notebookReceived"/> Physical practical notebook received</label>
+        <Area name="observations" title="Observations"/>
+      </Form>}</section>}
+    {query.isSuccess && !query.data.length && <Empty title={'No ' + kind.toLowerCase() + ' yet'}/>}
+    {query.data?.map(row => 'instructions' in row ? <article className="panel" key={row.id}><h3>{row.title}</h3><p>{row.instructions}</p><p className="muted">Due {new Date(row.deadline).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST</p>
+      {student && !row.submissions.length && Date.parse(row.deadline) > Date.now() && <Form text="Submit assignment" submit={async form => { await api('/assignments/' + row.id + '/submit', 'POST', { body: form.get('body') }); await refresh(); }}><Area name="body" title="Your response"/></Form>}
+      {row.submissions.map(submission => <div className="inset" key={submission.id}><strong>{submission.user.name}</strong><p className="preserve">{submission.body}</p>
+        {student ? <p>{submission.score === null ? 'Awaiting grading' : submission.score + ' / 100 · ' + (submission.feedback ?? '')}</p> :
+          <Form reset={false} text="Save grade" submit={async form => { await api('/submissions/' + submission.id + '/grade', 'PATCH', { score: Number(form.get('score')), feedback: form.get('feedback') }); await refresh(); }}>
+            <label>Score out of 100<input required name="score" type="number" min={0} max={100} defaultValue={submission.score ?? undefined}/></label><label>Feedback<textarea name="feedback" defaultValue={submission.feedback ?? ''}/></label>
+          </Form>}</div>)}</article>
+    : <article className="panel" key={row.id}><h3>{row.topic}</h3><span className="muted">{row.student.pin ? `${row.student.pin} — ` : ''}{row.student.name} · {row.date} · Notebook {row.notebookReceived ? 'Received' : 'Pending'}</span><p className="preserve">{row.observations}</p>
+      <div className="row wrap">
+        {row.verifiedAt ? <span className="pill">Verified</span> : student ? <span className="pill">Awaiting verification</span> : <Action run={async () => { await api('/practicals/' + row.id + '/verify', 'POST'); await refresh(); }}>Verify practical</Action>}
+        {row.marks !== null && row.marks !== undefined && <span className="pill">Marks: {row.marks} / {row.maxMarks ?? 20}</span>}
+      </div>
+      {!student && canGradePractical && (
+        <Form reset={false} text="Award practical marks (Faculty)" submit={async form => {
+          await api('/practicals/' + row.id + '/grade', 'PATCH', { marks: Number(form.get('marks')) });
+          await refresh();
+        }}>
+          <Field name="marks" title={`Faculty Practical Marks (Max ${row.maxMarks ?? 20})`} type="number" min={0} defaultValue={row.marks ?? undefined}/>
+        </Form>
+      )}
+    </article>)}</div>;
+}
+
+export type Notice = {
+  id: string;
+  authorId: string;
+  title: string;
+  body: string;
+  published: boolean;
+  createdAt: string;
+  noticeType?: string;
+  targetAudience?: string;
+  dispatchedAt?: string | null;
+  authorName?: string | null;
+  authorRole?: string | null;
+  dispatchedCount?: number;
+};
+
+type DispatchedNotification = {
+  id: string;
+  userId: string;
+  kind: string;
+  title: string;
+  message: string;
+  link: string | null;
+  readAt: string | null;
+  createdAt: string;
+  senderName?: string | null;
+  senderRole?: string | null;
+};
+
+const NOTICE_TYPE_OPTIONS = [
+  ['ACADEMIC_NOTICE', 'Academic Notice'],
+  ['URGENT_ALERT', 'Urgent Alert'],
+  ['PHYSICAL_NOTES', 'Physical Notes Alert'],
+  ['EXAM_SCHEDULE', 'Exam Schedule'],
+  ['RESULT_ALERT', 'Result Alert'],
+  ['ASSIGNMENT_ALERT', 'Assignment Alert'],
+  ['PRACTICAL_ALERT', 'Practical Alert'],
+  ['EVENT_CIRCULAR', 'Event Circular']
+] as const;
+
+const AUDIENCE_OPTIONS = [
+  ['ALL', 'Everyone (Students + All Staff Logins)'],
+  ['STUDENTS', 'Students Only'],
+  ['STAFF', 'Faculty & Staff Logins Only']
+] as const;
+
+function audienceLabel(value?: string) {
+  if (value === 'STUDENTS') return 'Students Only';
+  if (value === 'STAFF') return 'Faculty & Staff Logins';
+  return 'All Logins';
+}
+
+export function Notices({ student, userId }: { student: boolean; userId: string }) {
+  const client = useQueryClient();
+  const query = useQuery({ queryKey: ['notices'], queryFn: () => api<Notice[]>('/academic-notices') });
+  const inbox = useQuery({ queryKey: ['my-notifications', userId], queryFn: () => api<DispatchedNotification[]>('/notifications'), refetchInterval: 15_000 });
+  const alerts = useQuery({ queryKey: ['daily-alerts'], queryFn: () => api<StudentAlert[]>('/daily-learning/notifications'), enabled: student });
+  const sectionsQ = useQuery({ queryKey: ['dispatch-sections'], queryFn: () => api<{ id: string; name: string; semester: string; branchName?: string; branch?: { name: string } }[]>('/academics/sections'), enabled: !student });
+
+  const [noticeType, setNoticeType] = useState<string>('ACADEMIC_NOTICE');
+  const [targetAudience, setTargetAudience] = useState<string>('ALL');
+  const [sectionId, setSectionId] = useState<string>('');
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
+  const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [dispatchStatus, setDispatchStatus] = useState('');
+  const [dispatchError, setDispatchError] = useState<unknown>(null);
+
+  const unreadCount = (inbox.data ?? []).filter(item => !item.readAt).length;
+
+  const refreshAll = async () => {
+    await Promise.all([
+      query.refetch(),
+      inbox.refetch(),
+      client.invalidateQueries({ queryKey: ['my-notifications'] })
+    ]);
+  };
+
+  const sendNotice = async (publishNow: boolean) => {
+    if (!title.trim() || !message.trim()) return;
+    setDispatchBusy(true);
+    setDispatchStatus('');
+    setDispatchError(null);
+    try {
+      const res = await api<Notice & { dispatchedCount?: number }>('/academic-notices', 'POST', {
+        title: title.trim(),
+        body: message.trim(),
+        published: publishNow,
+        noticeType,
+        targetAudience,
+        sectionId: sectionId || null
+      });
+      setTitle('');
+      setMessage('');
+      setDispatchStatus(
+        publishNow
+          ? `Dispatched as "${label(noticeType)}" notification to ${res.dispatchedCount ?? 0} recipient login(s) and published to academic notices.`
+          : 'Saved notice as draft. Click "Publish & Dispatch" below when ready to send notifications.'
+      );
+      await refreshAll();
+    } catch (error) {
+      setDispatchError(error);
+    } finally {
+      setDispatchBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <PageTitle
+        tag="Communication & Dispatch"
+        title={student ? 'Notifications & Academic Notices' : 'Notification Dispatch & Academic Notices'}
+        description="Send, receive, and review typed academic notices, verification alerts, and circulars across all portal logins."
+      />
+      <div className="stack">
+        {!student && (
+          <section className="panel form-panel stack">
+            <div className="panel-head" style={{ marginBottom: 0 }}>
+              <div>
+                <h3>Dispatch Notice &amp; Notification</h3>
+                <small className="muted">Choose a notification category and target logins to send real-time web and mobile notifications.</small>
+              </div>
+              <span className="pill">{audienceLabel(targetAudience)}</span>
+            </div>
+            <ErrorMessage error={dispatchError} />
+            {dispatchStatus && <p className="success">{dispatchStatus}</p>}
+            <div className="form-row">
+              <label>
+                Notification type
+                <select value={noticeType} onChange={e => setNoticeType(e.target.value)}>
+                  {NOTICE_TYPE_OPTIONS.map(([val, text]) => <option key={val} value={val}>{text}</option>)}
+                </select>
+              </label>
+              <label>
+                Target logins / audience
+                <select value={targetAudience} onChange={e => setTargetAudience(e.target.value)}>
+                  {AUDIENCE_OPTIONS.map(([val, text]) => <option key={val} value={val}>{text}</option>)}
+                </select>
+              </label>
+            </div>
+            {Boolean(sectionsQ.data?.length) && (
+              <label>
+                Class section scope (optional)
+                <select value={sectionId} onChange={e => setSectionId(e.target.value)}>
+                  <option value="">All accessible sections / department-wide</option>
+                  {sectionsQ.data?.map(sec => (
+                    <option key={sec.id} value={sec.id}>
+                      {(sec.branch?.name || sec.branchName || '') ? `${sec.branch?.name || sec.branchName} · ` : ''}{sec.semester} · {sec.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label>
+              Title
+              <input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Lab Submission Deadline Extended" maxLength={160} />
+            </label>
+            <label>
+              Message
+              <textarea value={message} onChange={e => setMessage(e.target.value)} rows={3} placeholder="Write the academic notice or alert details..." />
+            </label>
+            <div className="row wrap">
+              <button
+                type="button"
+                className="primary"
+                disabled={dispatchBusy || !title.trim() || !message.trim()}
+                onClick={() => void sendNotice(true)}
+              >
+                {dispatchBusy ? 'Dispatching...' : 'Send & Dispatch Notification'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={dispatchBusy || !title.trim() || !message.trim()}
+                onClick={() => void sendNotice(false)}
+              >
+                Save as Draft
+              </button>
+            </div>
+          </section>
+        )}
+
+        <section className="panel alert-stack stack">
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <div>
+              <h3>Received Notifications Inbox ({inbox.data?.length ?? 0})</h3>
+              <small className="muted">Notifications dispatched to your login from faculty, administration, verification, and results.</small>
+            </div>
+            <div className="row wrap">
+              {unreadCount > 0 && <span className="pill">{unreadCount} unread</span>}
+              {unreadCount > 0 && (
+                <Action className="secondary" run={async () => { await api('/notifications/read-all', 'POST'); await refreshAll(); }}>
+                  Mark all read
+                </Action>
+              )}
+            </div>
+          </div>
+          {inbox.isPending && <Loading />}
+          {inbox.isSuccess && !inbox.data.length && <Empty title="No dispatched notifications yet" />}
+          {inbox.data?.map(item => (
+            <div className={'inset stack' + (!item.readAt ? ' notif-unread' : '')} key={item.id} style={{ gap: 6 }}>
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <div className="inline" style={{ flexWrap: 'wrap' }}>
+                  <span className="pill">{label(item.kind)}</span>
+                  {!item.readAt && <span className="status-pill status-pending_review">Unread</span>}
+                  <strong>{item.title}</strong>
+                </div>
+                <small className="muted">{new Date(item.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</small>
+              </div>
+              <p className="preserve" style={{ margin: 0 }}>{item.message}</p>
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <small className="muted">
+                  {item.senderName ? `Dispatched by ${item.senderName}${item.senderRole ? ` (${label(item.senderRole)})` : ''}` : 'System notification'}
+                </small>
+                <div className="inline">
+                  {item.link && item.link !== '/notices' && <Link className="text-link" to={item.link}>Open</Link>}
+                  {!item.readAt && (
+                    <Action className="ghost" run={async () => { await api(`/notifications/${item.id}/read`, 'POST'); await refreshAll(); }}>
+                      Mark read
+                    </Action>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </section>
+
+        {student && alerts.data && alerts.data.length > 0 && (
+          <section className="panel alert-stack">
+            <h3>Physical notebook &amp; verification notifications</h3>
+            {alerts.data.map(alert => (
+              <div className="inset" key={alert.id}>
+                <span className="pill">{label(alert.kind)}</span> <strong>{alert.title}</strong>
+                <p className="preserve">{alert.message}</p>
+                <small className="muted">{alert.date}</small>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {!student && (
+          <section className="panel form-panel">
+            <h3>Generate daily physical notes summary notice</h3>
+            <Form reset={false} text="Generate & Dispatch Daily Notice" submit={async form => {
+              await api('/academic-notices/generate-daily', 'POST', {
+                date: form.get('date'),
+                published: form.get('published') === 'on',
+                noticeType: 'PHYSICAL_NOTES',
+                targetAudience: 'ALL'
+              });
+              await refreshAll();
+            }}>
+              <Field title="Academic date" name="date" type="date" defaultValue={academicDate()} />
+              <label className="check"><input type="checkbox" name="published" defaultChecked /> Publish &amp; dispatch notifications immediately</label>
+            </Form>
+          </section>
+        )}
+
+        <section className="stack">
+          <div className="section-head" style={{ margin: 0 }}>
+            <h2>Academic Notices &amp; Circulars ({query.data?.length ?? 0})</h2>
+          </div>
+          <ErrorMessage error={query.error || inbox.error || alerts.error} />
+          {query.isPending && <Loading />}
+          {query.isSuccess && !query.data.length && <Empty title="No academic notices yet" />}
+          {query.data?.map(item => (
+            <article className="panel stack" key={item.id} style={{ gap: 8 }}>
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <div className="inline" style={{ flexWrap: 'wrap' }}>
+                  <span className="pill">{item.published ? 'Published' : 'Draft'}</span>
+                  <span className="pill">{label(item.noticeType || 'ACADEMIC_NOTICE')}</span>
+                  <span className="badge-muted">{audienceLabel(item.targetAudience)}</span>
+                </div>
+                <small className="muted">{new Date(item.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</small>
+              </div>
+              <h3 style={{ margin: 0 }}>{item.title}</h3>
+              <p className="preserve" style={{ margin: 0 }}>{item.body}</p>
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <small className="muted">
+                  {item.authorName ? `By ${item.authorName}${item.authorRole ? ` (${label(item.authorRole)})` : ''}` : ''}
+                  {typeof item.dispatchedCount === 'number' && item.published ? ` · Sent to ${item.dispatchedCount} login(s)` : ''}
+                </small>
+                {!item.published && (item.authorId === userId || !student) && (
+                  <Action run={async () => { await api('/academic-notices/' + item.id + '/publish', 'POST'); await refreshAll(); }}>
+                    Publish &amp; Dispatch
+                  </Action>
+                )}
+              </div>
+            </article>
+          ))}
+        </section>
+      </div>
+    </>
+  );
+}
+
+type AcademicDepartment = { id: string; name: string; code: string; branches: { id: string; parentId: string | null; name: string; sections: { id: string; name: string; semester: string }[] }[] };
+type AdminUser = { id: string; name: string; email: string; employeeId: string | null; pin?: string | null; departmentId: string | null; active: boolean; roles: string[] };
+type StorageUsage = { maxBytes: number; states: { state: string; bytes: number }[] };
+const semesters = ['First year (Semesters 1 and 2)', 'Semester 3', 'Semester 4', 'Semester 5', 'Semester 6'];
+
+function formatBytes(bytes: number) {
+  if (bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const val = bytes / Math.pow(1024, idx);
+  return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function AcademicStructure({ data, isPending, error, onRefresh }: {
+  data?: AcademicDepartment[];
+  isPending: boolean;
+  error: unknown;
+  onRefresh: () => Promise<unknown>;
+}) {
+  const [branchDepartment, setBranchDepartment] = useState('');
+  const [departmentId, setDepartmentId] = useState('');
+  const [search, setSearch] = useState('');
+  const branches = data?.find(department => department.id === departmentId)?.branches ?? [];
+  const create = (kind: string) => async (form: FormData) => {
+    await api('/admin/academic-structure', 'POST', { kind, ...Object.fromEntries(form) });
+    await onRefresh();
+  };
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!data) return [];
+    if (!q) return data;
+    return data.filter(d =>
+      [
+        d.name,
+        d.code,
+        ...d.branches.map(b => b.name),
+        ...d.branches.flatMap(b => b.sections.map(s => `${s.name} ${s.semester}`))
+      ].join(' ').toLowerCase().includes(q)
+    );
+  }, [data, search]);
+
+  return (
+    <section className="stack">
+      <ErrorMessage error={error} />
+      <div className="academic-create-grid">
+        <article className="panel">
+          <div className="panel-head">
+            <div>
+              <h3><Building2 size={17} /> Add department</h3>
+              <small className="muted">Create top-level academic departments</small>
+            </div>
+          </div>
+          <Form text="Add department" submit={create('department')}>
+            <Field name="name" title="Department name" />
+            <Field name="code" title="Department code" />
+          </Form>
+        </article>
+
+        <article className="panel">
+          <div className="panel-head">
+            <div>
+              <h3><FolderTree size={17} /> Add branch / sub-branch</h3>
+              <small className="muted">Link programs under a department</small>
+            </div>
+          </div>
+          <Form text="Add branch" submit={create('branch')}>
+            <label>Department
+              <select name="departmentId" value={branchDepartment} onChange={event => setBranchDepartment(event.target.value)} required>
+                <option value="">Select department</option>
+                {data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+              </select>
+            </label>
+            <label>Parent branch
+              <select key={branchDepartment} name="parentId">
+                <option value="">Create a main branch</option>
+                {data?.find(d => d.id === branchDepartment)?.branches.filter(b => !b.parentId).map(b => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+            </label>
+            <Field name="name" title="Branch or sub-branch name" />
+          </Form>
+        </article>
+
+        <article className="panel">
+          <div className="panel-head">
+            <div>
+              <h3><Layers size={17} /> Add section</h3>
+              <small className="muted">Register semester-wise class sections</small>
+            </div>
+          </div>
+          <Form text="Add section" submit={create('section')}>
+            <label>Department
+              <select required value={departmentId} onChange={event => setDepartmentId(event.target.value)}>
+                <option value="">Select department</option>
+                {data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+              </select>
+            </label>
+            <label>Branch
+              <select key={departmentId} name="branchId" required>
+                <option value="">Select branch</option>
+                {branches.map(b => (
+                  <option key={b.id} value={b.id}>
+                    {b.parentId ? branches.find(parent => parent.id === b.parentId)?.name + ' / ' + b.name : b.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>Semester
+              <select name="semester" required>
+                {semesters.map(semester => <option key={semester}>{semester}</option>)}
+              </select>
+            </label>
+            <Field name="name" title="Section name" />
+          </Form>
+        </article>
+      </div>
+
+      <article className="panel stack">
+        <div className="panel-head" style={{ flexWrap: 'wrap', gap: '12px' }}>
+          <div>
+            <h3>Institutional hierarchy ({filtered.length})</h3>
+            <small className="muted">Inspect departments, branches, and open any section workspace directly.</small>
+          </div>
+          <div className="toolbar" style={{ margin: 0, minWidth: 260 }}>
+            <input
+              aria-label="Filter academic structure"
+              placeholder="Search department, branch, or section..."
+              value={search}
+              onChange={event => setSearch(event.target.value)}
+            />
+          </div>
+        </div>
+        {isPending && <Loading />}
+        {!isPending && !filtered.length && <Empty title="No matching academic units" />}
+        <div className="stack">
+          {filtered.map(d => {
+            const totalSec = d.branches.reduce((sum, b) => sum + b.sections.length, 0);
+            return (
+              <div className="inset stack" key={d.id} style={{ gap: 10 }}>
+                <div className="section-head" style={{ margin: 0 }}>
+                  <div className="inline" style={{ flexWrap: 'wrap' }}>
+                    <span className="pin-badge">{d.code}</span>
+                    <strong>{d.name}</strong>
+                  </div>
+                  <div className="inline">
+                    <span className="pill">{d.branches.length} {d.branches.length === 1 ? 'branch' : 'branches'}</span>
+                    <span className="pill">{totalSec} {totalSec === 1 ? 'section' : 'sections'}</span>
+                  </div>
+                </div>
+                {d.branches.length ? (
+                  <div className="stack" style={{ gap: 8 }}>
+                    {d.branches.map(b => {
+                      const parentName = b.parentId ? d.branches.find(parent => parent.id === b.parentId)?.name : null;
+                      return (
+                        <div key={b.id} style={{ paddingLeft: b.parentId ? '1.25rem' : 0, borderLeft: b.parentId ? '2px solid var(--line)' : 'none' }}>
+                          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 4 }}>
+                            <span style={{ fontWeight: 600 }}>{parentName ? `${parentName} / ${b.name}` : b.name}</span>
+                            <small className="muted">{b.sections.length} {b.sections.length === 1 ? 'section' : 'sections'}</small>
+                          </div>
+                          {b.sections.length > 0 ? (
+                            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+                              {b.sections.map(s => (
+                                <Link key={s.id} className="secondary" style={{ padding: '4px 10px', fontSize: '.8rem' }} to={`/sections/${s.id}/overview`}>
+                                  {s.semester} · <strong>{s.name}</strong>
+                                </Link>
+                              ))}
+                            </div>
+                          ) : (
+                            <small className="muted">No sections assigned yet.</small>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <small className="muted">No branches registered in this department yet.</small>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </article>
+    </section>
+  );
+}
+
+export function Administration({ userId }: { userId: string }) {
+  const { view } = useParams();
+  const pages = {
+    'academic-structure': { title: 'Academic structure', icon: Building2, desc: 'Configure departments, branches, and class sections across the institution.' },
+    faculty: { title: 'Faculty', icon: UserPlus, desc: 'Onboard lecturers, lab technicians, and heads of department.' },
+    accounts: { title: 'Accounts', icon: Users, desc: 'Audit all institutional accounts, roles, and session activation status.' },
+    storage: { title: 'Storage', icon: HardDrive, desc: 'Monitor Backblaze / local media capacity and clean up expired reservations.' }
+  } as const;
+  const activeKey = (view && view in pages ? view : 'academic-structure') as keyof typeof pages;
+  const tabMeta = pages[activeKey];
+  const tab = tabMeta.title;
+
+  const client = useQueryClient();
+  const structure = useQuery({ queryKey: ['academic-structure'], queryFn: () => api<AcademicDepartment[]>('/admin/academic-structure') });
+  const users = useQuery({ queryKey: ['users'], queryFn: () => api<AdminUser[]>('/admin/users') });
+  const storage = useQuery({ queryKey: ['storage'], queryFn: () => api<StorageUsage>('/storage/usage') });
+
+  const [facultyQuery, setFacultyQuery] = useState('');
+  const [facultyRole, setFacultyRole] = useState('');
+  const [facultyDept, setFacultyDept] = useState('');
+  const [accountQuery, setAccountQuery] = useState('');
+  const [accountRole, setAccountRole] = useState('');
+  const [accountStatus, setAccountStatus] = useState('');
+
+  const deptCount = structure.data?.length ?? 0;
+  const branchCount = structure.data?.reduce((sum, d) => sum + d.branches.length, 0) ?? 0;
+  const sectionCount = structure.data?.reduce((sum, d) => sum + d.branches.reduce((bSum, b) => bSum + b.sections.length, 0), 0) ?? 0;
+
+  const allUsers = users.data ?? [];
+  const facultyUsers = useMemo(
+    () => allUsers.filter(u => u.roles.some(r => ['LECTURER', 'LAB_TECHNICIAN', 'HOD'].includes(r))),
+    [allUsers]
+  );
+  const activeAccountsCount = allUsers.filter(u => u.active).length;
+
+  const filteredFaculty = useMemo(() => {
+    const q = facultyQuery.trim().toLowerCase();
+    return facultyUsers.filter(u => {
+      if (facultyRole && !u.roles.includes(facultyRole)) return false;
+      if (facultyDept && u.departmentId !== facultyDept) return false;
+      if (!q) return true;
+      return [u.name, u.email, u.employeeId ?? ''].join(' ').toLowerCase().includes(q);
+    });
+  }, [facultyUsers, facultyQuery, facultyRole, facultyDept]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = accountQuery.trim().toLowerCase();
+    return allUsers.filter(u => {
+      if (accountRole && !u.roles.includes(accountRole)) return false;
+      if (accountStatus === 'active' && !u.active) return false;
+      if (accountStatus === 'inactive' && u.active) return false;
+      if (!q) return true;
+      return [u.name, u.email, u.employeeId ?? '', u.pin ?? '', ...u.roles].join(' ').toLowerCase().includes(q);
+    });
+  }, [allUsers, accountQuery, accountRole, accountStatus]);
+
+  const usedBytes = storage.data?.states.reduce((total, row) => total + row.bytes, 0) ?? 0;
+  const maxBytes = storage.data?.maxBytes ?? 0;
+  const storagePct = maxBytes > 0 ? Math.min(100, Math.round((usedBytes / maxBytes) * 100)) : 0;
+
+  return (
+    <>
+      <PageTitle tag="System administration" title={tab} description={tabMeta.desc} />
+
+      <div className="stats monitor-stats" style={{ marginBottom: '1rem' }}>
+        <article className="stat">
+          <span><Building2 size={18} /></span>
+          <strong>{deptCount}</strong>
+          <small>{branchCount} branches · {sectionCount} sections</small>
+        </article>
+        <article className="stat">
+          <span><UserCheck size={18} /></span>
+          <strong>{facultyUsers.length}</strong>
+          <small>Faculty &amp; lab staff ({facultyUsers.filter(u => u.active).length} active)</small>
+        </article>
+        <article className="stat">
+          <span><Users size={18} /></span>
+          <strong>{activeAccountsCount} / {allUsers.length}</strong>
+          <small>Active institutional accounts</small>
+        </article>
+        <article className="stat">
+          <span><HardDrive size={18} /></span>
+          <strong>{storage.data ? formatBytes(usedBytes) : '—'}</strong>
+          <small>{storage.data ? `${storagePct}% of ${formatBytes(maxBytes)} quota` : 'Loading capacity'}</small>
+        </article>
+      </div>
+
+      <div className="tabs" role="tablist" aria-label="Administration sections">
+        {Object.entries(pages).map(([path, meta]) => {
+          const Icon = meta.icon;
+          return (
+            <Link
+              key={path}
+              className={activeKey === path ? 'primary' : 'secondary'}
+              to={'/admin/' + path}
+              aria-current={activeKey === path ? 'page' : undefined}
+            >
+              <Icon size={15} /> {meta.title}
+            </Link>
+          );
+        })}
+      </div>
+
+      <div className="stack">
+        {activeKey === 'academic-structure' && (
+          <AcademicStructure
+            data={structure.data}
+            isPending={structure.isPending}
+            error={structure.error}
+            onRefresh={() => structure.refetch()}
+          />
+        )}
+
+        {activeKey === 'faculty' && (
+          <div className="admin-faculty-layout">
+            <section className="panel">
+              <h3><UserPlus size={18} /> Create faculty account</h3>
+              <p className="muted">Assign a department and institutional role. Staff can sign in with their email or employee ID.</p>
+              <ErrorMessage error={structure.error} />
+              <Form
+                text="Create faculty"
+                submit={async form => {
+                  await api('/admin/faculty', 'POST', Object.fromEntries(form));
+                  await users.refetch();
+                }}
+              >
+                <div className="form-row">
+                  <Field name="name" title="Full name" />
+                  <Field name="email" title="Institutional email" type="email" />
+                </div>
+                <div className="form-row">
+                  <Field name="employeeId" title="Employee ID" />
+                  <label>Role
+                    <select name="role" required>
+                      <option value="LECTURER">Lecturer</option>
+                      <option value="LAB_TECHNICIAN">Lab technician</option>
+                      <option value="HOD">Head of department</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="form-row">
+                  <label>Department
+                    <select name="departmentId" required defaultValue="">
+                      <option value="" disabled>Select department</option>
+                      {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+                    </select>
+                  </label>
+                  <Field name="password" title="Initial password (min 8 chars)" type="password" />
+                </div>
+              </Form>
+            </section>
+
+            <section className="panel stack">
+              <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <h3>Faculty directory ({filteredFaculty.length})</h3>
+                  <small className="muted">Teaching faculty, lab technicians, and heads of department</small>
+                </div>
+              </div>
+              <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
+                <input
+                  aria-label="Search faculty"
+                  placeholder="Search name, email, or employee ID..."
+                  value={facultyQuery}
+                  onChange={e => setFacultyQuery(e.target.value)}
+                />
+                <select aria-label="Filter faculty role" value={facultyRole} onChange={e => setFacultyRole(e.target.value)}>
+                  <option value="">All roles</option>
+                  <option value="LECTURER">Lecturer</option>
+                  <option value="LAB_TECHNICIAN">Lab technician</option>
+                  <option value="HOD">Head of department</option>
+                </select>
+                <select aria-label="Filter faculty department" value={facultyDept} onChange={e => setFacultyDept(e.target.value)}>
+                  <option value="">All departments</option>
+                  {structure.data?.map(d => <option key={d.id} value={d.id}>{d.code} — {d.name}</option>)}
+                </select>
+              </div>
+              <ErrorMessage error={users.error} />
+              {users.isPending && <Loading />}
+              {!users.isPending && !filteredFaculty.length && <Empty title="No matching faculty accounts" />}
+              {filteredFaculty.length > 0 && (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Faculty</th>
+                        <th>Employee ID</th>
+                        <th>Role</th>
+                        <th>Department</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredFaculty.map(u => {
+                        const dept = structure.data?.find(d => d.id === u.departmentId);
+                        return (
+                          <tr key={u.id}>
+                            <td>
+                              <strong>{u.name}</strong>
+                              <small style={{ display: 'block' }}>{u.email}</small>
+                            </td>
+                            <td>{u.employeeId ? <span className="pin-badge">{u.employeeId}</span> : '—'}</td>
+                            <td>
+                              <div className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
+                                {u.roles.map(r => <span key={r} className="pill">{label(r)}</span>)}
+                              </div>
+                            </td>
+                            <td>{dept ? `${dept.code} · ${dept.name}` : '—'}</td>
+                            <td>
+                              <span className={u.active ? 'status-pill status-published' : 'status-pill status-deleted'}>
+                                {u.active ? 'Active' : 'Inactive'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {activeKey === 'accounts' && (
+          <section className="panel stack">
+            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <h3>Institutional accounts ({filteredAccounts.length})</h3>
+                <small className="muted">Activate or deactivate user accounts and revoke active sessions.</small>
+              </div>
+            </div>
+            <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
+              <input
+                aria-label="Search accounts"
+                placeholder="Search name, email, PIN, or employee ID..."
+                value={accountQuery}
+                onChange={e => setAccountQuery(e.target.value)}
+              />
+              <select aria-label="Filter account role" value={accountRole} onChange={e => setAccountRole(e.target.value)}>
+                <option value="">All roles</option>
+                <option value="STUDENT">Student</option>
+                <option value="LECTURER">Lecturer</option>
+                <option value="LAB_TECHNICIAN">Lab technician</option>
+                <option value="HOD">Head of department</option>
+                <option value="VICE_PRINCIPAL">Vice principal</option>
+                <option value="PRINCIPAL">Principal</option>
+                <option value="ADMIN">Admin</option>
+              </select>
+              <select aria-label="Filter account status" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
+                <option value="">All statuses</option>
+                <option value="active">Active only</option>
+                <option value="inactive">Inactive only</option>
+              </select>
+            </div>
+            <ErrorMessage error={users.error} />
+            {users.isPending && <Loading />}
+            {!users.isPending && !filteredAccounts.length && <Empty title="No matching accounts" />}
+            {filteredAccounts.length > 0 && (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>User</th>
+                      <th>ID / PIN</th>
+                      <th>Department</th>
+                      <th>Roles</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredAccounts.map(user => {
+                      const dept = structure.data?.find(d => d.id === user.departmentId);
+                      const identityCode = user.pin || user.employeeId;
+                      return (
+                        <tr key={user.id}>
+                          <td>
+                            <strong>{user.name}</strong>
+                            <small style={{ display: 'block' }}>{user.email}</small>
+                          </td>
+                          <td>{identityCode ? <span className="pin-badge">{identityCode}</span> : '—'}</td>
+                          <td>{dept ? dept.code : 'Institution'}</td>
+                          <td>
+                            <div className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
+                              {user.roles.map(r => <span key={r} className="pill">{label(r)}</span>)}
+                            </div>
+                          </td>
+                          <td>
+                            <span className={user.active ? 'status-pill status-published' : 'status-pill status-deleted'}>
+                              {user.active ? 'Active' : 'Inactive'}
+                            </span>
+                          </td>
+                          <td>
+                            {user.id !== userId ? (
+                              <Action
+                                className="secondary"
+                                run={async () => {
+                                  if (!user.active || window.confirm('Deactivate this account and revoke its sessions?')) {
+                                    await api('/admin/users/' + user.id, 'PATCH', { active: !user.active });
+                                    await users.refetch();
+                                  }
+                                }}
+                              >
+                                {user.active ? 'Deactivate' : 'Activate'}
+                              </Action>
+                            ) : (
+                              <span className="pill"><ShieldCheck size={13} /> Current session</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeKey === 'storage' && (
+          <section className="panel stack">
+            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <h3><HardDrive size={18} /> Media capacity &amp; quota</h3>
+                <small className="muted">Track reserved and ready storage bytes across Backblaze B2 and local media.</small>
+              </div>
+              <Action
+                className="secondary"
+                run={async () => {
+                  await api('/storage/cleanup', 'POST');
+                  await client.invalidateQueries({ queryKey: ['storage'] });
+                }}
+              >
+                <Trash2 size={15} /> Clean up expired uploads
+              </Action>
+            </div>
+            <ErrorMessage error={storage.error} />
+            {storage.isPending && <Loading />}
+            {storage.data && (
+              <>
+                <div className="inset stack" style={{ gap: 8 }}>
+                  <div className="panel-head" style={{ marginBottom: 0 }}>
+                    <strong>{formatBytes(usedBytes)} used of {formatBytes(maxBytes)}</strong>
+                    <span className="pill">{storagePct}% allocated</span>
+                  </div>
+                  <div className="meter" aria-label={`Storage used ${storagePct}%`}>
+                    <div style={{ width: `${storagePct}%` }} />
+                  </div>
+                  <small className="muted">
+                    Exact usage: {usedBytes.toLocaleString()} / {maxBytes.toLocaleString()} bytes
+                  </small>
+                </div>
+
+                <div className="stats monitor-stats">
+                  {storage.data.states.length ? (
+                    storage.data.states.map(row => (
+                      <article className="stat" key={row.state}>
+                        <span>{row.state === 'READY' ? <CheckCircle2 size={18} /> : <Search size={18} />}</span>
+                        <strong>{formatBytes(row.bytes)}</strong>
+                        <small>{label(row.state)} ({row.bytes.toLocaleString()} bytes)</small>
+                      </article>
+                    ))
+                  ) : (
+                    <Empty title="No media objects stored yet" />
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function Rankings() {
+  const query = useQuery({ queryKey: ['rankings'], queryFn: () => api<{
+    rankingOptIn: boolean; name?: string; section: { name: string; semester: string; branch: { name: string } } | null;
+    rankings: { name: string; points: number; rank: number }[];
+  }>('/rankings') });
+  const section = query.data?.section;
+  return <><PageTitle title="Section achievement leaderboard" description={section ? [section.branch.name, section.semester, section.name].join(' / ') : undefined}/>
+    <section className="panel stack"><ErrorMessage error={query.error}/>{query.isPending && <Loading/>}
+      {query.isSuccess && !section && <p>Your section has not been assigned.</p>}
+      {section && <><p>Each verified notebook, practical, or course certificate earns achievement points. Leaderboard participation is optional and uses your official institutional student name{query.data?.name ? ` (${query.data.name})` : ''}.</p>
+        <div className="row wrap">
+          <Action run={async () => { await api('/rankings/preference', 'POST', { enabled: !query.data?.rankingOptIn }); await query.refetch(); }}>{query.data?.rankingOptIn ? 'Leave leaderboard' : 'Join leaderboard'}</Action>
+        </div>
+        {query.data?.rankings.length ? <div className="table-wrap"><table><thead><tr><th>Rank</th><th>Participant</th><th>Points</th></tr></thead><tbody>{query.data.rankings.map((entry, i) => <tr key={i}><td>#{entry.rank}</td><td>{entry.name}</td><td>{entry.points}</td></tr>)}</tbody></table></div> : <p>No opted-in achievement entries yet.</p>}
+      </>}
+    </section></>;
+}

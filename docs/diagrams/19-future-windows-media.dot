@@ -1,0 +1,19 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Proposed Windows media hosting", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Enrolled browser"];
+n1 [label="LMS API"];
+n2 [label="Public HTTPS tunnel"];
+n3 [label="Windows media service"];
+n4 [label="Local storage volume"];
+n5 [label="Backups"];
+n6 [label="Private Backblaze originals"];
+n0 -> n1 [label="authorize"];
+n1 -> n0 [label="signed URL"];
+n0 -> n2 [label="HTTPS Range"];
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n6 -> n4 [label="verified batch copy"];
+}

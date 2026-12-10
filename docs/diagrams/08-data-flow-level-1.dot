@@ -1,0 +1,25 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Data flow level 1", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Browser"];
+n1 [label="1 Auth"];
+n2 [label="2 Courses"];
+n3 [label="3 Daily learning"];
+n4 [label="4 Media"];
+n5 [label="5 Reports"];
+n6 [label="D1 Sessions"];
+n7 [label="D2 Academic records"];
+n8 [label="D3 Media objects"];
+n0 -> n1;
+n0 -> n2;
+n0 -> n3;
+n0 -> n4;
+n0 -> n5;
+n1 -> n6;
+n2 -> n7;
+n3 -> n7;
+n4 -> n7;
+n4 -> n8;
+n7 -> n5;
+}

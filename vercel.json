@@ -1,0 +1,9 @@
+{
+  "framework": "vite",
+  "buildCommand": "pnpm build:web",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/:nexusPath*", "destination": "/api/nexus?nexusPath=:nexusPath*" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
+}

@@ -1,0 +1,23 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Student activity", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Sign in"];
+n1 [label="Open daily requirement"];
+n2 [label="Watch required videos"];
+n3 [label="Complete daily activity"];
+n4 [label="Prepare physical notebook"];
+n5 [label="Submit notebook to faculty"];
+n6 [label="Faculty updates status"];
+n7 [label="Correct & resubmit physical notebook"];
+n8 [label="Faculty verified"];
+n0 -> n1;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n5 -> n6;
+n6 -> n7 [label="corrections required"];
+n7 -> n6 [label="resubmitted physically"];
+n6 -> n8 [label="received + learning complete"];
+}

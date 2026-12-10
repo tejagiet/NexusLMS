@@ -1,0 +1,20 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Physical notes verification states", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Learning Pending"];
+n1 [label="Physical Notes Pending"];
+n2 [label="Physical Notes Received"];
+n3 [label="Under Verification"];
+n4 [label="Corrections / Resubmission Required"];
+n5 [label="Faculty Verified"];
+n6 [label="Exempted"];
+n0 -> n1 [label="videos + activities done"];
+n1 -> n2 [label="faculty marks received"];
+n2 -> n3 [label="review started"];
+n3 -> n4 [label="remarks logged"];
+n4 -> n2 [label="notebook returned"];
+n3 -> n5 [label="approved + complete"];
+n2 -> n5 [label="approved + complete"];
+n1 -> n6 [label="authority exempts"];
+}

@@ -1,0 +1,17 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Data flow level 0", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Students"];
+n1 [label="Academic staff"];
+n2 [label="Administrators"];
+n3 [label="NEXUS LMS"];
+n4 [label="Media storage"];
+n0 -> n3 [label="video progress and activity completion"];
+n3 -> n0 [label="lessons, status and remarks"];
+n1 -> n3 [label="courses and physical verification"];
+n3 -> n1 [label="reports and summaries"];
+n2 -> n3 [label="account controls"];
+n3 -> n4 [label="media authorization"];
+n4 -> n0 [label="file bytes"];
+}

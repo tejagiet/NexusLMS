@@ -1,0 +1,1240 @@
+import { randomUUID } from 'node:crypto';
+import { hash } from '@node-rs/argon2';
+import { Body, Controller, ForbiddenException, Get, Inject, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { z } from 'zod';
+import { AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
+import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
+import { queryMonitoringRows } from './learning';
+import type { Role } from './types';
+
+const NOTICE_TYPES = [
+  'ACADEMIC_NOTICE',
+  'URGENT_ALERT',
+  'PHYSICAL_NOTES',
+  'EXAM_SCHEDULE',
+  'RESULT_ALERT',
+  'ASSIGNMENT_ALERT',
+  'PRACTICAL_ALERT',
+  'EVENT_CIRCULAR'
+] as const;
+
+const NOTICE_AUDIENCES = ['ALL', 'STUDENTS', 'STAFF'] as const;
+
+type DispatchableNotice = {
+  id: string;
+  authorId: string;
+  departmentId: string | null;
+  sectionId: string | null;
+  title: string;
+  body: string;
+  noticeType: string;
+  targetAudience: string;
+};
+
+const studentRegistration = z.object({
+  name: z.string().trim().min(1).max(100),
+  pin: z.string().trim().min(1).max(64),
+  email: z.string().trim().email().toLowerCase(),
+  departmentId: identifier,
+  sectionId: z.union([identifier, z.literal('')]).optional(),
+  password: z.string().min(8).max(256)
+}).strict();
+
+@Controller()
+export class OperationsController {
+  constructor(@Inject(Db) private readonly db: Db) {}
+
+  @Get('health')
+  async health() {
+    await this.db.healthCheck();
+    return { status: 'ok', uptime: Math.floor(process.uptime()) };
+  }
+
+  @Get('ready')
+  async ready() {
+    await this.db.healthCheck();
+    return { status: 'ready', database: 'up' };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('admin/academic-structure')
+  async academicStructure(@Req() req: AuthRequest) {
+    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    const [departments, branches, sections] = await Promise.all([
+      this.db.queryAll<{ id: string; code: string; name: string; institution_id: string | null }>(
+        `SELECT "id", "code", "name", "institution_id" FROM "Department" ORDER BY "name" ASC`
+      ),
+      this.db.queryAll<{ id: string; name: string; departmentId: string; parentId: string | null; code: string | null }>(
+        `SELECT "id", "name", "departmentId", "parentId", "code" FROM "Branch" ORDER BY "name" ASC`
+      ),
+      this.db.queryAll<{
+        id: string; name: string; semester: string; branchId: string;
+        academic_year_id: string | null; year_of_study_id: string | null; semester_id: string | null; active: boolean;
+      }>(
+        `SELECT "id", "name", "semester", "branchId", "academic_year_id", "year_of_study_id", "semester_id", "active"
+         FROM "AcademicSection"
+         ORDER BY "semester" ASC, "name" ASC`
+      )
+    ]);
+
+    const sectionsByBranch = new Map<string, typeof sections>();
+    for (const s of sections) {
+      const list = sectionsByBranch.get(s.branchId) ?? [];
+      list.push(s);
+      sectionsByBranch.set(s.branchId, list);
+    }
+    const branchesByDept = new Map<string, (typeof branches[number] & { sections: typeof sections })[]>();
+    for (const b of branches) {
+      const list = branchesByDept.get(b.departmentId) ?? [];
+      list.push({ ...b, sections: sectionsByBranch.get(b.id) ?? [] });
+      branchesByDept.set(b.departmentId, list);
+    }
+    return departments.map(d => ({
+      ...d,
+      branches: branchesByDept.get(d.id) ?? []
+    }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('admin/academic-structure')
+  async createAcademicUnit(@Req() req: AuthRequest, @Body() body: unknown) {
+    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    const name = z.string().trim().min(1).max(120);
+    const data = input(z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('department'), name, code: z.string().trim().min(1).max(24).toUpperCase() }),
+      z.object({ kind: z.literal('branch'), name, departmentId: identifier, parentId: z.union([identifier, z.literal('')]).optional() }),
+      z.object({ kind: z.literal('section'), name, branchId: identifier, semester: z.enum(['First year (Semesters 1 and 2)', 'Semester 3', 'Semester 4', 'Semester 5', 'Semester 6']) })
+    ]), body);
+    if (data.kind === 'department') {
+      return this.db.queryOne(
+        `INSERT INTO "Department" ("id", "code", "name") VALUES ($1, $2, $3) RETURNING "id", "code", "name"`,
+        [randomUUID(), data.code, data.name]
+      );
+    }
+    if (data.kind === 'branch') {
+      if (data.parentId) {
+        const parent = await this.db.queryOne<{ id: string }>(
+          `SELECT "id" FROM "Branch" WHERE "id" = $1 AND "departmentId" = $2 AND "parentId" IS NULL`,
+          [data.parentId, data.departmentId]
+        );
+        if (!parent) throw new ForbiddenException('Choose a main branch in this department');
+      }
+      return this.db.queryOne(
+        `INSERT INTO "Branch" ("id", "departmentId", "name", "parentId") VALUES ($1, $2, $3, $4)
+         RETURNING "id", "departmentId", "name", "parentId"`,
+        [randomUUID(), data.departmentId, data.name, data.parentId || null]
+      );
+    }
+    return this.db.queryOne(
+      `INSERT INTO "AcademicSection" ("id", "branchId", "semester", "name") VALUES ($1, $2, $3, $4)
+       RETURNING "id", "branchId", "semester", "name"`,
+      [randomUUID(), data.branchId, data.semester, data.name]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('rankings/preference')
+  rankingPreference(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'STUDENT')) throw new ForbiddenException();
+    const { enabled } = input(z.object({ enabled: z.boolean() }), body);
+    return this.db.queryOne<{ rankingOptIn: boolean }>(
+      `UPDATE "User" SET "rankingOptIn" = $2 WHERE "id" = $1 RETURNING "rankingOptIn"`,
+      [actor.id, enabled]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('rankings')
+  async rankings(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    if (!has(actor, 'STUDENT')) throw new ForbiddenException();
+    const viewerRow = await this.db.queryOne<{
+      rankingOptIn: boolean;
+      name: string;
+      secId: string | null; secName: string | null; secSemester: string | null; branchName: string | null;
+    }>(
+      `SELECT u."rankingOptIn", u."name", s."id" AS "secId", s."name" AS "secName", s."semester" AS "secSemester", b."name" AS "branchName"
+       FROM "User" u
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE u."id" = $1`,
+      [actor.id]
+    );
+    if (!viewerRow) throw new ForbiddenException();
+    const viewer = {
+      rankingOptIn: viewerRow.rankingOptIn,
+      name: viewerRow.name,
+      section: viewerRow.secId
+        ? { id: viewerRow.secId, name: viewerRow.secName!, semester: viewerRow.secSemester!, branch: { name: viewerRow.branchName! } }
+        : null
+    };
+    if (!viewer.section) return { ...viewer, rankings: [] };
+
+    const peers = await this.db.queryAll<{ name: string; points: number }>(
+      `SELECT u."name",
+              (
+                (SELECT COUNT(*)::int FROM "physical_notes_submissions" pns WHERE pns."student_id" = u."id" AND pns."status" = 'VERIFIED'::"PhysicalNoteStatus" AND pns."verified_at" IS NOT NULL)
+                + (SELECT COUNT(*)::int FROM "PracticalRecord" pr WHERE pr."studentId" = u."id" AND pr."verifiedAt" IS NOT NULL)
+                + (SELECT COUNT(*)::int FROM "academic_achievements" aa WHERE aa."student_id" = u."id")
+              ) AS "points"
+       FROM "User" u
+       WHERE u."sectionId" = $1 AND u."rankingOptIn" = TRUE AND u."active" = TRUE AND 'STUDENT'::"Role" = ANY(u."roles")`,
+      [viewer.section.id]
+    );
+    const rankings = peers
+      .map(entry => ({
+        displayName: entry.name,
+        points: entry.points
+      }))
+      .sort((a, b) => b.points - a.points || a.displayName.localeCompare(b.displayName));
+    let rank = 0;
+    return {
+      ...viewer,
+      rankings: rankings.map((entry, i) => {
+        if (i === 0 || rankings[i - 1].points !== entry.points) rank = i + 1;
+        return { name: entry.displayName, points: entry.points, rank };
+      })
+    };
+  }
+
+  private studentScope(actor: ReturnType<typeof userFrom>): { departmentId?: string } {
+    if (institution(actor)) return {};
+    if (actor.departmentId && has(actor, 'HOD', 'LECTURER')) return { departmentId: actor.departmentId };
+    throw new ForbiddenException();
+  }
+
+  private studentFilterSql(actor: ReturnType<typeof userFrom>, alias = 'u', startParam = 1) {
+    const restriction = this.studentScope(actor);
+    const params: unknown[] = [];
+    const clauses: string[] = [`'STUDENT'::"Role" = ANY(${alias}."roles")`];
+    if (restriction.departmentId) {
+      clauses.push(`${alias}."departmentId" = $${startParam + params.length}`);
+      params.push(restriction.departmentId);
+    }
+    if (has(actor, 'LECTURER') && !institution(actor) && !has(actor, 'HOD')) {
+      clauses.push(`EXISTS (SELECT 1 FROM "Enrollment" e JOIN "Course" c ON c."id" = e."courseId" WHERE e."userId" = ${alias}."id" AND c."ownerId" = $${startParam + params.length})`);
+      params.push(actor.id);
+    }
+    return { sql: clauses.join(' AND '), params, restriction };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('students')
+  async directory(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const filter = this.studentFilterSql(actor, 'u', 1);
+    const rows = await this.db.queryAll<{
+      id: string; name: string; pin: string | null; email: string; mobile: string | null;
+      active: boolean; sectionId: string | null;
+      deptId: string | null; deptCode: string | null; deptName: string | null;
+      secId: string | null; secName: string | null; secSemester: string | null;
+      branchId: string | null; branchName: string | null;
+      enrollmentsCount: number; verifiedNotesCount: number;
+    }>(
+      `SELECT u."id", u."name", u."pin", u."email", u."mobile", u."active", u."sectionId",
+              d."id" AS "deptId", d."code" AS "deptCode", d."name" AS "deptName",
+              s."id" AS "secId", s."name" AS "secName", s."semester" AS "secSemester",
+              b."id" AS "branchId", b."name" AS "branchName",
+              (SELECT COUNT(*)::int FROM "Enrollment" e WHERE e."userId" = u."id") AS "enrollmentsCount",
+              (SELECT COUNT(*)::int FROM "physical_notes_submissions" pns WHERE pns."student_id" = u."id" AND pns."status" = 'VERIFIED'::"PhysicalNoteStatus") AS "verifiedNotesCount"
+       FROM "User" u
+       LEFT JOIN "Department" d ON d."id" = u."departmentId"
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE ${filter.sql}
+       ORDER BY u."name" ASC`,
+      filter.params
+    );
+
+    return rows
+      .map(row => ({
+        id: row.id,
+        name: row.name,
+        pin: row.pin,
+        email: row.email,
+        mobile: row.mobile,
+        active: row.active,
+        sectionId: row.sectionId,
+        department: row.deptId ? { id: row.deptId, code: row.deptCode!, name: row.deptName! } : null,
+        section: row.secId
+          ? { id: row.secId, name: row.secName!, semester: row.secSemester!, branch: { id: row.branchId!, name: row.branchName! } }
+          : null,
+        _count: {
+          enrollments: row.enrollmentsCount,
+          physicalSubmissions: row.verifiedNotesCount
+        }
+      }))
+      .sort((a, b) => (a.pin ?? '').localeCompare(b.pin ?? '', undefined, { numeric: true, sensitivity: 'base' }) || a.name.localeCompare(b.name));
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('students/analytics')
+  async studentAnalyticsSummary(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const filter = this.studentFilterSql(actor, 'u', 1);
+    const students = await this.db.queryAll<{
+      id: string; name: string; pin: string | null; active: boolean;
+      deptId: string | null; deptCode: string | null; deptName: string | null;
+      secId: string | null; secName: string | null; secSemester: string | null; branchName: string | null;
+    }>(
+      `SELECT u."id", u."name", u."pin", u."active",
+              d."id" AS "deptId", d."code" AS "deptCode", d."name" AS "deptName",
+              s."id" AS "secId", s."name" AS "secName", s."semester" AS "secSemester", b."name" AS "branchName"
+       FROM "User" u
+       LEFT JOIN "Department" d ON d."id" = u."departmentId"
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE ${filter.sql}
+       ORDER BY u."name" ASC, u."id" ASC`,
+      filter.params
+    );
+    const studentIds = students.map(s => s.id);
+    if (!studentIds.length) return [];
+
+    const sc = scopeSql(actor, 'c', 2);
+    const [enrollments, progressCounts, submissions, physicalCounts, practicalCounts] = await Promise.all([
+      this.db.queryAll<{ userId: string; courseId: string }>(
+        `SELECT e."userId", e."courseId"
+         FROM "Enrollment" e
+         JOIN "Course" c ON c."id" = e."courseId"
+         WHERE e."userId" = ANY($1::text[]) AND (${sc.sql})`,
+        [studentIds, ...sc.params]
+      ),
+      this.db.queryAll<{ userId: string; count: number }>(
+        `SELECT p."userId", COUNT(*)::int AS "count"
+         FROM "Progress" p
+         JOIN "Lesson" l ON l."id" = p."lessonId"
+         JOIN "Course" c ON c."id" = l."courseId"
+         WHERE p."userId" = ANY($1::text[]) AND p."completed" = TRUE AND (${sc.sql})
+         GROUP BY p."userId"`,
+        [studentIds, ...sc.params]
+      ),
+      this.db.queryAll<{ userId: string; score: number | null }>(
+        `SELECT s."userId", s."score"
+         FROM "Submission" s
+         JOIN "Assignment" a ON a."id" = s."assignmentId"
+         JOIN "Course" c ON c."id" = a."courseId"
+         WHERE s."userId" = ANY($1::text[]) AND (${sc.sql})`,
+        [studentIds, ...sc.params]
+      ),
+      this.db.queryAll<{ studentId: string; count: number }>(
+        `SELECT pns."student_id" AS "studentId", COUNT(*)::int AS "count"
+         FROM "physical_notes_submissions" pns
+         JOIN "Course" c ON c."id" = pns."course_id"
+         WHERE pns."student_id" = ANY($1::text[]) AND pns."status" = 'VERIFIED'::"PhysicalNoteStatus" AND pns."verified_at" IS NOT NULL AND (${sc.sql})
+         GROUP BY pns."student_id"`,
+        [studentIds, ...sc.params]
+      ),
+      this.db.queryAll<{ studentId: string; count: number }>(
+        `SELECT pr."studentId", COUNT(*)::int AS "count"
+         FROM "PracticalRecord" pr
+         JOIN "Course" c ON c."id" = pr."courseId"
+         WHERE pr."studentId" = ANY($1::text[]) AND pr."verifiedAt" IS NOT NULL AND (${sc.sql})
+         GROUP BY pr."studentId"`,
+        [studentIds, ...sc.params]
+      )
+    ]);
+
+    const courseIds = [...new Set(enrollments.map(e => e.courseId))];
+    const lessonCounts = courseIds.length
+      ? await this.db.queryAll<{ courseId: string; count: number }>(
+          `SELECT "courseId", COUNT(*)::int AS "count" FROM "Lesson" WHERE "courseId" = ANY($1::text[]) GROUP BY "courseId"`,
+          [courseIds]
+        )
+      : [];
+
+    const lessonCountByCourse = new Map(lessonCounts.map(l => [l.courseId, l.count]));
+    const enrByStudent = new Map<string, string[]>();
+    for (const e of enrollments) {
+      const list = enrByStudent.get(e.userId);
+      if (list) list.push(e.courseId);
+      else enrByStudent.set(e.userId, [e.courseId]);
+    }
+    const progressByStudent = new Map(progressCounts.map(p => [p.userId, p.count]));
+    const subsByStudent = new Map<string, { count: number; grades: number[] }>();
+    for (const s of submissions) {
+      let entry = subsByStudent.get(s.userId);
+      if (!entry) {
+        entry = { count: 0, grades: [] };
+        subsByStudent.set(s.userId, entry);
+      }
+      entry.count += 1;
+      if (s.score !== null) entry.grades.push(s.score);
+    }
+    const notesByStudent = new Map(physicalCounts.map(n => [n.studentId, n.count]));
+    const practicalsByStudent = new Map(practicalCounts.map(p => [p.studentId, p.count]));
+
+    const mapped = students.map(student => {
+      const enrolledCourses = enrByStudent.get(student.id) ?? [];
+      const totalLessons = enrolledCourses.reduce((sum, cId) => sum + (lessonCountByCourse.get(cId) ?? 0), 0);
+      const subInfo = subsByStudent.get(student.id);
+      const grades = subInfo?.grades ?? [];
+      return {
+        id: student.id,
+        name: student.name,
+        pin: student.pin,
+        active: student.active,
+        department: student.deptId ? { id: student.deptId, code: student.deptCode!, name: student.deptName! } : null,
+        section: student.secId ? { id: student.secId, name: student.secName!, semester: student.secSemester!, branch: { name: student.branchName! } } : null,
+        courses: enrolledCourses.length,
+        lessons: progressByStudent.get(student.id) ?? 0,
+        totalLessons,
+        assignments: subInfo?.count ?? 0,
+        average: grades.length ? Math.round(grades.reduce((sum, score) => sum + score, 0) / grades.length) : null,
+        notebooks: notesByStudent.get(student.id) ?? 0,
+        practicals: practicalsByStudent.get(student.id) ?? 0
+      };
+    });
+    return mapped.sort((a, b) => (a.pin ?? '').localeCompare(b.pin ?? '', undefined, { numeric: true, sensitivity: 'base' }) || a.name.localeCompare(b.name));
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('students/:id/analytics')
+  async studentAnalytics(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    const studentId = input(identifier, id);
+    const filter = this.studentFilterSql(actor, 'u', 2);
+    const student = await this.db.queryOne<{
+      id: string; name: string; pin: string | null; email: string;
+      deptCode: string | null; deptName: string | null;
+      secId: string | null; secName: string | null; secSemester: string | null; branchName: string | null;
+    }>(
+      `SELECT u."id", u."name", u."pin", u."email",
+              d."code" AS "deptCode", d."name" AS "deptName",
+              s."id" AS "secId", s."name" AS "secName", s."semester" AS "secSemester", b."name" AS "branchName"
+       FROM "User" u
+       LEFT JOIN "Department" d ON d."id" = u."departmentId"
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE u."id" = $1 AND ${filter.sql}`,
+      [studentId, ...filter.params]
+    );
+    if (!student) throw new ForbiddenException();
+
+    const sc = scopeSql(actor, 'c', 2);
+    const [enrollments, progressRows, submissionRows, physicalRows, practicalRows] = await Promise.all([
+      this.db.queryAll<{ createdAt: Date; id: string; title: string; status: string; lessonsCount: number }>(
+        `SELECT e."createdAt", c."id", c."title", c."status",
+                (SELECT COUNT(*)::int FROM "Lesson" l WHERE l."courseId" = c."id") AS "lessonsCount"
+         FROM "Enrollment" e
+         JOIN "Course" c ON c."id" = e."courseId"
+         WHERE e."userId" = $1 AND (${sc.sql})
+         ORDER BY e."createdAt" DESC`,
+        [studentId, ...sc.params]
+      ),
+      this.db.queryAll<{ courseId: string }>(
+        `SELECT l."courseId"
+         FROM "Progress" p
+         JOIN "Lesson" l ON l."id" = p."lessonId"
+         JOIN "Course" c ON c."id" = l."courseId"
+         WHERE p."userId" = $1 AND p."completed" = TRUE AND (${sc.sql})`,
+        [studentId, ...sc.params]
+      ),
+      this.db.queryAll<{ score: number | null; courseId: string }>(
+        `SELECT s."score", a."courseId"
+         FROM "Submission" s
+         JOIN "Assignment" a ON a."id" = s."assignmentId"
+         JOIN "Course" c ON c."id" = a."courseId"
+         WHERE s."userId" = $1 AND (${sc.sql})`,
+        [studentId, ...sc.params]
+      ),
+      this.db.queryAll<{ courseId: string }>(
+        `SELECT pns."course_id" AS "courseId"
+         FROM "physical_notes_submissions" pns
+         JOIN "Course" c ON c."id" = pns."course_id"
+         WHERE pns."student_id" = $1 AND pns."status" = 'VERIFIED'::"PhysicalNoteStatus" AND pns."verified_at" IS NOT NULL AND (${sc.sql})`,
+        [studentId, ...sc.params]
+      ),
+      this.db.queryAll<{ courseId: string }>(
+        `SELECT pr."courseId"
+         FROM "PracticalRecord" pr
+         JOIN "Course" c ON c."id" = pr."courseId"
+         WHERE pr."studentId" = $1 AND pr."verifiedAt" IS NOT NULL AND (${sc.sql})`,
+        [studentId, ...sc.params]
+      )
+    ]);
+
+    return {
+      id: student.id,
+      name: student.name,
+      pin: student.pin,
+      email: student.email,
+      department: student.deptCode ? { code: student.deptCode, name: student.deptName! } : null,
+      section: student.secId
+        ? { id: student.secId, name: student.secName!, semester: student.secSemester!, branch: { name: student.branchName! } }
+        : null,
+      courses: enrollments.map(course => ({
+        id: course.id,
+        title: course.title,
+        status: course.status,
+        createdAt: course.createdAt,
+        lessons: course.lessonsCount,
+        completedLessons: progressRows.filter(p => p.courseId === course.id).length,
+        assignments: submissionRows.filter(s => s.courseId === course.id).length,
+        grades: submissionRows.filter(s => s.courseId === course.id && s.score !== null).map(s => s.score!),
+        notebooks: physicalRows.filter(n => n.courseId === course.id).length,
+        practicals: practicalRows.filter(p => p.courseId === course.id).length
+      }))
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('students/departments')
+  async departments(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const restriction = this.studentScope(actor);
+    const params: unknown[] = restriction.departmentId ? [restriction.departmentId] : [];
+    const whereClause = restriction.departmentId ? `WHERE "id" = $1` : '';
+
+    const departments = await this.db.queryAll<{ id: string; name: string }>(
+      `SELECT "id", "name" FROM "Department" ${whereClause} ORDER BY "name" ASC`,
+      params
+    );
+    if (!departments.length) return [];
+
+    const deptIds = departments.map(d => d.id);
+    const branches = await this.db.queryAll<{ id: string; parentId: string | null; name: string; departmentId: string }>(
+      `SELECT "id", "parentId", "name", "departmentId" FROM "Branch" WHERE "departmentId" = ANY($1::text[])`,
+      [deptIds]
+    );
+    const branchIds = branches.map(b => b.id);
+    const sections = branchIds.length
+      ? await this.db.queryAll<{ id: string; name: string; semester: string; branchId: string }>(
+          `SELECT "id", "name", "semester", "branchId" FROM "AcademicSection" WHERE "branchId" = ANY($1::text[])`,
+          [branchIds]
+        )
+      : [];
+
+    const secByBranch = new Map<string, { id: string; name: string; semester: string }[]>();
+    for (const s of sections) {
+      const list = secByBranch.get(s.branchId) ?? [];
+      list.push({ id: s.id, name: s.name, semester: s.semester });
+      secByBranch.set(s.branchId, list);
+    }
+    const branchByDept = new Map<string, { id: string; parentId: string | null; name: string; sections: { id: string; name: string; semester: string }[] }[]>();
+    for (const b of branches) {
+      const list = branchByDept.get(b.departmentId) ?? [];
+      list.push({ id: b.id, parentId: b.parentId, name: b.name, sections: secByBranch.get(b.id) ?? [] });
+      branchByDept.set(b.departmentId, list);
+    }
+    return departments.map(d => ({
+      id: d.id,
+      name: d.name,
+      branches: branchByDept.get(d.id) ?? []
+    }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('students')
+  async registerStudent(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const restriction = this.studentScope(actor);
+    const data = input(studentRegistration, body);
+    return (await this.registerStudents(actor, restriction, [data]))[0];
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('students/bulk')
+  async bulkRegister(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const restriction = this.studentScope(actor);
+    const { students } = input(z.object({ students: z.array(studentRegistration).min(1).max(50) }), body);
+    return this.registerStudents(actor, restriction, students);
+  }
+
+  private async registerStudents(
+    actor: ReturnType<typeof userFrom>,
+    restriction: { departmentId?: string },
+    students: z.infer<typeof studentRegistration>[]
+  ) {
+    const deptIds = [...new Set(students.map(s => s.departmentId))];
+    for (const deptId of deptIds) {
+      if (restriction.departmentId && deptId !== restriction.departmentId) throw new ForbiddenException();
+    }
+    const existingDepts = new Set(
+      (await this.db.queryAll<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = ANY($1::text[])`, [deptIds])).map(d => d.id)
+    );
+    for (const deptId of deptIds) {
+      if (!existingDepts.has(deptId)) throw new ForbiddenException();
+    }
+
+    const sectionPairs = [...new Map(students.filter(s => s.sectionId).map(s => [`${s.departmentId}:${s.sectionId}`, { departmentId: s.departmentId, sectionId: s.sectionId! }])).values()];
+    if (sectionPairs.length) {
+      const sectionIds = sectionPairs.map(p => p.sectionId);
+      const validSections = new Set(
+        (await this.db.queryAll<{ id: string; departmentId: string }>(
+          `SELECT s."id", b."departmentId"
+           FROM "AcademicSection" s
+           JOIN "Branch" b ON b."id" = s."branchId"
+           WHERE s."id" = ANY($1::text[])`,
+          [sectionIds]
+        ))
+          .filter(row => sectionPairs.some(p => p.sectionId === row.id && p.departmentId === row.departmentId))
+          .map(row => row.id)
+      );
+      for (const pair of sectionPairs) {
+        if (!validSections.has(pair.sectionId)) throw new ForbiddenException('The selected section is outside the chosen department');
+      }
+    }
+
+    const records = await Promise.all(students.map(async data => ({
+      ...data,
+      sectionId: data.sectionId || null,
+      password: await hash(data.password)
+    })));
+
+    return this.db.transaction(async tx => {
+      const users: { id: string; name: string }[] = [];
+      for (const record of records) {
+        const userId = randomUUID();
+        const user = await tx.queryOne<{ id: string; name: string }>(
+          `INSERT INTO "User" ("id", "name", "pin", "email", "departmentId", "sectionId", "password", "roles")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY['STUDENT'::"Role"])
+           RETURNING "id", "name"`,
+          [userId, record.name, record.pin, record.email, record.departmentId, record.sectionId, record.password]
+        );
+        if (!user) throw new ForbiddenException('Unable to register student');
+        users.push(user);
+
+        if (record.sectionId) {
+          const assignmentId = randomUUID();
+          await tx.execute(
+            `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "assigned_by_id", "active")
+             VALUES ($1, $2, $3, $4, TRUE)`,
+            [assignmentId, user.id, record.sectionId, actor.id]
+          );
+          await tx.execute(
+            `INSERT INTO "academic_assignment_history" ("id", "entity_type", "entity_id", "user_id", "section_id", "action", "actor_id")
+             VALUES ($1, 'STUDENT_SECTION', $2, $3, $4, 'REGISTERED_IN_SECTION', $5)`,
+            [randomUUID(), assignmentId, user.id, record.sectionId, actor.id]
+          );
+        }
+
+        await tx.execute(
+          `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'REGISTER_STUDENT', $3)`,
+          [randomUUID(), actor.id, user.id]
+        );
+      }
+      return users;
+    });
+  }
+
+  private async dispatchNoticeNotifications(
+    client: QueryClient,
+    notice: DispatchableNotice,
+    senderId: string,
+    link = '/notices'
+  ): Promise<number> {
+    const params: unknown[] = [senderId];
+    const clauses: string[] = ['u."active" = TRUE', 'u."id" <> $1'];
+
+    if (notice.targetAudience === 'STUDENTS') {
+      clauses.push(`'STUDENT'::"Role" = ANY(u."roles")`);
+    } else if (notice.targetAudience === 'STAFF') {
+      clauses.push(`u."roles" && ARRAY['LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN']::"Role"[]`);
+    }
+
+    if (notice.sectionId) {
+      const secParam = `$${params.push(notice.sectionId)}`;
+      const audienceParam = `$${params.push(notice.targetAudience)}`;
+      clauses.push(
+        `(
+          u."sectionId" = ${secParam}
+          OR EXISTS (SELECT 1 FROM "student_section_assignments" ssa WHERE ssa."student_id" = u."id" AND ssa."section_id" = ${secParam} AND ssa."active" = TRUE)
+          OR EXISTS (SELECT 1 FROM "class_teacher_assignments" cta WHERE cta."lecturer_id" = u."id" AND cta."section_id" = ${secParam} AND cta."active" = TRUE)
+          OR EXISTS (SELECT 1 FROM "subject_faculty_assignments" sfa WHERE sfa."faculty_id" = u."id" AND sfa."section_id" = ${secParam} AND sfa."active" = TRUE)
+          OR EXISTS (SELECT 1 FROM "laboratory_technician_assignments" lta WHERE lta."technician_id" = u."id" AND lta."section_id" = ${secParam} AND lta."active" = TRUE)
+          OR (${audienceParam} <> 'STUDENTS' AND u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[])
+        )`
+      );
+    } else if (notice.departmentId) {
+      const deptParam = `$${params.push(notice.departmentId)}`;
+      const audienceParam = `$${params.push(notice.targetAudience)}`;
+      clauses.push(
+        `(
+          u."departmentId" = ${deptParam}
+          OR (${audienceParam} <> 'STUDENTS' AND u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[])
+        )`
+      );
+    }
+
+    const recipients = await client.queryAll<{ id: string }>(
+      `SELECT DISTINCT u."id"
+       FROM "User" u
+       WHERE ${clauses.join(' AND ')}
+         AND NOT EXISTS (
+           SELECT 1 FROM "notifications" n WHERE n."notice_id" = $${params.push(notice.id)} AND n."user_id" = u."id"
+         )`,
+      params
+    );
+
+    if (!recipients.length) return 0;
+
+    const snippet = notice.body.length > 260 ? notice.body.slice(0, 257) + '...' : notice.body;
+    const ids = recipients.map(() => randomUUID());
+    const userIds = recipients.map(r => r.id);
+    return client.execute(
+      `INSERT INTO "notifications" ("id", "user_id", "kind", "title", "message", "link", "sender_id", "notice_id")
+       SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])`,
+      [
+        ids,
+        userIds,
+        userIds.map(() => notice.noticeType),
+        userIds.map(() => notice.title),
+        userIds.map(() => snippet),
+        userIds.map(() => link),
+        userIds.map(() => senderId),
+        userIds.map(() => notice.id)
+      ]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('academic-notices')
+  async notices(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const selectCols = `n."id", n."authorId", n."departmentId", n."title", n."body", n."published", n."createdAt",
+                        n."section_id" AS "sectionId", n."notice_type" AS "noticeType",
+                        n."target_audience" AS "targetAudience", n."dispatched_at" AS "dispatchedAt",
+                        u."name" AS "authorName", u."roles"[1]::text AS "authorRole",
+                        (SELECT COUNT(*)::int FROM "notifications" nf WHERE nf."notice_id" = n."id") AS "dispatchedCount"`;
+
+    if (institution(actor)) {
+      return this.db.queryAll(
+        `SELECT ${selectCols}
+         FROM "Notice" n
+         LEFT JOIN "User" u ON u."id" = n."authorId"
+         WHERE n."authorId" = $1 OR n."published" = TRUE
+         ORDER BY n."createdAt" DESC
+         LIMIT 100`,
+        [actor.id]
+      );
+    }
+
+    if (canCreate(actor)) {
+      return this.db.queryAll(
+        `SELECT ${selectCols}
+         FROM "Notice" n
+         LEFT JOIN "User" u ON u."id" = n."authorId"
+         WHERE n."authorId" = $1
+            OR (
+              n."published" = TRUE
+              AND n."target_audience" IN ('ALL', 'STAFF')
+              AND (n."departmentId" IS NULL OR n."departmentId" = $2)
+            )
+         ORDER BY n."createdAt" DESC
+         LIMIT 100`,
+        [actor.id, actor.departmentId]
+      );
+    }
+
+    const studentRow = await this.db.queryOne<{ sectionId: string | null }>(
+      `SELECT COALESCE(
+         (SELECT ssa."section_id" FROM "student_section_assignments" ssa WHERE ssa."student_id" = $1 AND ssa."active" = TRUE LIMIT 1),
+         (SELECT u."sectionId" FROM "User" u WHERE u."id" = $1)
+       ) AS "sectionId"`,
+      [actor.id]
+    );
+    return this.db.queryAll(
+      `SELECT ${selectCols}
+       FROM "Notice" n
+       LEFT JOIN "User" u ON u."id" = n."authorId"
+       WHERE n."published" = TRUE
+         AND n."target_audience" IN ('ALL', 'STUDENTS')
+         AND (n."departmentId" IS NULL OR n."departmentId" = $1)
+         AND (n."section_id" IS NULL OR n."section_id" = $2)
+       ORDER BY n."createdAt" DESC
+       LIMIT 100`,
+      [actor.departmentId, studentRow?.sectionId ?? null]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('academic-notices')
+  async notice(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor) || (!actor.departmentId && !institution(actor))) throw new ForbiddenException();
+    const data = input(z.object({
+      title: z.string().trim().min(1).max(160),
+      body: z.string().trim().min(1).max(10000),
+      published: z.boolean().optional(),
+      noticeType: z.enum(NOTICE_TYPES).optional().default('ACADEMIC_NOTICE'),
+      targetAudience: z.enum(NOTICE_AUDIENCES).optional().default('ALL'),
+      departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      sectionId: z.union([identifier, z.literal(''), z.null()]).optional()
+    }), body);
+    const deptId = institution(actor)
+      ? (data.departmentId ? data.departmentId : null)
+      : actor.departmentId;
+    const sectionId = data.sectionId ? data.sectionId : null;
+    const isPublished = Boolean(data.published);
+
+    return this.db.transaction(async tx => {
+      const inserted = await tx.queryOne<DispatchableNotice & { published: boolean; createdAt: Date; dispatchedAt: Date | null }>(
+        `INSERT INTO "Notice" ("id", "title", "body", "published", "departmentId", "authorId", "section_id", "notice_type", "target_audience", "dispatched_at")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $4 THEN NOW() ELSE NULL END)
+         RETURNING "id", "authorId", "departmentId", "section_id" AS "sectionId", "title", "body", "published", "createdAt",
+                   "notice_type" AS "noticeType", "target_audience" AS "targetAudience", "dispatched_at" AS "dispatchedAt"`,
+        [randomUUID(), data.title, data.body, isPublished, deptId, actor.id, sectionId, data.noticeType, data.targetAudience]
+      );
+      const dispatchedCount = isPublished && inserted
+        ? await this.dispatchNoticeNotifications(tx, inserted, actor.id)
+        : 0;
+      return { ...inserted, dispatchedCount };
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('academic-notices/:id/publish')
+  async publish(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const cleanId = input(identifier, id);
+    return this.db.transaction(async tx => {
+      const notice = await tx.queryOne<DispatchableNotice>(
+        institution(actor)
+          ? `UPDATE "Notice" SET "published" = TRUE, "dispatched_at" = COALESCE("dispatched_at", NOW())
+             WHERE "id" = $1
+             RETURNING "id", "authorId", "departmentId", "section_id" AS "sectionId", "title", "body",
+                       "notice_type" AS "noticeType", "target_audience" AS "targetAudience"`
+          : `UPDATE "Notice" SET "published" = TRUE, "dispatched_at" = COALESCE("dispatched_at", NOW())
+             WHERE "id" = $1 AND "authorId" = $2
+             RETURNING "id", "authorId", "departmentId", "section_id" AS "sectionId", "title", "body",
+                       "notice_type" AS "noticeType", "target_audience" AS "targetAudience"`,
+        institution(actor) ? [cleanId] : [cleanId, actor.id]
+      );
+      if (!notice) throw new ForbiddenException();
+      const dispatchedCount = await this.dispatchNoticeNotifications(tx, notice, actor.id);
+      return { ok: true, dispatchedCount };
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('academic-notices/generate-daily')
+  async generateDailyNotice(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor) || (!actor.departmentId && !institution(actor))) throw new ForbiddenException();
+    const data = input(z.object({
+      date: dateInput.optional(),
+      published: z.boolean().optional(),
+      noticeType: z.enum(NOTICE_TYPES).optional().default('PHYSICAL_NOTES'),
+      targetAudience: z.enum(NOTICE_AUDIENCES).optional().default('ALL')
+    }), body ?? {});
+    const targetDate = data.date ?? academicDate();
+    const rows = await queryMonitoringRows(this.db, targetDate, scopeSql(actor, 'c', 1));
+    const pending = rows.filter(r => ['Learning Pending', 'Physical Notes Pending', 'Overdue'].includes(r.status)).length;
+    const awaitingVerification = rows.filter(r => ['Physical Notes Received', 'Under Verification'].includes(r.status)).length;
+    const corrections = rows.filter(r => ['Corrections Required', 'Resubmission Required'].includes(r.status)).length;
+    const verified = rows.filter(r => r.status === 'Faculty Verified').length;
+    const title = `Daily Physical Notes Status — ${targetDate}`;
+    const summary = rows.length
+      ? `Academic date ${targetDate}: ${rows.length} student record(s) tracked. Faculty Verified: ${verified}, Awaiting Verification: ${awaitingVerification}, Corrections/Resubmissions: ${corrections}, Pending Physical Submissions: ${pending}. Students with pending or correction statuses should submit their physical notebooks to faculty.`
+      : `Academic date ${targetDate}: No daily learning requirements assigned in your scope yet.`;
+    const isPublished = Boolean(data.published);
+    return this.db.transaction(async tx => {
+      const inserted = await tx.queryOne<DispatchableNotice & { published: boolean; createdAt: Date; dispatchedAt: Date | null }>(
+        `INSERT INTO "Notice" ("id", "title", "body", "published", "departmentId", "authorId", "notice_type", "target_audience", "dispatched_at")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $4 THEN NOW() ELSE NULL END)
+         RETURNING "id", "authorId", "departmentId", "section_id" AS "sectionId", "title", "body", "published", "createdAt",
+                   "notice_type" AS "noticeType", "target_audience" AS "targetAudience", "dispatched_at" AS "dispatchedAt"`,
+        [randomUUID(), title, summary, isPublished, actor.departmentId, actor.id, data.noticeType, data.targetAudience]
+      );
+      const dispatchedCount = isPublished && inserted
+        ? await this.dispatchNoticeNotifications(tx, inserted, actor.id, '/notices')
+        : 0;
+      return { ...inserted, dispatchedCount };
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('notifications/dispatch')
+  async dispatchNotification(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor) || (!actor.departmentId && !institution(actor))) throw new ForbiddenException();
+    const data = input(z.object({
+      title: z.string().trim().min(1).max(160),
+      message: z.string().trim().min(1).max(10000),
+      noticeType: z.enum(NOTICE_TYPES).optional().default('ACADEMIC_NOTICE'),
+      targetAudience: z.enum(NOTICE_AUDIENCES).optional().default('ALL'),
+      departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      link: z.string().trim().max(240).optional()
+    }), body);
+    const deptId = institution(actor)
+      ? (data.departmentId ? data.departmentId : null)
+      : actor.departmentId;
+    const sectionId = data.sectionId ? data.sectionId : null;
+    const safeLink = data.link && data.link.startsWith('/') ? data.link : '/notices';
+
+    return this.db.transaction(async tx => {
+      const inserted = await tx.queryOne<DispatchableNotice & { published: boolean; createdAt: Date; dispatchedAt: Date | null }>(
+        `INSERT INTO "Notice" ("id", "title", "body", "published", "departmentId", "authorId", "section_id", "notice_type", "target_audience", "dispatched_at")
+         VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8, NOW())
+         RETURNING "id", "authorId", "departmentId", "section_id" AS "sectionId", "title", "body", "published", "createdAt",
+                   "notice_type" AS "noticeType", "target_audience" AS "targetAudience", "dispatched_at" AS "dispatchedAt"`,
+        [randomUUID(), data.title, data.message, deptId, actor.id, sectionId, data.noticeType, data.targetAudience]
+      );
+      const dispatchedCount = inserted
+        ? await this.dispatchNoticeNotifications(tx, inserted, actor.id, safeLink)
+        : 0;
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'DISPATCH_NOTIFICATION', $3)`,
+        [randomUUID(), actor.id, inserted!.id]
+      );
+      return { notice: inserted, dispatchedCount };
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('courses/:id/assignments')
+  async assignments(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    await courseAccess(this.db, actor, id);
+    const list = await this.db.queryAll<{
+      id: string; courseId: string; title: string; instructions: string; deadline: Date;
+    }>(
+      `SELECT "id", "courseId", "title", "instructions", "deadline"
+       FROM "Assignment"
+       WHERE "courseId" = $1
+       ORDER BY "deadline" ASC
+       LIMIT 100`,
+      [id]
+    );
+    if (!list.length) return [];
+
+    const aIds = list.map(a => a.id);
+    const params: unknown[] = [aIds];
+    const userClause = canCreate(actor) ? '' : `AND s."userId" = $${params.push(actor.id)}`;
+    const subs = await this.db.queryAll<{
+      id: string; assignmentId: string; userId: string; body: string;
+      score: number | null; feedback: string | null; submittedAt: Date; userName: string;
+    }>(
+      `SELECT s."id", s."assignmentId", s."userId", s."body", s."score", s."feedback", s."submittedAt", u."name" AS "userName"
+       FROM "Submission" s
+       JOIN "User" u ON u."id" = s."userId"
+       WHERE s."assignmentId" = ANY($1::text[]) ${userClause}`,
+      params
+    );
+    const subsByAssignment = new Map<string, {
+      id: string; assignmentId: string; userId: string; body: string;
+      score: number | null; feedback: string | null; submittedAt: Date; user: { name: string };
+    }[]>();
+    for (const s of subs) {
+      const arr = subsByAssignment.get(s.assignmentId) ?? [];
+      arr.push({
+        id: s.id,
+        assignmentId: s.assignmentId,
+        userId: s.userId,
+        body: s.body,
+        score: s.score,
+        feedback: s.feedback,
+        submittedAt: s.submittedAt,
+        user: { name: s.userName }
+      });
+      subsByAssignment.set(s.assignmentId, arr);
+    }
+    return list.map(a => ({ ...a, submissions: subsByAssignment.get(a.id) ?? [] }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('courses/:id/assignments')
+  async assign(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    await courseAccess(this.db, actor, id);
+    const data = input(z.object({ title: z.string().trim().min(1).max(160), instructions: z.string().trim().min(1).max(10000), deadline }), body);
+    return this.db.queryOne(
+      `INSERT INTO "Assignment" ("id", "courseId", "title", "instructions", "deadline")
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING "id", "courseId", "title", "instructions", "deadline"`,
+      [randomUUID(), id, data.title, data.instructions, new Date(data.deadline)]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('assignments/:id/submit')
+  async submit(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'STUDENT')) throw new ForbiddenException();
+    const data = input(z.object({ body: z.string().trim().min(1).max(25000) }), body);
+    const assignment = await this.db.queryOne<{ id: string }>(
+      `SELECT a."id" FROM "Assignment" a
+       JOIN "Course" c ON c."id" = a."courseId"
+       WHERE a."id" = $1 AND a."deadline" > NOW()
+         AND c."status" IN ('PUBLISHED'::"CourseStatus", 'ACTIVE'::"CourseStatus", 'COMPLETED'::"CourseStatus")
+         AND EXISTS (SELECT 1 FROM "Enrollment" e WHERE e."courseId" = c."id" AND e."userId" = $2)`,
+      [id, actor.id]
+    );
+    if (!assignment) throw new ForbiddenException('Assignment is unavailable or the deadline has passed');
+    return this.db.queryOne(
+      `INSERT INTO "Submission" ("id", "assignmentId", "userId", "body")
+       VALUES ($1, $2, $3, $4)
+       RETURNING "id", "assignmentId", "userId", "body", "score", "feedback", "submittedAt"`,
+      [randomUUID(), id, actor.id, data.body]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('submissions/:id/grade')
+  async grade(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL')) throw new ForbiddenException();
+    const data = input(z.object({ score: z.number().int().min(0).max(100), feedback: z.string().max(5000) }), body);
+    const submission = await this.db.queryOne<{ id: string; courseId: string }>(
+      `SELECT s."id", a."courseId"
+       FROM "Submission" s
+       JOIN "Assignment" a ON a."id" = s."assignmentId"
+       WHERE s."id" = $1`,
+      [id]
+    );
+    if (!submission) throw new ForbiddenException();
+    await courseAccess(this.db, actor, submission.courseId);
+    return this.db.transaction(async tx => {
+      const updated = await tx.queryOne(
+        `UPDATE "Submission" SET "score" = $2, "feedback" = $3 WHERE "id" = $1
+         RETURNING "id", "assignmentId", "userId", "body", "score", "feedback", "submittedAt"`,
+        [id, data.score, data.feedback]
+      );
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'GRADE_ASSIGNMENT', $3)`,
+        [randomUUID(), actor.id, id]
+      );
+      return updated;
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('courses/:id/practicals')
+  async practicals(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    await courseAccess(this.db, actor, id);
+    const params: unknown[] = [id];
+    const studentClause = canCreate(actor) ? '' : `AND pr."studentId" = $${params.push(actor.id)}`;
+    const rows = await this.db.queryAll<{
+      id: string; courseId: string; studentId: string; recorderId: string;
+      topic: string; date: string; observations: string; verifiedAt: Date | null;
+      sectionId: string | null; subjectId: string | null; lecturerId: string | null;
+      notebookReceived: boolean; marks: number | null; maxMarks: number;
+      stName: string; stPin: string | null; secName: string | null; subCode: string | null; subName: string | null;
+    }>(
+      `SELECT pr."id", pr."courseId", pr."studentId", pr."recorderId", pr."topic", pr."date", pr."observations", pr."verifiedAt",
+              pr."section_id" AS "sectionId", pr."subject_id" AS "subjectId", pr."lecturer_id" AS "lecturerId",
+              pr."notebook_received" AS "notebookReceived", pr."marks", pr."max_marks" AS "maxMarks",
+              u."name" AS "stName", u."pin" AS "stPin",
+              sec."name" AS "secName",
+              sub."code" AS "subCode", sub."name" AS "subName"
+       FROM "PracticalRecord" pr
+       JOIN "User" u ON u."id" = pr."studentId"
+       LEFT JOIN "AcademicSection" sec ON sec."id" = pr."section_id"
+       LEFT JOIN "subjects" sub ON sub."id" = pr."subject_id"
+       WHERE pr."courseId" = $1 ${studentClause}
+       ORDER BY pr."date" DESC
+       LIMIT 100`,
+      params
+    );
+    return rows.map(r => ({
+      id: r.id,
+      courseId: r.courseId,
+      studentId: r.studentId,
+      recorderId: r.recorderId,
+      topic: r.topic,
+      date: r.date,
+      observations: r.observations,
+      verifiedAt: r.verifiedAt,
+      sectionId: r.sectionId,
+      subjectId: r.subjectId,
+      lecturerId: r.lecturerId,
+      notebookReceived: r.notebookReceived,
+      marks: r.marks,
+      maxMarks: r.maxMarks,
+      student: { id: r.studentId, name: r.stName, pin: r.stPin },
+      section: r.sectionId ? { id: r.sectionId, name: r.secName! } : null,
+      subject: r.subjectId ? { id: r.subjectId, code: r.subCode!, name: r.subName! } : null
+    }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('courses/:id/practicals')
+  async practical(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      studentId: identifier,
+      sectionId: identifier.optional(),
+      subjectId: identifier.optional(),
+      date: dateInput,
+      topic: z.string().trim().min(1).max(160),
+      observations: z.string().trim().min(1).max(5000),
+      notebookReceived: z.boolean().optional().default(false),
+      maxMarks: z.number().positive().max(1000).optional().default(20)
+    }), body);
+    const isLabTechOnly = has(actor, 'LAB_TECHNICIAN') && !has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN');
+    const course = isLabTechOnly
+      ? await this.db.queryOne<{ id: string; audienceSectionId: string | null; subject_id: string | null }>(
+          `SELECT "id", "audienceSectionId", "subject_id" FROM "Course"
+           WHERE "id" = $1 AND "status" IN ('PUBLISHED'::"CourseStatus", 'ACTIVE'::"CourseStatus", 'COMPLETED'::"CourseStatus")`,
+          [id]
+        )
+      : await courseAccess(this.db, actor, id);
+    if (!course) throw new ForbiddenException();
+
+    const [enrolled, placement] = await Promise.all([
+      this.db.queryOne<{ id: string }>(`SELECT "id" FROM "Enrollment" WHERE "courseId" = $1 AND "userId" = $2`, [id, data.studentId]),
+      this.db.queryOne<{ section_id: string }>(`SELECT "section_id" FROM "student_section_assignments" WHERE "student_id" = $1 AND "active" = TRUE`, [data.studentId])
+    ]);
+    if (!enrolled) throw new ForbiddenException();
+    const sectionId = data.sectionId ?? placement?.section_id ?? course.audienceSectionId ?? null;
+    const subjectId = data.subjectId ?? course.subject_id ?? null;
+
+    if (isLabTechOnly) {
+      if (!sectionId || !subjectId || (course.subject_id && course.subject_id !== subjectId) ||
+        (course.audienceSectionId && course.audienceSectionId !== sectionId) ||
+        (placement?.section_id && placement.section_id !== sectionId)) {
+        throw new ForbiddenException('Practical record is outside your assigned laboratory scope');
+      }
+      const labTechAssignment = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "laboratory_technician_assignments"
+         WHERE "technician_id" = $1 AND "section_id" = $2 AND "active" = TRUE
+           AND ("subject_id" IS NULL OR "subject_id" = $3)
+         LIMIT 1`,
+        [actor.id, sectionId, subjectId]
+      );
+      if (!labTechAssignment) throw new ForbiddenException('Practical record is outside your assigned laboratory scope');
+    }
+
+    return this.db.queryOne(
+      `INSERT INTO "PracticalRecord" ("id", "studentId", "date", "topic", "observations", "notebook_received", "max_marks", "courseId", "section_id", "subject_id", "recorderId")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING "id", "courseId", "studentId", "recorderId", "topic", "date", "observations", "verifiedAt",
+                 "section_id" AS "sectionId", "subject_id" AS "subjectId", "lecturer_id" AS "lecturerId",
+                 "notebook_received" AS "notebookReceived", "marks", "max_marks" AS "maxMarks"`,
+      [randomUUID(), data.studentId, data.date, data.topic, data.observations, data.notebookReceived, data.maxMarks, id, sectionId, subjectId, actor.id]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('practicals/:id/grade')
+  async gradePractical(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL')) throw new ForbiddenException('Only authorized academic faculty may award final practical marks');
+    const record = await this.db.queryOne<{ id: string; courseId: string; maxMarks: number }>(
+      `SELECT "id", "courseId", "max_marks" AS "maxMarks" FROM "PracticalRecord" WHERE "id" = $1`,
+      [id]
+    );
+    if (!record) throw new ForbiddenException();
+    await courseAccess(this.db, actor, record.courseId);
+    const data = input(z.object({ marks: z.number().min(0).max(1000), observations: z.string().trim().max(5000).optional() }), body);
+    if (data.marks > record.maxMarks) throw new ForbiddenException(`Marks cannot exceed ${record.maxMarks}`);
+    return this.db.transaction(async tx => {
+      const updated = data.observations
+        ? await tx.queryOne(
+            `UPDATE "PracticalRecord" SET "marks" = $2, "lecturer_id" = $3, "observations" = $4 WHERE "id" = $1
+             RETURNING "id", "courseId", "studentId", "recorderId", "topic", "date", "observations", "verifiedAt",
+                       "section_id" AS "sectionId", "subject_id" AS "subjectId", "lecturer_id" AS "lecturerId",
+                       "notebook_received" AS "notebookReceived", "marks", "max_marks" AS "maxMarks"`,
+            [id, data.marks, actor.id, data.observations]
+          )
+        : await tx.queryOne(
+            `UPDATE "PracticalRecord" SET "marks" = $2, "lecturer_id" = $3 WHERE "id" = $1
+             RETURNING "id", "courseId", "studentId", "recorderId", "topic", "date", "observations", "verifiedAt",
+                       "section_id" AS "sectionId", "subject_id" AS "subjectId", "lecturer_id" AS "lecturerId",
+                       "notebook_received" AS "notebookReceived", "marks", "max_marks" AS "maxMarks"`,
+            [id, data.marks, actor.id]
+          );
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'GRADE_PRACTICAL', $3)`,
+        [randomUUID(), actor.id, id]
+      );
+      return updated;
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('practicals/:id/verify')
+  async verify(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const record = await this.db.queryOne<{ id: string; courseId: string }>(
+      `SELECT "id", "courseId" FROM "PracticalRecord" WHERE "id" = $1`,
+      [id]
+    );
+    if (!record) throw new ForbiddenException();
+    await courseAccess(this.db, actor, record.courseId);
+    return this.db.transaction(async tx => {
+      const count = await tx.execute(
+        `UPDATE "PracticalRecord" SET "verifiedAt" = NOW() WHERE "id" = $1 AND "verifiedAt" IS NULL`,
+        [id]
+      );
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'VERIFY_PRACTICAL', $3)`,
+        [randomUUID(), actor.id, id]
+      );
+      return { count };
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('admin/faculty')
+  async createFaculty(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'ADMIN')) throw new ForbiddenException();
+    const data = input(z.object({
+      name: z.string().trim().min(2).max(100),
+      email: z.string().trim().email().max(254).toLowerCase(),
+      employeeId: z.string().trim().min(1).max(64),
+      departmentId: identifier,
+      role: z.enum(['LECTURER', 'LAB_TECHNICIAN', 'HOD']),
+      password: z.string().min(8).max(256)
+    }).strict(), body);
+    const department = await this.db.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [data.departmentId]);
+    if (!department) throw new ForbiddenException('Choose an existing department');
+    const password = await hash(data.password);
+    return this.db.transaction(async tx => {
+      const faculty = await tx.queryOne<{ id: string; name: string; email: string; employeeId: string; departmentId: string; roles: Role[] }>(
+        `INSERT INTO "User" ("id", "name", "email", "employeeId", "departmentId", "password", "roles")
+         VALUES ($1, $2, $3, $4, $5, $6, ARRAY[$7::"Role"])
+         RETURNING "id", "name", "email", "employeeId", "departmentId", "roles"::text[] AS "roles"`,
+        [randomUUID(), data.name, data.email, data.employeeId, data.departmentId, password, data.role]
+      );
+      await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CREATE_FACULTY', $3)`, [randomUUID(), actor.id, faculty!.id]);
+      return faculty;
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('admin/users')
+  users(@Req() req: AuthRequest) {
+    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    return this.db.queryAll<{
+      id: string; name: string; email: string; employeeId: string | null; pin: string | null; roles: Role[]; departmentId: string | null; active: boolean;
+    }>(
+      `SELECT ${actorColumns}, "employeeId", "pin", "active" FROM "User" ORDER BY "name" ASC LIMIT 200`
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('admin/users/:id')
+  async activate(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!has(actor, 'ADMIN') || actor.id === id) throw new ForbiddenException();
+    const { active } = input(z.object({ active: z.boolean() }), body);
+    return this.db.transaction(async tx => {
+      const user = await tx.queryOne<{
+        id: string; name: string; email: string; roles: Role[]; departmentId: string | null; active: boolean;
+      }>(
+        `UPDATE "User" SET "active" = $2 WHERE "id" = $1 RETURNING ${actorColumns}, "active"`,
+        [id, active]
+      );
+      if (!active) {
+        await tx.execute(`UPDATE "Session" SET "revokedAt" = NOW() WHERE "userId" = $1 AND "revokedAt" IS NULL`, [id]);
+        invalidateSessionCache({ userId: id });
+      }
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, $4)`,
+        [randomUUID(), actor.id, id, active ? 'ACTIVATE_ACCOUNT' : 'DEACTIVATE_ACCOUNT']
+      );
+      return user;
+    });
+  }
+}

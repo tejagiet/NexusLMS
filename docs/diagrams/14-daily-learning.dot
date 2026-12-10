@@ -1,0 +1,18 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Mandatory daily learning", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Faculty assigns unit, topic & activities"];
+n1 [label="Set date and deadline"];
+n2 [label="Student watches videos & completes activity"];
+n3 [label="Student writes physical notebook"];
+n4 [label="Student hands notebook to faculty"];
+n5 [label="Faculty marks Received & checks completion"];
+n6 [label="Faculty verifies physical notes"];
+n0 -> n1;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n5 -> n6;
+}

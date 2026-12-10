@@ -1,0 +1,28 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=TB, nodesep="0.3", ranksep="0.4", label="Portal use cases", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="Student"];
+n1 [label="Lecturer"];
+n2 [label="Lab Technician"];
+n3 [label="HOD"];
+n4 [label="Vice Principal / Principal"];
+n5 [label="Administrator"];
+n6 [label="Study videos & activities"];
+n7 [label="Hand in physical notebook"];
+n8 [label="Create and assign"];
+n9 [label="Verify physical notes"];
+n10 [label="Record practical"];
+n11 [label="Approve publication"];
+n12 [label="Scope monitoring"];
+n13 [label="Manage accounts"];
+n0 -> n6;
+n0 -> n7;
+n1 -> n8;
+n1 -> n9;
+n2 -> n10;
+n3 -> n11;
+n3 -> n12;
+n4 -> n12;
+n5 -> n13;
+}

@@ -1,0 +1,1 @@
+ALTER TABLE "Course" ADD COLUMN "audienceSectionId" TEXT REFERENCES "AcademicSection"("id") ON UPDATE CASCADE ON DELETE RESTRICT;

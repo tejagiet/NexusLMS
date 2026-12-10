@@ -1,0 +1,18 @@
+digraph G {
+graph [bgcolor="#f4faf8", pad="0.28", rankdir=LR, nodesep="0.3", ranksep="0.4", label="Physical notes verification sequence", labelloc=t, fontsize=21, fontname="Arial Bold", fontcolor="#17423e"];
+node [shape=box, style="rounded,filled", fillcolor="#e0f1eb", color="#9ebfb5", fontcolor="#183d39", fontname="Arial", fontsize=13, margin="0.18,0.11"];
+edge [color="#428675", fontcolor="#315955", fontname="Arial", fontsize=10];
+n0 [label="1 Student completes videos & activity"];
+n1 [label="2 Student submits physical notebook"];
+n2 [label="3 Faculty opens Verification Portal"];
+n3 [label="4 Guard & API check faculty scope"];
+n4 [label="5 Faculty marks Received / Under Verification"];
+n5 [label="6 API verifies video + activity completion"];
+n6 [label="7 API writes submission, verification & history"];
+n0 -> n1;
+n1 -> n2;
+n2 -> n3;
+n3 -> n4;
+n4 -> n5;
+n5 -> n6;
+}
