@@ -92,12 +92,16 @@ export function encryptSecret(plaintext: string): string {
 
 export function decryptSecret(payload: string): string {
   const parts = payload.split(':');
-  if (parts.length !== 3) throw new Error('Invalid encrypted payload');
+  if (parts.length !== 3) throw new ServiceUnavailableException('Stored Google Drive token format is invalid. Reconnect Google Drive.');
   const [ivB64, tagB64, dataB64] = parts;
-  const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(ivB64, 'base64'));
-  decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-  const decrypted = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]);
-  return decrypted.toString('utf8');
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(ivB64, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]);
+    return decrypted.toString('utf8');
+  } catch {
+    throw new ServiceUnavailableException('Google Drive token decryption failed on server. Check GOOGLE_TOKEN_ENCRYPTION_KEY or reconnect Google Drive.');
+  }
 }
 
 function sanitizeSegment(value: string | null | undefined, fallback: string): string {
@@ -615,7 +619,16 @@ export class GoogleDriveService {
     this.activePlaybackSessions += 1;
     try {
       const headers: Record<string, string> = {};
-      if (rangeHeader) headers['Range'] = rangeHeader;
+      if (process.env.VERCEL) {
+        const MAX_SERVERLESS_CHUNK = 3 * 1024 * 1024;
+        const m = rangeHeader?.match(/bytes=(\d+)-(\d*)/i);
+        const start = m ? Number(m[1]) : 0;
+        const reqEnd = m && m[2] ? Number(m[2]) : start + MAX_SERVERLESS_CHUNK - 1;
+        const cappedEnd = Math.min(reqEnd, start + MAX_SERVERLESS_CHUNK - 1);
+        headers['Range'] = `bytes=${start}-${cappedEnd}`;
+      } else if (rangeHeader) {
+        headers['Range'] = rangeHeader;
+      }
       const upstream = await this.driveFetch(
         account,
         `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
