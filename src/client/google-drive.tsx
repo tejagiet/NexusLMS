@@ -56,6 +56,8 @@ export type DriveVideoAsset = {
   playbackPosition: number | null;
   completionPercentage: number | null;
   isCompleted: boolean | null;
+  playbackUrl?: string;
+  playbackUrlExpiresIn?: number;
 };
 
 function fmtBytes(bytes: number) {
@@ -494,6 +496,9 @@ export function GoogleDriveVideoPlayer({
   const playbackQ = useQuery({
     queryKey: ['drive-playback', video.id],
     queryFn: () => api<{ url: string; expiresIn: number }>(`/videos/${video.id}/playback-url`),
+    initialData: video.playbackUrl ? { url: video.playbackUrl, expiresIn: video.playbackUrlExpiresIn ?? 3600 } : undefined,
+    initialDataUpdatedAt: video.playbackUrl ? Date.now() : undefined,
+    staleTime: 30 * 60_000,
     refetchOnWindowFocus: false,
     refetchInterval: q => (q.state.data ? Math.max(30_000, (q.state.data.expiresIn - 60) * 1000) : false)
   });
@@ -556,11 +561,13 @@ export function GoogleDriveVideoPlayer({
       {playbackQ.isPending && <Loading />}
       {streamUrl && (
         <video
+          key={video.id}
           ref={videoRef}
           src={streamUrl}
           controls
+          playsInline
           controlsList="nodownload"
-          preload="metadata"
+          preload="auto"
           style={{ width: '100%', borderRadius: 10, background: '#0b1220' }}
           onLoadedMetadata={e => {
             const el = e.currentTarget;

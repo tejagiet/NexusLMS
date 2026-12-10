@@ -1,10 +1,11 @@
-const SERVER_URL_STORAGE_KEY = 'nexus_server_url_v2';
 const DEFAULT_MOBILE_SERVER = 'https://lms.gietpoly.in';
-const KNOWN_MOBILE_SERVERS = [
-  'https://lms.gietpoly.in',
-  'http://192.168.1.33:3001',
-  'http://192.168.137.1:3001'
-];
+
+try {
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    localStorage.removeItem('nexus_server_url');
+    localStorage.removeItem('nexus_server_url_v2');
+  }
+} catch {}
 
 export type MobileBackAction = 'minimize' | 'double_back' | 'confirm';
 export type MobileExitMode = 'close' | 'minimize';
@@ -121,25 +122,11 @@ export function getServerBaseUrl(): string {
     const envUrl = import.meta.env.VITE_API_URL;
     return envUrl ? envUrl.replace(/\/api\/?$/, '') : '';
   }
-  try {
-    const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY)?.trim();
-    if (saved && /^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
-  } catch {}
-  const envUrl = import.meta.env.VITE_API_URL;
-  return (envUrl ? envUrl.replace(/\/api\/?$/, '') : DEFAULT_MOBILE_SERVER).replace(/\/+$/, '');
-}
-
-export function setServerBaseUrl(url: string) {
-  const clean = url.trim().replace(/\/api\/?$/, '').replace(/\/+$/, '');
-  try {
-    if (clean) localStorage.setItem(SERVER_URL_STORAGE_KEY, clean);
-    else localStorage.removeItem(SERVER_URL_STORAGE_KEY);
-  } catch {}
-  refresh = undefined;
+  return DEFAULT_MOBILE_SERVER;
 }
 
 export function getApiOrigin(): string {
-  if (isNativeApp()) return getServerBaseUrl() + '/api';
+  if (isNativeApp()) return DEFAULT_MOBILE_SERVER + '/api';
   return import.meta.env.VITE_API_URL || '/api';
 }
 
@@ -215,25 +202,6 @@ export async function apiUploadChunk<T>(
   }
   return (await checked(response)).json();
 }
-async function probeHealth(baseUrl: string, timeoutMs = 2000): Promise<string> {
-  const timer = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs));
-  const check = fetch(`${baseUrl}/api/health`).then(res => {
-    if (!res.ok) throw new Error('unhealthy');
-    return baseUrl;
-  });
-  return Promise.race([check, timer]);
-}
-
-async function resolveWorkingMobileServer() {
-  if (!isNativeApp()) return;
-  const current = getServerBaseUrl();
-  const candidates = [current, ...KNOWN_MOBILE_SERVERS.filter(u => u !== current)];
-  try {
-    const working = await Promise.any(candidates.map(u => probeHealth(u, 2500)));
-    if (working !== current) setServerBaseUrl(working);
-  } catch {}
-}
-
 export function restore() {
   if (!refresh) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
@@ -242,20 +210,9 @@ export function restore() {
       timer = setTimeout(() => {
         controller?.abort();
         reject(new Error('Session restore timed out'));
-      }, 4500);
+      }, 6000);
     });
     const reqPromise = request('/auth/refresh', 'POST', undefined, controller?.signal)
-      .then(async res => {
-        if (isNativeApp() && (res.status >= 500 || res.status === 404)) {
-          await resolveWorkingMobileServer();
-          return request('/auth/refresh', 'POST', undefined, controller?.signal);
-        }
-        return res;
-      })
-      .catch(async () => {
-        await resolveWorkingMobileServer();
-        return request('/auth/refresh', 'POST', undefined, controller?.signal);
-      })
       .then(checked)
       .then(res => res.json() as Promise<Session>)
       .then(session => {
@@ -270,18 +227,7 @@ export function restore() {
   return refresh;
 }
 export async function login(identifier: string, password: string) {
-  let session: Session;
-  try {
-    session = await api<Session>('/auth/login', 'POST', { identifier, password });
-  } catch (err) {
-    const msg = String(err).toLowerCase();
-    const retryable = err instanceof TypeError || msg.includes('fetch') || msg.includes('connect') || msg.includes('not been configured') || msg.includes('unreachable') || msg.includes('(50');
-    if (!isNativeApp() || !retryable) {
-      throw err;
-    }
-    await resolveWorkingMobileServer();
-    session = await api<Session>('/auth/login', 'POST', { identifier, password });
-  }
+  const session = await api<Session>('/auth/login', 'POST', { identifier, password });
   token = session.token;
   return session.user;
 }

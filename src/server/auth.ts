@@ -42,61 +42,6 @@ export function createStreamTicket(userId: string, sessionId: string, videoId: s
   });
 }
 
-export async function authenticateStreamRequest(db: Db, request: AuthRequest, expectedVideoId?: string): Promise<Actor> {
-  const rawTicket = typeof request.query?.ticket === 'string' ? request.query.ticket : undefined;
-  if (rawTicket) {
-    let payload: jwt.JwtPayload;
-    try {
-      const decoded = jwt.verify(rawTicket, process.env.JWT_ACCESS_SECRET!, {
-        algorithms: ['HS256'],
-        issuer: 'nexus-lms',
-        audience: 'nexus-drive-stream'
-      });
-      if (typeof decoded === 'string' || !decoded.sub || typeof decoded.sid !== 'string') throw new Error();
-      if (expectedVideoId && decoded.vid !== expectedVideoId) throw new Error();
-      payload = decoded;
-    } catch {
-      throw new UnauthorizedException();
-    }
-    const row = await db.queryOne<{ id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
-      `SELECT u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
-       FROM "Session" s JOIN "User" u ON u."id" = s."userId"
-       WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
-      [payload.sid, payload.sub]
-    );
-    if (!row) throw new UnauthorizedException();
-    return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
-  }
-  const authorization = request.headers.authorization;
-  if (authorization?.startsWith('Bearer ')) {
-    let payload: jwt.JwtPayload;
-    try {
-      const decoded = jwt.verify(authorization.slice(7), process.env.JWT_ACCESS_SECRET!, { algorithms: ['HS256'], issuer: 'nexus-lms', audience: 'nexus-web' });
-      if (typeof decoded === 'string' || !decoded.sub || typeof decoded.sid !== 'string') throw new Error();
-      payload = decoded;
-    } catch {
-      throw new UnauthorizedException();
-    }
-    const row = await db.queryOne<{ id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
-      `SELECT u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
-       FROM "Session" s JOIN "User" u ON u."id" = s."userId"
-       WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
-      [payload.sid, payload.sub]
-    );
-    if (!row) throw new UnauthorizedException();
-    return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
-  }
-  const [sid, secret] = readRefresh(request);
-  const row = await db.queryOne<{ secretHash: string; id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
-    `SELECT s."secretHash", u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
-     FROM "Session" s JOIN "User" u ON u."id" = s."userId"
-     WHERE s."id" = $1 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
-    [sid]
-  );
-  if (!row || row.secretHash !== digest(secret)) throw new UnauthorizedException();
-  return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
-}
-
 type CachedSession = { userId: string; actor: Actor; expiresAtMs: number; cachedUntil: number };
 const SESSION_CACHE_TTL_MS = 15_000;
 const SESSION_CACHE_MAX = 2000;
@@ -111,65 +56,100 @@ export function invalidateSessionCache(target: { sessionId?: string; userId?: st
   }
 }
 
+async function resolveCachedSessionActor(db: Db, sid: string, userId: string): Promise<Actor> {
+  const now = Date.now();
+  const cached = sessionCache.get(sid);
+  if (cached && cached.userId === userId && now < cached.expiresAtMs && now < cached.cachedUntil) {
+    return cached.actor;
+  }
+  const row = await db.queryOne<{
+    sid: string;
+    expiresAt: Date;
+    id: string;
+    name: string;
+    email: string;
+    roles: Role[] | string;
+    departmentId: string | null;
+  }>(
+    `SELECT s."id" AS "sid", s."expiresAt", u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
+     FROM "Session" s
+     JOIN "User" u ON u."id" = s."userId"
+     WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > $3 AND u."active" = true
+     LIMIT 1`,
+    [sid, userId, new Date(now)]
+  );
+  if (!row) {
+    sessionCache.delete(sid);
+    throw new UnauthorizedException();
+  }
+  const actor: Actor = { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
+  if (sessionCache.size >= SESSION_CACHE_MAX) {
+    const oldest = sessionCache.keys().next().value;
+    if (oldest) sessionCache.delete(oldest);
+  }
+  sessionCache.set(row.sid, {
+    userId: row.id,
+    actor,
+    expiresAtMs: new Date(row.expiresAt).getTime(),
+    cachedUntil: now + SESSION_CACHE_TTL_MS
+  });
+  return actor;
+}
+
+function verifySessionToken(raw: string, audience: string, expectedVideoId?: string): { sid: string; sub: string } {
+  try {
+    const decoded = jwt.verify(raw, process.env.JWT_ACCESS_SECRET!, {
+      algorithms: ['HS256'],
+      issuer: 'nexus-lms',
+      audience
+    });
+    if (typeof decoded === 'string' || typeof decoded.sub !== 'string' || !decoded.sub || typeof decoded.sid !== 'string') {
+      throw new Error();
+    }
+    if (expectedVideoId && decoded.vid !== expectedVideoId) throw new Error();
+    return { sid: decoded.sid, sub: decoded.sub };
+  } catch {
+    throw new UnauthorizedException();
+  }
+}
+
+export async function authenticateStreamRequest(db: Db, request: AuthRequest, expectedVideoId?: string): Promise<Actor> {
+  const rawTicket = typeof request.query?.ticket === 'string' ? request.query.ticket : undefined;
+  if (rawTicket) {
+    const { sid, sub } = verifySessionToken(rawTicket, 'nexus-drive-stream', expectedVideoId);
+    return resolveCachedSessionActor(db, sid, sub);
+  }
+  const authorization = request.headers.authorization;
+  if (authorization?.startsWith('Bearer ')) {
+    const { sid, sub } = verifySessionToken(authorization.slice(7), 'nexus-web');
+    return resolveCachedSessionActor(db, sid, sub);
+  }
+  const [sid, secret] = readRefresh(request);
+  const row = await db.queryOne<{ secretHash: string; id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
+    `SELECT s."secretHash", u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
+     FROM "Session" s JOIN "User" u ON u."id" = s."userId"
+     WHERE s."id" = $1 AND s."revokedAt" IS NULL AND s."expiresAt" > NOW() AND u."active" = true LIMIT 1`,
+    [sid]
+  );
+  if (!row || row.secretHash !== digest(secret)) throw new UnauthorizedException();
+  return { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
+}
+
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(@Inject(Db) private readonly db: Db) {}
   async canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<AuthRequest>();
-    let payload: jwt.JwtPayload;
-    try {
-      const authorization = request.headers.authorization;
-      if (!authorization?.startsWith('Bearer ')) throw new Error();
-      const decoded = jwt.verify(authorization.slice(7), process.env.JWT_ACCESS_SECRET!, { algorithms: ['HS256'], issuer: 'nexus-lms', audience: 'nexus-web' });
-      if (typeof decoded === 'string' || !decoded.sub || typeof decoded.sid !== 'string') throw new Error();
-      payload = decoded;
-    } catch {
-      throw new UnauthorizedException();
-    }
+    const authorization = request.headers.authorization;
+    if (!authorization?.startsWith('Bearer ')) throw new UnauthorizedException();
+    const { sid, sub } = verifySessionToken(authorization.slice(7), 'nexus-web');
 
-    const now = Date.now();
-    const cached = sessionCache.get(payload.sid);
-    let actor: Actor | undefined;
-    if (cached && cached.userId === payload.sub && now < cached.expiresAtMs && now < cached.cachedUntil) {
-      actor = cached.actor;
-    } else {
-      const row = await this.db.queryOne<{
-        sid: string;
-        expiresAt: Date;
-        id: string;
-        name: string;
-        email: string;
-        roles: Role[] | string;
-        departmentId: string | null;
-      }>(
-        `SELECT s."id" AS "sid", s."expiresAt", u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId"
-         FROM "Session" s
-         JOIN "User" u ON u."id" = s."userId"
-         WHERE s."id" = $1 AND s."userId" = $2 AND s."revokedAt" IS NULL AND s."expiresAt" > $3 AND u."active" = true
-         LIMIT 1`,
-        [payload.sid, payload.sub, new Date(now)]
-      );
-      if (!row) {
-        sessionCache.delete(payload.sid);
-        throw new UnauthorizedException();
-      }
-      actor = { id: row.id, name: row.name, email: row.email, roles: parseRoles(row.roles), departmentId: row.departmentId };
-      if (sessionCache.size >= SESSION_CACHE_MAX) {
-        const oldest = sessionCache.keys().next().value;
-        if (oldest) sessionCache.delete(oldest);
-      }
-      sessionCache.set(row.sid, {
-        userId: row.id,
-        actor,
-        expiresAtMs: new Date(row.expiresAt).getTime(),
-        cachedUntil: now + SESSION_CACHE_TTL_MS
-      });
-    }
+    const actor = await resolveCachedSessionActor(this.db, sid, sub);
 
     const selectedRole = request.headers['x-nexus-role'];
     if (selectedRole !== undefined && (typeof selectedRole !== 'string' || !actor.roles.includes(selectedRole as Role))) throw new UnauthorizedException();
     request.actor = selectedRole ? { ...actor, roles: [selectedRole as Role] } : actor;
-    request.sessionId = payload.sid;
+    request.sessionId = sid;
     return true;
   }
 }

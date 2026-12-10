@@ -9,7 +9,6 @@ import {
   api,
   exitMobileApp,
   getMobileSettings,
-  getServerBaseUrl,
   isNativeApp,
   label,
   login,
@@ -22,7 +21,6 @@ import {
   restore,
   sendMobileNotification,
   setActiveRole,
-  setServerBaseUrl,
   syncDrawerState,
   syncNativeStatusBar,
   updateMobileSettings
@@ -76,7 +74,7 @@ function DownloadApkPage() {
         <PageTitle
           tag="Mobile Application"
           title="Download NEXUS LMS for Android (.apk)"
-          description="Install the official Android app configured for https://lms.gietpoly.in with real-time notifications, gesture controls, and Google Drive video streaming."
+          description="Install the official Android app with real-time notifications, gesture controls, and course video streaming."
         />
         <Link className="secondary" to="/login">
           Open Portal <ArrowRight size={16} />
@@ -88,7 +86,7 @@ function DownloadApkPage() {
           <span className="eyebrow">Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
-            Direct mobile portal connecting to <strong>https://lms.gietpoly.in</strong> right after sign-in—with push academic alerts,
+            Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
             physical notebook verification tracking, and customizable swipe sensitivity.
           </p>
           <a className="hero-button" href="/downloads/NEXUS-LMS.apk" download="NEXUS-LMS.apk">
@@ -102,7 +100,7 @@ function DownloadApkPage() {
         <section className="panel stack">
           <h3><CheckCircle2 size={17} /> Included mobile features</h3>
           <ul className="list">
-            <li><ShieldCheck size={16} /> Direct sign-in to <strong>https://lms.gietpoly.in</strong> portal &amp; video servers</li>
+            <li><ShieldCheck size={16} /> Direct sign-in into your NEXUS LMS workspace</li>
             <li><Bell size={16} /> High-priority heads-up push alerts for academic notices &amp; verification</li>
             <li><Settings size={16} /> Swipe double-to-exit / minimize guard, edge sensitivity, haptics &amp; text scale</li>
             <li><Lock size={16} /> Fixed locked bottom navigation bar &amp; persistent keep-screen-awake option</li>
@@ -233,31 +231,6 @@ function MobileBehaviourSettings() {
   );
 }
 
-function MobileServerConfig({ onSaved }: { onSaved?: () => void }) {
-  const [url, setUrl] = useState(() => getServerBaseUrl());
-  const [saved, setSaved] = useState(false);
-  if (!isNativeApp()) return null;
-  return (
-    <details className="mobile-server-box">
-      <summary>Connected Portal &amp; API Server ({url})</summary>
-      <div className="stack" style={{ marginTop: 10 }}>
-        <label>
-          Server URL (API, Database &amp; Video Host)
-          <input value={url} onChange={e => { setUrl(e.target.value); setSaved(false); }} placeholder="https://lms.gietpoly.in" />
-        </label>
-        <div className="inline" style={{ flexWrap: 'wrap' }}>
-          <button type="button" className="primary" onClick={() => { setServerBaseUrl(url); setSaved(true); onSaved?.(); }}>Save server</button>
-          <button type="button" className="secondary" onClick={() => { const next = 'https://lms.gietpoly.in'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Cloud (lms.gietpoly.in)</button>
-          <button type="button" className="secondary" onClick={() => { const next = 'http://192.168.1.33:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Home Wi-Fi (192.168.1.33)</button>
-          <button type="button" className="secondary" onClick={() => { const next = 'http://192.168.137.1:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>Hotspot (192.168.137.1)</button>
-          <button type="button" className="secondary" onClick={() => { const next = 'http://127.0.0.1:3001'; setUrl(next); setServerBaseUrl(next); setSaved(true); onSaved?.(); }}>ADB Reverse (127.0.0.1)</button>
-        </div>
-        {saved && <small className="success">Server endpoint saved. Sign in or reload to connect.</small>}
-      </div>
-    </details>
-  );
-}
-
 function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
   useEffect(() => { syncNativeStatusBar('DARK'); }, []);
   return <main className="signin"><div className="signin-brand"><Brand/><div className="signin-message"><span className="eyebrow">Institutional learning</span><h1>Your campus.<br/>Your classroom.</h1><p>Access courses, complete daily learning and keep academic work in one place.</p></div><div className="signin-art"><i/><i/><i/><BookOpen size={86} strokeWidth={1}/></div></div>
@@ -270,7 +243,6 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
           <Link className="text-link" to="/download-apk"><Smartphone size={15}/> Download NEXUS Android App (.apk)</Link>
         </div>
       )}
-      <MobileServerConfig />
     </div></main>;
 }
 
@@ -516,8 +488,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
         if (data.get('newPassword') !== data.get('confirmation')) throw new Error('The new passwords must match');
         await api('/auth/password', 'POST', { currentPassword: data.get('currentPassword'), newPassword: data.get('newPassword') }); onLogout();
       }}><Field name="currentPassword" title="Current password" type="password"/><Field name="newPassword" title="New password" type="password"/><Field name="confirmation" title="Confirm new password" type="password"/></Form></section>
-      <MobileBehaviourSettings />
-      <MobileServerConfig onSaved={() => { void client.invalidateQueries(); }} /></div></>}/>
+      <MobileBehaviourSettings /></div></>}/>
       {!isNativeApp() && <Route path="/download-apk" element={<DownloadApkPage/>}/>}
       <Route path="*" element={<Navigate to="/" replace/>}/>
     </Routes></Suspense></main></div>

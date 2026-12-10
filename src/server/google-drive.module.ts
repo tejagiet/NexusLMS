@@ -148,11 +148,20 @@ export class GoogleDriveService {
   private readonly accessTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
   private readonly refreshInFlight = new Map<string, Promise<string>>();
   private readonly fileMetaCache = new Map<string, { data: { id: string; size?: string; mimeType?: string; name?: string }; expiresAtMs: number }>();
+  private activeAccountCache: { row: StorageAccountRow; expiresAtMs: number } | undefined;
   private activePlaybackSessions = 0;
   private totalStreamedBytes = 0;
   private googleApiErrors = 0;
 
   constructor(@Inject(Db) private readonly db: Db) {}
+
+  invalidateAccountCache() {
+    this.activeAccountCache = undefined;
+  }
+
+  warmActiveToken() {
+    void this.getActiveAccount(true).then(acc => this.getAccessToken(acc)).catch(() => {});
+  }
 
   getRuntimeMetrics() {
     return {
@@ -165,6 +174,7 @@ export class GoogleDriveService {
 
   private async recordAccountError(accountId: string, status: 'RECONNECT_REQUIRED' | 'ERROR', message: string) {
     this.googleApiErrors += 1;
+    this.invalidateAccountCache();
     await this.db.execute(
       `UPDATE "storage_accounts" SET "connection_status" = $2, "last_error" = $3, "last_checked_at" = NOW(), "updated_at" = NOW() WHERE "id" = $1`,
       [accountId, status, message.slice(0, 400)]
@@ -308,11 +318,18 @@ export class GoogleDriveService {
       token: accessToken,
       expiresAtMs: Date.now() + Math.max(60, (tokenJson.expires_in ?? 3600) - 60) * 1000
     });
+    this.invalidateAccountCache();
 
     return { email, returnOrigin };
   }
 
   async getActiveAccount(requireConnected = true): Promise<StorageAccountRow> {
+    if (this.activeAccountCache && Date.now() < this.activeAccountCache.expiresAtMs) {
+      const cached = this.activeAccountCache.row;
+      if (!requireConnected || (cached.connectionStatus === 'CONNECTED' && Boolean(cached.encryptedRefreshToken))) {
+        return cached;
+      }
+    }
     const row = await this.db.queryOne<StorageAccountRow>(
       `SELECT "id", "provider", "google_account_id" AS "googleAccountId", "email",
               "encrypted_refresh_token" AS "encryptedRefreshToken",
@@ -328,6 +345,7 @@ export class GoogleDriveService {
     if (!row) {
       throw new ServiceUnavailableException('Google Drive storage is not connected. Ask an administrator to connect Google Drive.');
     }
+    this.activeAccountCache = { row, expiresAtMs: Date.now() + 60_000 };
     if (requireConnected && (row.connectionStatus !== 'CONNECTED' || !row.encryptedRefreshToken)) {
       throw new ServiceUnavailableException(
         row.connectionStatus === 'RECONNECT_REQUIRED'
@@ -401,6 +419,7 @@ export class GoogleDriveService {
         const response = await fetch(url, { ...init, headers });
         if (response.status === 401 && attempt === 0) {
           this.accessTokenCache.delete(account.id);
+    this.invalidateAccountCache();
           continue;
         }
         if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts - 1) {
@@ -462,6 +481,7 @@ export class GoogleDriveService {
       } catch {}
     }
     this.accessTokenCache.delete(account.id);
+    this.invalidateAccountCache();
     await this.db.execute(
       `UPDATE "storage_accounts" SET "connection_status" = 'DISCONNECTED', "encrypted_refresh_token" = '', "last_error" = NULL, "updated_at" = NOW() WHERE "id" = $1`,
       [account.id]
@@ -588,7 +608,7 @@ export class GoogleDriveService {
     return data;
   }
 
-  async streamDriveFile(account: StorageAccountRow, fileId: string, rangeHeader: string | undefined, res: Response, abortSignal: AbortSignal) {
+  async streamDriveFile(account: StorageAccountRow, fileId: string, rangeHeader: string | undefined, res: Response, abortSignal: AbortSignal, cacheable = false) {
     if (this.activePlaybackSessions >= MAX_CONCURRENT_STREAMS) {
       throw new ServiceUnavailableException('Concurrent playback capacity reached. Please retry in a few seconds.');
     }
@@ -611,7 +631,7 @@ export class GoogleDriveService {
       res.status(upstream.status);
       res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Cache-Control', cacheable ? 'private, max-age=300' : 'private, no-store');
       const contentLength = upstream.headers.get('content-length');
       const contentRange = upstream.headers.get('content-range');
       if (contentLength) {
@@ -833,7 +853,20 @@ export class VideosController {
        ORDER BY v."created_at" DESC`,
       [cid, actor.id]
     );
-    return rows.map(r => ({ ...r, fileSize: Number(r.fileSize), uploadedBytes: Number(r.uploadedBytes ?? 0) }));
+    const expiresIn = Number(process.env.PLAYBACK_URL_EXPIRY_SECONDS ?? 3600);
+    if (rows.length > 0) this.drive.warmActiveToken();
+    return rows.map(r => {
+      const canPlay = Boolean(req.sessionId && r.googleDriveFileId && r.uploadStatus === 'COMPLETED' && (!isStudent || r.publicationStatus === 'PUBLISHED'));
+      return {
+        ...r,
+        fileSize: Number(r.fileSize),
+        uploadedBytes: Number(r.uploadedBytes ?? 0),
+        ...(canPlay ? {
+          playbackUrl: `/api/videos/${r.id}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId!, r.id, expiresIn))}`,
+          playbackUrlExpiresIn: expiresIn
+        } : {})
+      };
+    });
   }
 
   @UseGuards(AuthGuard)
@@ -1167,6 +1200,7 @@ export class VideosController {
     );
     if (!video || !video.googleDriveFileId) throw new NotFoundException('Video stream unavailable');
     await this.assertVideoReadAccess(actor, video);
+    this.drive.warmActiveToken();
     const expiresIn = Number(process.env.PLAYBACK_URL_EXPIRY_SECONDS ?? 3600);
     const ticket = createStreamTicket(actor.id, req.sessionId!, videoId, expiresIn);
     return {
@@ -1178,25 +1212,28 @@ export class VideosController {
   @Get(':id/stream')
   async stream(@Req() req: AuthRequest, @Param('id') id: string, @Res() res: Response) {
     const videoId = input(identifier, id);
-    const actor = await authenticateStreamRequest(this.db, req, videoId);
-    const video = await this.db.queryOne<VideoAssetRow>(
-      `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "lesson_id" AS "lessonId",
-              "google_drive_file_id" AS "googleDriveFileId", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus",
-              "mime_type" AS "mimeType"
-       FROM "video_assets" WHERE "id" = $1`,
-      [videoId]
-    );
+    const [actor, video] = await Promise.all([
+      authenticateStreamRequest(this.db, req, videoId),
+      this.db.queryOne<VideoAssetRow>(
+        `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "lesson_id" AS "lessonId",
+                "google_drive_file_id" AS "googleDriveFileId", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus",
+                "mime_type" AS "mimeType"
+         FROM "video_assets" WHERE "id" = $1`,
+        [videoId]
+      )
+    ]);
     if (!video || !video.googleDriveFileId) throw new NotFoundException('Video stream unavailable');
-    await this.assertVideoReadAccess(actor, video);
-
-    const account = await this.drive.getActiveAccount(true);
-    await this.drive.getFileMetadata(account, video.googleDriveFileId);
+    const [, account] = await Promise.all([
+      this.assertVideoReadAccess(actor, video),
+      this.drive.getActiveAccount(true)
+    ]);
 
     const ac = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    await this.drive.streamDriveFile(account, video.googleDriveFileId, req.headers.range, res, ac.signal);
+    const hasTicket = typeof req.query?.ticket === 'string';
+    await this.drive.streamDriveFile(account, video.googleDriveFileId, req.headers.range, res, ac.signal, hasTicket);
   }
 
   @UseGuards(AuthGuard)
