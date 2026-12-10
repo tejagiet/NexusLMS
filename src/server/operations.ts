@@ -47,13 +47,7 @@ export class OperationsController {
   @Get('health')
   async health() {
     await this.db.healthCheck();
-    return { status: 'ok', uptime: Math.floor(process.uptime()) };
-  }
-
-  @Get('ready')
-  async ready() {
-    await this.db.healthCheck();
-    return { status: 'ready', database: 'up' };
+    return { status: 'ok' };
   }
 
   @UseGuards(AuthGuard)

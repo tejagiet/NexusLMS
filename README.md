@@ -57,9 +57,8 @@ Append `@demo.nexus.invalid` to each prefix. The first student PIN is `DEMO-PIN-
 | `pnpm db:migrate` | Deploy the checked-in migration to the configured PostgreSQL database |
 | `pnpm media:migrate` | Preview migration of ready Backblaze media references |
 | `pnpm start` | Start the compiled backend (`dist-server/src/server/main.js`) |
-| `pnpm start:prod` | Run optional idempotent migrations (`RUN_MIGRATIONS=true`) and start production server (`scripts/start-prod.mjs`) |
 
-The API exposes `/health`, `/ready`, `/api/health`, `/api/ready`, and `/api/docs` (disabled in production unless `ENABLE_SWAGGER=true`). See [NORTHFLANK_DEPLOYMENT.md](NORTHFLANK_DEPLOYMENT.md) for combined Northflank container deployment, or the [deployment guide](docs/deployment.md), [NEXUS integration design](INTEGRATION_GUIDE.md) and [demonstration guide](docs/learning/live-demonstration.md).
+The API exposes `/api/health` and `/api/docs`. See the [deployment guide](docs/deployment.md), [NEXUS integration design](INTEGRATION_GUIDE.md) and [demonstration guide](docs/learning/live-demonstration.md).
 
 ## Hosted Neon profile
 

@@ -137,11 +137,7 @@ export function allowedOrigins(): string[] {
 
 export function permittedOrigins(): string[] {
   const base = allowedOrigins();
-  const extra = [process.env.CORS_ORIGINS ?? '', process.env.CORS_EXTRA_ORIGINS ?? '']
-    .join(',')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
+  const extra = (process.env.CORS_EXTRA_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean);
   const mobile = process.env.NODE_ENV !== 'production' ? ['http://localhost', 'https://localhost', 'capacitor://localhost'] : [];
   return [...new Set([...base, ...extra, ...mobile])];
 }

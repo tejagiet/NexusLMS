@@ -3,14 +3,9 @@ dist/
 dist-server/
 .env
 .env.local
-.env.*.local
-!.env.example
-!.env.cloud.example
 *.tsbuildinfo
-*.log
-api-runtime*.log
 media-data/
+api-runtime*.log
 docs/.render/
+.env.*.local
 docs/documentation/Private_Demo_Logins.docx
-android/app/build/
-android/.gradle/

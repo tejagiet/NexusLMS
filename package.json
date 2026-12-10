@@ -11,7 +11,6 @@
     "build:api": "tsc -p tsconfig.server.json",
     "build:web": "tsc -p tsconfig.client.json --noEmit && vite build",
     "start": "node dist-server/src/server/main.js",
-    "start:prod": "node scripts/start-prod.mjs",
     "test": "tsx --tsconfig tsconfig.server.json --test tests/*.test.ts",
     "db:migrate": "tsx --tsconfig tsconfig.server.json database/migrate.ts",
     "db:seed": "tsx --tsconfig tsconfig.server.json database/seed.ts",
