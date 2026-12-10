@@ -534,6 +534,10 @@ export class GoogleDriveService {
   }
 
   async ensureLessonVideoFolder(account: StorageAccountRow, courseId: string): Promise<{ folderId: string; folderPath: string; subjectId: string | null }> {
+    return this.ensureCourseFolderPath(account, courseId, 'Videos');
+  }
+
+  async ensureCourseFolderPath(account: StorageAccountRow, courseId: string, leafFolder: 'Videos' | 'Notes' = 'Videos'): Promise<{ folderId: string; folderPath: string; subjectId: string | null }> {
     const courseMeta = await this.db.queryOne<{
       courseTitle: string;
       courseCode: string | null;
@@ -569,7 +573,7 @@ export class GoogleDriveService {
     );
     const courseSeg = sanitizeSegment(courseMeta.courseTitle, courseId);
 
-    const segments = ['NEXUS-LMS', 'Departments', branchSeg, yearSeg, semSeg, subjSeg, courseSeg, 'Lessons', 'Videos'];
+    const segments = ['NEXUS-LMS', 'Departments', branchSeg, yearSeg, semSeg, subjSeg, courseSeg, 'Lessons', leafFolder];
     const accessToken = await this.getAccessToken(account);
 
     let parentId = 'root';
@@ -612,7 +616,15 @@ export class GoogleDriveService {
     return data;
   }
 
-  async streamDriveFile(account: StorageAccountRow, fileId: string, rangeHeader: string | undefined, res: Response, abortSignal: AbortSignal, cacheable = false) {
+  async streamDriveFile(
+    account: StorageAccountRow,
+    fileId: string,
+    rangeHeader: string | undefined,
+    res: Response,
+    abortSignal: AbortSignal,
+    cacheable = false,
+    options?: { contentType?: string; inlineFilename?: string }
+  ) {
     if (this.activePlaybackSessions >= MAX_CONCURRENT_STREAMS) {
       throw new ServiceUnavailableException('Concurrent playback capacity reached. Please retry in a few seconds.');
     }
@@ -635,15 +647,19 @@ export class GoogleDriveService {
         { headers, signal: abortSignal },
         2
       );
-      if (upstream.status === 404) throw new NotFoundException('Video file not found in Google Drive');
-      if (upstream.status === 403) throw new ForbiddenException('Google Drive access denied for this video');
+      if (upstream.status === 404) throw new NotFoundException('File not found in Google Drive');
+      if (upstream.status === 403) throw new ForbiddenException('Google Drive access denied for this file');
       if (!upstream.ok && upstream.status !== 206) {
         throw new ServiceUnavailableException(`Google Drive stream failed (HTTP ${upstream.status})`);
       }
 
       res.status(upstream.status);
-      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
+      res.setHeader('Content-Type', options?.contentType || upstream.headers.get('content-type') || 'video/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
+      if (options?.inlineFilename) {
+        const safeName = options.inlineFilename.replace(/["\\r\\n]/g, '_');
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      }
       res.setHeader('Cache-Control', cacheable ? 'private, max-age=300' : 'private, no-store');
       const contentLength = upstream.headers.get('content-length');
       const contentRange = upstream.headers.get('content-range');
@@ -1429,8 +1445,286 @@ export class VideosController {
   }
 }
 
+type CourseDocumentRow = {
+  id: string;
+  storageAccountId: string;
+  courseId: string;
+  lessonId: string | null;
+  googleDriveFileId: string;
+  googleDriveFolderId: string | null;
+  title: string;
+  fileName: string;
+  fileSize: string;
+  mimeType: string;
+  uploadedBy: string;
+  createdAt: Date;
+};
+
+type DocumentUploadToken = {
+  uid: string;
+  docId: string;
+  aid: string;
+  cid: string;
+  lid: string | null;
+  fid: string;
+  sid: string;
+  title: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+};
+
+@Controller('documents')
+export class DocumentsController {
+  constructor(
+    @Inject(Db) private readonly db: Db,
+    @Inject(GoogleDriveService) private readonly drive: GoogleDriveService
+  ) {}
+
+  private async assertDocReadAccess(actor: Actor, courseId: string) {
+    if (has(actor, 'STUDENT')) {
+      const enrolled = await this.db.queryOne<{ id: string }>(
+        `SELECT e."id" FROM "Enrollment" e
+         JOIN "Course" c ON c."id" = e."courseId"
+         WHERE e."courseId" = $1 AND e."userId" = $2 AND c."status" IN ('PUBLISHED', 'ACTIVE', 'COMPLETED')
+         LIMIT 1`,
+        [courseId, actor.id]
+      );
+      if (!enrolled) throw new ForbiddenException('Enroll in this course to read its notes.');
+      return;
+    }
+    await courseAccess(this.db, actor, courseId);
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('course/:courseId')
+  async listByCourse(@Req() req: AuthRequest, @Param('courseId') courseId: string) {
+    const actor = userFrom(req);
+    const cid = input(identifier, courseId);
+    await this.assertDocReadAccess(actor, cid);
+    const rows = await this.db.queryAll<CourseDocumentRow>(
+      `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId",
+              "lesson_id" AS "lessonId", "google_drive_file_id" AS "googleDriveFileId",
+              "google_drive_folder_id" AS "googleDriveFolderId", "title", "file_name" AS "fileName",
+              "file_size"::text AS "fileSize", "mime_type" AS "mimeType",
+              "uploaded_by" AS "uploadedBy", "created_at" AS "createdAt"
+       FROM "course_documents"
+       WHERE "course_id" = $1
+       ORDER BY "created_at" DESC`,
+      [cid]
+    );
+    if (rows.length > 0) this.drive.warmActiveToken();
+    const expiresIn = Number(process.env.PLAYBACK_URL_EXPIRY_SECONDS ?? 3600);
+    return rows.map(r => ({
+      id: r.id,
+      courseId: r.courseId,
+      lessonId: r.lessonId,
+      title: r.title,
+      fileSize: Number(r.fileSize),
+      mimeType: r.mimeType,
+      createdAt: r.createdAt,
+      ...(req.sessionId ? {
+        viewUrl: `/api/documents/${r.id}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId, r.id, expiresIn))}`
+      } : {})
+    }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('upload/init')
+  async initUpload(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      courseId: identifier,
+      lessonId: identifier.optional(),
+      title: z.string().trim().min(1).max(200),
+      fileName: z.string().min(1).max(255),
+      fileSize: z.number().int().min(1).max(50 * 1024 * 1024),
+      mimeType: z.enum(['application/pdf'])
+    }), body);
+    await courseAccess(this.db, actor, data.courseId);
+    if (data.lessonId) {
+      const lesson = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2 LIMIT 1`,
+        [data.lessonId, data.courseId]
+      );
+      if (!lesson) throw new NotFoundException('Lesson not found in this course');
+    }
+
+    const account = await this.drive.getActiveAccount(true);
+    const { folderId } = await this.drive.ensureCourseFolderPath(account, data.courseId, 'Notes');
+    const initRes = await this.drive.driveFetch(
+      account,
+      `${GOOGLE_DRIVE_UPLOAD_API}?uploadType=resumable&fields=id,name,size,mimeType`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': data.mimeType,
+          'X-Upload-Content-Length': String(data.fileSize)
+        },
+        body: JSON.stringify({
+          name: data.fileName,
+          mimeType: data.mimeType,
+          parents: [folderId],
+          description: data.title
+        })
+      }
+    );
+    const sessionUri = initRes.headers.get('location');
+    if (!initRes.ok || !sessionUri) {
+      throw new ServiceUnavailableException(`Failed to initiate Google Drive document upload (HTTP ${initRes.status})`);
+    }
+
+    const docId = randomUUID();
+    const tokenPayload: DocumentUploadToken = {
+      uid: actor.id,
+      docId,
+      aid: account.id,
+      cid: data.courseId,
+      lid: data.lessonId ?? null,
+      fid: folderId,
+      sid: sessionUri,
+      title: data.title,
+      fileName: data.fileName,
+      fileSize: data.fileSize,
+      mimeType: data.mimeType
+    };
+    return {
+      documentId: docId,
+      uploadToken: encryptSecret(JSON.stringify(tokenPayload)),
+      chunkSize: 3 * 1024 * 1024
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('upload/:id/chunk')
+  async uploadChunk(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const docId = input(identifier, id);
+    const rawToken = req.headers['x-upload-token'];
+    if (typeof rawToken !== 'string' || !rawToken) throw new BadRequestException('Missing x-upload-token');
+
+    let payload: DocumentUploadToken;
+    try {
+      payload = JSON.parse(decryptSecret(rawToken)) as DocumentUploadToken;
+    } catch {
+      throw new BadRequestException('Invalid document upload token');
+    }
+    if (payload.uid !== actor.id || payload.docId !== docId) throw new ForbiddenException();
+    await courseAccess(this.db, actor, payload.cid);
+
+    const contentRange = req.headers['content-range'];
+    const contentLength = req.headers['content-length'];
+    if (typeof contentRange !== 'string' || !/^bytes \d+-\d+\/\d+$/.test(contentRange)) {
+      throw new BadRequestException('Valid Content-Range header (bytes start-end/total) is required');
+    }
+    const endByte = Number(contentRange.split(' ')[1].split('/')[0].split('-')[1]);
+
+    const ac = new AbortController();
+    req.on('close', () => {
+      if (!req.complete) ac.abort();
+    });
+
+    const putRes = await fetch(payload.sid, {
+      method: 'PUT',
+      headers: {
+        'Content-Range': contentRange,
+        ...(contentLength ? { 'Content-Length': String(contentLength) } : {}),
+        'Content-Type': payload.mimeType
+      },
+      body: req as unknown as BodyInit,
+      // @ts-expect-error Node 22 fetch requires duplex: 'half' for streaming bodies
+      duplex: 'half',
+      signal: ac.signal
+    });
+
+    if (putRes.status === 308) {
+      return { documentId: docId, status: 'IN_PROGRESS', uploadedBytes: endByte + 1 };
+    }
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '');
+      throw new ServiceUnavailableException(`Document chunk upload failed (${putRes.status}): ${errText.slice(0, 180)}`);
+    }
+
+    const fileJson = (await putRes.json().catch(() => ({}))) as { id?: string };
+    if (!fileJson.id) throw new ServiceUnavailableException('Google Drive did not return document file id');
+
+    await this.db.execute(
+      `INSERT INTO "course_documents" (
+         "id", "storage_account_id", "course_id", "lesson_id", "google_drive_file_id",
+         "google_drive_folder_id", "title", "file_name", "file_size", "mime_type", "uploaded_by"
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT ("id") DO UPDATE SET "google_drive_file_id" = EXCLUDED."google_drive_file_id"`,
+      [docId, payload.aid, payload.cid, payload.lid, fileJson.id, payload.fid, payload.title, payload.fileName, String(payload.fileSize), payload.mimeType, actor.id]
+    );
+    return {
+      documentId: docId,
+      status: 'COMPLETED',
+      title: payload.title,
+      viewUrl: req.sessionId ? `/api/documents/${docId}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId, docId, 3600))}` : undefined
+    };
+  }
+
+  @Get(':id/stream')
+  async stream(@Req() req: AuthRequest, @Param('id') id: string, @Res() res: Response) {
+    const docId = input(identifier, id);
+    const [actor, doc] = await Promise.all([
+      authenticateStreamRequest(this.db, req, docId),
+      this.db.queryOne<CourseDocumentRow>(
+        `SELECT "id", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId",
+                "title", "mime_type" AS "mimeType"
+         FROM "course_documents" WHERE "id" = $1`,
+        [docId]
+      )
+    ]);
+    if (!doc || !doc.googleDriveFileId) throw new NotFoundException('Document not found');
+    const [, account] = await Promise.all([
+      this.assertDocReadAccess(actor, doc.courseId),
+      this.drive.getActiveAccount(true)
+    ]);
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const hasTicket = typeof req.query?.ticket === 'string';
+    await this.drive.streamDriveFile(
+      account,
+      doc.googleDriveFileId,
+      req.headers.range,
+      res,
+      ac.signal,
+      hasTicket,
+      { contentType: 'application/pdf', inlineFilename: `${doc.title}.pdf` }
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Delete(':id')
+  async remove(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const docId = input(identifier, id);
+    const doc = await this.db.queryOne<CourseDocumentRow>(
+      `SELECT "id", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId" FROM "course_documents" WHERE "id" = $1`,
+      [docId]
+    );
+    if (!doc) throw new NotFoundException('Document not found');
+    await courseAccess(this.db, actor, doc.courseId);
+    if (doc.googleDriveFileId) {
+      try {
+        const account = await this.drive.getActiveAccount(true);
+        await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(doc.googleDriveFileId)}`, { method: 'DELETE' });
+      } catch {}
+    }
+    await this.db.execute(`DELETE FROM "course_documents" WHERE "id" = $1`, [docId]);
+    return { deleted: true, id: docId };
+  }
+}
+
 @Module({
-  controllers: [GoogleOAuthCallbackController, StorageManagementController, VideosController],
+  controllers: [GoogleOAuthCallbackController, StorageManagementController, VideosController, DocumentsController],
   providers: [GoogleDriveService],
   exports: [GoogleDriveService]
 })

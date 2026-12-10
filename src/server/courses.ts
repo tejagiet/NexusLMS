@@ -529,12 +529,20 @@ export class CoursesController {
         [id, ...sc.params]
       );
       if (!course || ['DELETED', 'ARCHIVED'].includes(course.status)) throw new ForbiddenException();
-      const updated = collegeWide
-        ? (await tx.queryOne<CourseRecord>(
-            `UPDATE "Course" SET "college_wide" = true, "audienceSectionId" = NULL WHERE "id" = $1 RETURNING *`,
-            [id]
-          ))!
-        : course;
+      let updated = course;
+      if (collegeWide) {
+        await tx.execute(`DELETE FROM "course_targets" WHERE "course_id" = $1`, [id]);
+        updated = (await tx.queryOne<CourseRecord>(
+          `UPDATE "Course"
+           SET "college_wide" = true,
+               "audienceSectionId" = NULL,
+               "semester" = 'All Semesters',
+               "branch" = 'All Branches'
+           WHERE "id" = $1
+           RETURNING *`,
+          [id]
+        ))!;
+      }
       const result = ['PUBLISHED', 'ACTIVE'].includes(updated.status)
         ? await this.allocateMatchingStudents(tx, updated)
         : { allocatedCount: 0, totalEnrolled: 0 };
@@ -586,7 +594,7 @@ export class CoursesController {
     } else {
       course = await this.db.queryOne<CourseRecord>(
         `SELECT c.* FROM "Course" c
-         WHERE c."id" = $1 AND c."status"::text = ANY($2) AND c."category" <> 'MANDATORY'
+         WHERE c."id" = $1 AND c."status"::text = ANY($2) AND (c."category" <> 'MANDATORY' OR c."college_wide" = true)
            AND (
              c."college_wide" = true
              OR (

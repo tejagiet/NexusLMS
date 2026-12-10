@@ -95,7 +95,7 @@ export class MediaController {
       bytes: z.number().int().min(1).max(Number(process.env.MAX_VIDEO_UPLOAD_MB ?? 500) * 1024 * 1024)
     }), body);
     await courseAccess(this.db, actor, data.courseId);
-    const allowedStatuses = data.mime === 'video/mp4' ? ['DRAFT', 'PUBLISHED', 'ACTIVE'] : ['DRAFT'];
+    const allowedStatuses = ['DRAFT', 'PUBLISHED', 'ACTIVE'];
     const lesson = await this.db.queryOne<{ id: string }>(
       `SELECT l."id" FROM "Lesson" l JOIN "Course" c ON c."id" = l."courseId"
        WHERE l."id" = $1 AND l."courseId" = $2 AND c."status"::text = ANY($3) LIMIT 1`,

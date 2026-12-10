@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, Film,
+  Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, FileText, Film,
   HardDrive, Play, RefreshCw, RotateCcw, Trash2, Upload, X
 } from 'lucide-react';
 import { api, apiUploadChunk, probeVideoDurationSeconds, resolveMediaUrl } from './api';
@@ -483,6 +483,17 @@ export function GoogleDriveVideoUploader({
   );
 }
 
+export type CourseDocumentAsset = {
+  id: string;
+  courseId: string;
+  lessonId: string | null;
+  title: string;
+  fileSize: number;
+  mimeType: string;
+  createdAt: string;
+  viewUrl?: string;
+};
+
 export function GoogleDriveVideoPlayer({
   video,
   lessonTitle,
@@ -493,7 +504,6 @@ export function GoogleDriveVideoPlayer({
   onProgressSaved?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [speed, setSpeed] = useState(1);
   const [streamError, setStreamError] = useState('');
   const lastSavedAt = useRef(0);
   const restored = useRef(false);
@@ -531,36 +541,14 @@ export function GoogleDriveVideoPlayer({
 
   return (
     <div className="stack" style={{ gap: 8 }}>
-      <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
-        <div>
-          {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
-          {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
+      {(lessonTitle || video.description) && (
+        <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
+            {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
+          </div>
         </div>
-        <div className="inline">
-          <label className="inline" style={{ gap: 6, fontSize: '.85rem' }}>
-            Speed
-            <select
-              value={speed}
-              onChange={e => {
-                const next = Number(e.target.value);
-                setSpeed(next);
-                if (videoRef.current) videoRef.current.playbackRate = next;
-              }}
-            >
-              {[0.5, 0.75, 1, 1.25, 1.5, 2].map(rate => (
-                <option key={rate} value={rate}>{rate}x</option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => void videoRef.current?.requestFullscreen?.()}
-          >
-            Fullscreen
-          </button>
-        </div>
-      </div>
+      )}
 
       <ErrorMessage error={playbackQ.error} />
       {playbackQ.isPending && <Loading />}
@@ -571,12 +559,12 @@ export function GoogleDriveVideoPlayer({
           src={streamUrl}
           controls
           playsInline
-          controlsList="nodownload"
+          controlsList="nodownload nofullscreen noplaybackrate"
+          disablePictureInPicture
           preload="auto"
           style={{ width: '100%', borderRadius: 10, background: '#0b1220' }}
           onLoadedMetadata={e => {
             const el = e.currentTarget;
-            el.playbackRate = speed;
             setStreamError('');
             const actualDuration = Number.isFinite(el.duration) && el.duration >= 1 ? Math.round(el.duration) : 0;
             if (!restored.current && video.playbackPosition && video.playbackPosition > 0 && Number.isFinite(el.duration)) {
@@ -609,6 +597,160 @@ export function GoogleDriveVideoPlayer({
           <Action className="secondary" run={async () => { setStreamError(''); await playbackQ.refetch(); }}>
             Retry video stream
           </Action>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function GoogleDriveDocumentUploader({
+  courseId,
+  lessons,
+  selectedLessonId,
+  onOpenDocument,
+  onDone
+}: {
+  courseId: string;
+  lessons: { id: string; title: string }[];
+  selectedLessonId?: string;
+  onOpenDocument: (doc: CourseDocumentAsset) => void;
+  onDone: () => Promise<unknown>;
+}) {
+  const [lessonId, setLessonId] = useState(selectedLessonId || lessons[0]?.id || '');
+  const [docTitle, setDocTitle] = useState('');
+  const [busyPct, setBusyPct] = useState<number | null>(null);
+  const [error, setError] = useState('');
+  const pickerRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (selectedLessonId) setLessonId(selectedLessonId);
+  }, [selectedLessonId]);
+
+  const docsQ = useQuery({
+    queryKey: ['course-documents', courseId],
+    queryFn: () => api<CourseDocumentAsset[]>(`/documents/course/${courseId}`)
+  });
+
+  async function uploadPdf(file?: File) {
+    if (!file) return;
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setError('Select a valid PDF document.');
+      return;
+    }
+    setError('');
+    setBusyPct(0);
+    try {
+      const fallbackTitle = lessons.find(l => l.id === lessonId)?.title
+        ? `${lessons.find(l => l.id === lessonId)!.title} Notes`
+        : 'Course Notes';
+      const chosenTitle = docTitle.trim() || fallbackTitle;
+      const init = await api<{ documentId: string; uploadToken: string; chunkSize: number }>('/documents/upload/init', 'POST', {
+        courseId,
+        lessonId: lessonId || undefined,
+        title: chosenTitle,
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: 'application/pdf'
+      });
+      const chunkSize = init.chunkSize || 3 * 1024 * 1024;
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(offset + chunkSize, file.size);
+        const res = await apiUploadChunk<{ uploadedBytes?: number }>(
+          `/documents/upload/${init.documentId}/chunk`,
+          file.slice(offset, end),
+          `bytes ${offset}-${end - 1}/${file.size}`,
+          undefined,
+          { 'x-upload-token': init.uploadToken }
+        );
+        offset = res.uploadedBytes ?? end;
+        setBusyPct(Math.min(100, Math.round((offset / file.size) * 100)));
+      }
+      setDocTitle('');
+      await Promise.all([docsQ.refetch(), onDone()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'PDF upload failed');
+    } finally {
+      setBusyPct(null);
+    }
+  }
+
+  return (
+    <div className="panel stack" style={{ marginTop: 12 }}>
+      <div className="panel-head" style={{ marginBottom: 0 }}>
+        <div>
+          <h4><FileText size={16} /> Course Notes Document Upload (PDF)</h4>
+          <small className="muted">Upload PDF study notes for students to read directly inside the app.</small>
+        </div>
+      </div>
+
+      <div className="form-row">
+        <label>
+          Topic / Lesson
+          <select value={lessonId} onChange={e => setLessonId(e.target.value)}>
+            <option value="">General course notes</option>
+            {lessons.map(l => <option key={l.id} value={l.id}>{l.title}</option>)}
+          </select>
+        </label>
+        <label>
+          Document notes title (optional)
+          <input value={docTitle} onChange={e => setDocTitle(e.target.value)} placeholder="Defaults to topic title Notes" />
+        </label>
+      </div>
+
+      <input
+        ref={pickerRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        style={{ display: 'none' }}
+        onChange={e => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          void uploadPdf(file);
+        }}
+      />
+
+      <div className="row wrap">
+        <button
+          type="button"
+          className="primary"
+          disabled={busyPct !== null}
+          onClick={() => pickerRef.current?.click()}
+        >
+          <Upload size={15} /> {busyPct !== null ? `Uploading PDF (${busyPct}%)…` : 'Upload PDF Notes'}
+        </button>
+      </div>
+
+      {busyPct !== null && <progress value={busyPct} max={100} />}
+      {error && <small style={{ color: '#dc2626' }}>{error}</small>}
+
+      {(docsQ.data?.length ?? 0) > 0 && (
+        <div className="stack" style={{ gap: 6 }}>
+          <strong style={{ fontSize: '.9rem' }}>Uploaded PDF Notes</strong>
+          {docsQ.data!.map(doc => (
+            <div key={doc.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <strong>{doc.title}</strong>
+                <small className="muted" style={{ display: 'block' }}>{fmtBytes(doc.fileSize)} · PDF Notes</small>
+              </div>
+              <div className="inline">
+                {doc.viewUrl && (
+                  <button type="button" className="secondary" onClick={() => onOpenDocument(doc)}>
+                    <FileText size={14} /> Open PDF
+                  </button>
+                )}
+                <Action
+                  className="secondary"
+                  run={async () => {
+                    await api(`/documents/${doc.id}`, 'DELETE');
+                    await Promise.all([docsQ.refetch(), onDone()]);
+                  }}
+                >
+                  <Trash2 size={14} /> Delete
+                </Action>
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

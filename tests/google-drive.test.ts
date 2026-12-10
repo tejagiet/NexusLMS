@@ -56,10 +56,12 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
   await seedDb.onModuleDestroy();
 
   const videoBytes = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
   let uploadedBuffer = Buffer.alloc(0);
   const mockDriveServer = createServer((req, res) => {
     if (req.method === 'PUT' && req.url?.startsWith('/upload-session/')) {
       const range = String(req.headers['content-range'] || '');
+      const isPdf = String(req.headers['content-type'] || '') === 'application/pdf';
       if (range.startsWith('bytes */')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ id: 'drive-file-1' }));
@@ -69,6 +71,11 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
       req.on('data', chunk => chunks.push(Buffer.from(chunk)));
       req.on('end', () => {
         const part = Buffer.concat(chunks);
+        if (isPdf) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'drive-pdf-1', name: 'notes.pdf', size: String(pdfBytes.length), mimeType: 'application/pdf' }));
+          return;
+        }
         uploadedBuffer = Buffer.concat([uploadedBuffer, part]);
         if (uploadedBuffer.length < videoBytes.length) {
           res.writeHead(308, { Range: `bytes=0-${uploadedBuffer.length - 1}` });
@@ -110,6 +117,12 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
     if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-file-1?fields=')) {
       return new Response(JSON.stringify({ id: 'drive-file-1', name: 'lecture.mp4', size: String(videoBytes.length), mimeType: 'video/mp4', trashed: false }), {
         status: 200, headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-pdf-1?alt=media')) {
+      return new Response(pdfBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf', 'Content-Length': String(pdfBytes.length) }
       });
     }
     if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-file-1?alt=media')) {
@@ -253,6 +266,25 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
     assert.equal(progRes.body.isCompleted, true);
     const getProg = await auth(api.get(`/api/videos/${videoId}/progress`), student).expect(200);
     assert.equal(getProg.body.playbackPosition, 28);
+
+    // Lecturer uploads PDF notes, enrolled student lists & streams inline PDF
+    const docInit = await auth(api.post('/api/documents/upload/init'), lecturer).send({
+      courseId, lessonId, title: 'Lecture 1 Notes', fileName: 'notes.pdf', fileSize: pdfBytes.length, mimeType: 'application/pdf'
+    }).expect(201);
+    const docChunk = await auth(api.patch(`/api/documents/upload/${docInit.body.documentId}/chunk`), lecturer)
+      .set('x-upload-token', docInit.body.uploadToken)
+      .set('Content-Type', 'application/octet-stream')
+      .set('Content-Range', `bytes 0-${pdfBytes.length - 1}/${pdfBytes.length}`)
+      .send(pdfBytes)
+      .expect(200);
+    assert.equal(docChunk.body.status, 'COMPLETED');
+    await db.execute(`UPDATE "Course" SET "status" = 'PUBLISHED' WHERE "id" = $1`, [courseId]);
+    const docList = await auth(api.get(`/api/documents/course/${courseId}`), student).expect(200);
+    assert.equal(docList.body.length, 1);
+    assert.equal(docList.body[0].title, 'Lecture 1 Notes');
+    const docStream = await api.get(docList.body[0].viewUrl).expect(200);
+    assert.match(String(docStream.headers['content-type']), /application\/pdf/);
+    await auth(api.get(`/api/documents/${docList.body[0].id}/stream`), student2).expect(403);
   } finally {
     globalThis.fetch = origFetch;
     await app.close();

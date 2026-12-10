@@ -220,7 +220,8 @@ export async function apiUploadChunk<T>(
   path: string,
   chunk: Blob,
   contentRange: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>
 ): Promise<T> {
   const send = () =>
     fetch(getApiOrigin() + path, {
@@ -231,7 +232,8 @@ export async function apiUploadChunk<T>(
         'Content-Type': 'application/octet-stream',
         'Content-Range': contentRange,
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
-        ...(activeRole ? { 'X-Nexus-Role': activeRole } : {})
+        ...(activeRole ? { 'X-Nexus-Role': activeRole } : {}),
+        ...(extraHeaders ?? {})
       },
       body: chunk
     });

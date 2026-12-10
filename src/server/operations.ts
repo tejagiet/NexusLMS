@@ -606,6 +606,15 @@ export class OperationsController {
         }
 
         await tx.execute(
+          `INSERT INTO "Enrollment" ("id", "courseId", "userId")
+           SELECT md5(c."id" || ':' || $1)::text, c."id", $1
+           FROM "Course" c
+           WHERE c."college_wide" = true AND c."status" IN ('PUBLISHED', 'ACTIVE')
+           ON CONFLICT ("courseId", "userId") DO NOTHING`,
+          [user.id]
+        );
+
+        await tx.execute(
           `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'REGISTER_STUDENT', $3)`,
           [randomUUID(), actor.id, user.id]
         );

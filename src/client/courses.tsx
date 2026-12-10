@@ -22,15 +22,18 @@ import {
   Upload,
   Users
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { academicDate, academicDeadline, api, label, probeVideoDurationSeconds, resolveMediaUrl } from './api';
-import { GoogleDriveVideoPlayer, GoogleDriveVideoUploader, type DriveVideoAsset } from './google-drive';
+import { GoogleDriveDocumentUploader, GoogleDriveVideoPlayer, GoogleDriveVideoUploader, type CourseDocumentAsset, type DriveVideoAsset } from './google-drive';
 import { CourseOperations } from './operations';
 import type { Course, CourseDetail, Lesson, Media, Student } from './types';
 import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
 
+const InAppPdfViewer = lazy(() => import('./pdf-viewer').then(m => ({ default: m.InAppPdfViewer })));
+
 const SEMESTERS = [
+  'All Semesters',
   'First Year (Semesters 1 and 2)',
   'Semester 3',
   'Semester 4',
@@ -117,7 +120,7 @@ export function CourseCard({ course, student }: { course: Course; student: boole
         </div>
         <div className="course-foot">
           {student && !enrolled ? (
-            course.category === 'MANDATORY' ? (
+            course.category === 'MANDATORY' && !course.collegeWide ? (
               <span className="muted" style={{ fontSize: '.82rem' }}>Enrollment assigned by faculty</span>
             ) : (
               <Action
@@ -400,11 +403,11 @@ export function NewCourse() {
   const [sectionId, setSectionId] = useState('');
   const [title, setTitle] = useState('');
   const [subjectCode, setSubjectCode] = useState('');
-  const [branch, setBranch] = useState('');
-  const [semester, setSemester] = useState<string>(SEMESTERS[1]);
+  const [branch, setBranch] = useState('All Branches');
+  const [semester, setSemester] = useState<string>('All Semesters');
   const [category, setCategory] = useState('MANDATORY');
   const [description, setDescription] = useState('');
-  const [collegeWide, setCollegeWide] = useState(false);
+  const [collegeWide, setCollegeWide] = useState(true);
   const [sequentialUnlock, setSequentialUnlock] = useState(false);
 
   function pickSubject(id: string) {
@@ -534,7 +537,7 @@ export function NewCourse() {
                   checked={collegeWide}
                   onChange={e => setCollegeWide(e.target.checked)}
                 />
-                Allocate for all (College-wide: all departments, branches, sections &amp; auto-enroll on publish)
+                Allocate for all &amp; every semester (College-wide: all departments, branches, semesters, sections &amp; auto-enroll on publish)
               </label>
               {!collegeWide && sectionsQ.data && sectionsQ.data.length > 0 && (
                 <label>
@@ -686,7 +689,7 @@ function CourseAudience({ course, refresh }: { course: CourseDetail; refresh: ()
             <div className="form-row">
               <label className="check">
                 <input type="checkbox" checked={collegeWide} onChange={e => setCollegeWide(e.target.checked)} />
-                Allocate for all (College-wide — all departments, branches &amp; sections)
+                Allocate for all &amp; every semester (All departments, branches, semesters &amp; sections)
               </label>
               <label className="check">
                 <input type="checkbox" checked={sequentialUnlock} onChange={e => setSequentialUnlock(e.target.checked)} />
@@ -947,7 +950,9 @@ function Video({ media, captions, lesson, student, courseId }: { media: Media; c
         <video
           aria-label={lesson.title}
           controls
-          controlsList="nodownload"
+          playsInline
+          controlsList="nodownload nofullscreen noplaybackrate"
+          disablePictureInPicture
           preload="metadata"
           crossOrigin={captions ? 'anonymous' : undefined}
           src={resolveMediaUrl(query.data.url)}
@@ -1007,6 +1012,11 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
     queryFn: () => api<DriveVideoAsset[]>('/videos/course/' + id),
     enabled: Boolean(query.data)
   });
+  const documentsQ = useQuery({
+    queryKey: ['course-documents', id],
+    queryFn: () => api<CourseDocumentAsset[]>('/documents/course/' + id),
+    enabled: Boolean(query.data)
+  });
   const eligible = useQuery({
     queryKey: ['eligible', id],
     queryFn: () => api<Student[]>('/courses/' + id + '/eligible-students'),
@@ -1018,6 +1028,7 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const [manageTab, setManageTab] = useState<'curriculum' | 'visibility' | 'daily' | 'lifecycle'>('curriculum');
   const [dailyLessonIds, setDailyLessonIds] = useState<string[]>([]);
   const [allocMsg, setAllocMsg] = useState('');
+  const [pdfPreview, setPdfPreview] = useState<{ title: string; url: string } | null>(null);
 
   const course = query.data;
   if (!course) return query.isPending ? <Loading /> : <ErrorMessage error={query.error} />;
@@ -1026,6 +1037,9 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const index = course.lessons.findIndex(item => item.id === lesson?.id);
   const driveVideos = driveVideosQ.data ?? [];
   const driveVideo = driveVideos.find(v => v.lessonId === lesson?.id && v.uploadStatus === 'COMPLETED' && (!student || v.publicationStatus === 'PUBLISHED'));
+  const courseDocs = documentsQ.data ?? [];
+  const lessonDocs = courseDocs.filter(d => !d.lessonId || d.lessonId === lesson?.id);
+  const otherDocs = courseDocs.filter(d => d.lessonId && d.lessonId !== lesson?.id);
   const video = lesson?.media.find(item => item.mime === 'video/mp4');
   const lessonPdfs = lesson?.media.filter(item => item.mime === 'application/pdf') ?? [];
   const otherPdfs = course.lessons
@@ -1175,6 +1189,18 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                 </span>
               </div>
               <div className="inline">
+                {lessonDocs.map(doc => (
+                  doc.viewUrl ? (
+                    <button
+                      type="button"
+                      key={doc.id}
+                      className="secondary"
+                      onClick={() => setPdfPreview({ title: doc.title, url: doc.viewUrl! })}
+                    >
+                      <FileText size={15} /> {doc.title}
+                    </button>
+                  ) : null
+                ))}
                 {student && (
                   lesson.progress[0]?.completed ? (
                     <>
@@ -1293,43 +1319,84 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
               <div className="panel-head">
                 <div>
                   <h3>Study materials {lesson ? `— ${lesson.title}` : ''}</h3>
-                  <small className="muted">PDF handouts and lecture notes attached to lessons.</small>
+                  <small className="muted">PDF notes and study documents open directly inside the app.</small>
                 </div>
               </div>
-              {lessonPdfs.length ? (
+              {lessonDocs.length > 0 || lessonPdfs.length > 0 ? (
                 <div className="material-grid">
+                  {lessonDocs.map(doc => (
+                    <div className="material-card" key={doc.id}>
+                      <div className="inline">
+                        <FileText size={18} style={{ color: 'var(--accent)' }} />
+                        <strong>{doc.title}</strong>
+                      </div>
+                      {doc.viewUrl && (
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => setPdfPreview({ title: doc.title, url: doc.viewUrl! })}
+                        >
+                          <FileText size={14} /> Open PDF Notes
+                        </button>
+                      )}
+                    </div>
+                  ))}
                   {lessonPdfs.map(item => (
                     <div className="material-card" key={item.id}>
                       <div className="inline">
                         <FileText size={18} style={{ color: 'var(--accent)' }} />
-                        <strong>{item.name}</strong>
+                        <strong>{lesson?.title ? `${lesson.title} Notes` : 'Course Notes'}</strong>
                       </div>
                       <Action
-                        className="secondary"
+                        className="primary"
                         run={async () => {
                           const { url } = await api<{ url: string }>('/media/' + item.id + '/playback-url');
-                          window.location.assign(resolveMediaUrl(url));
+                          setPdfPreview({ title: lesson?.title ? `${lesson.title} Notes` : 'Course Notes', url });
                         }}
                       >
-                        Open PDF
+                        Open PDF Notes
                       </Action>
                     </div>
                   ))}
                 </div>
               ) : (
-                <Empty title="No materials for this lesson" />
+                <Empty title="No PDF notes for this lesson yet" />
               )}
 
-              {otherPdfs.length > 0 && (
+              {(otherDocs.length > 0 || otherPdfs.length > 0) && (
                 <>
                   <hr />
-                  <h4>Materials in other lessons ({otherPdfs.length})</h4>
+                  <h4>Notes in other lessons ({otherDocs.length + otherPdfs.length})</h4>
                   <div className="material-grid">
+                    {otherDocs.map(doc => (
+                      <div className="material-card" key={doc.id}>
+                        <div>
+                          <small className="muted">{course.lessons.find(l => l.id === doc.lessonId)?.title ?? 'Course'}</small>
+                          <strong style={{ display: 'block', marginTop: 2 }}>{doc.title}</strong>
+                        </div>
+                        <div className="inline">
+                          {doc.lessonId && (
+                            <button type="button" className="ghost" onClick={() => choose(doc.lessonId!)}>
+                              Go to lesson
+                            </button>
+                          )}
+                          {doc.viewUrl && (
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() => setPdfPreview({ title: doc.title, url: doc.viewUrl! })}
+                            >
+                              Open PDF Notes
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
                     {otherPdfs.map(item => (
                       <div className="material-card" key={item.id}>
                         <div>
                           <small className="muted">{item.lessonTitle}</small>
-                          <strong style={{ display: 'block', marginTop: 2 }}>{item.name}</strong>
+                          <strong style={{ display: 'block', marginTop: 2 }}>{item.lessonTitle} Notes</strong>
                         </div>
                         <div className="inline">
                           <button type="button" className="ghost" onClick={() => choose(item.lessonId)}>
@@ -1339,10 +1406,10 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             className="secondary"
                             run={async () => {
                               const { url } = await api<{ url: string }>('/media/' + item.id + '/playback-url');
-                              window.location.assign(url);
+                              setPdfPreview({ title: `${item.lessonTitle} Notes`, url });
                             }}
                           >
-                            Open
+                            Open PDF Notes
                           </Action>
                         </div>
                       </div>
@@ -1485,10 +1552,15 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                           selectedLessonId={lesson.id}
                           onDone={refresh}
                         />
+                        <GoogleDriveDocumentUploader
+                          courseId={course.id}
+                          lessons={course.lessons}
+                          selectedLessonId={lesson.id}
+                          onOpenDocument={doc => doc.viewUrl && setPdfPreview({ title: doc.title, url: doc.viewUrl })}
+                          onDone={() => Promise.all([refresh(), documentsQ.refetch()])}
+                        />
                         <small className="muted">
-                          {course.status === 'DRAFT'
-                            ? 'In Draft, attach MP4 lecture video, PDF study materials, or WebVTT captions.'
-                            : 'Course is live: you can replace the MP4 video for this lesson.'}
+                          Upload lecture MP4 videos and PDF notes for any active or draft course.
                         </small>
                       </section>
                     ) : (
@@ -1520,10 +1592,10 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             setAllocMsg('');
                             const res = await api<{ allocatedCount: number; totalEnrolled: number }>(root + '/allocate-all', 'POST', { collegeWide: true });
                             await Promise.all([refresh(), eligible.refetch()]);
-                            setAllocMsg(`Allocated for all students (${res.allocatedCount} newly enrolled, ${res.totalEnrolled} total enrolled).`);
+                            setAllocMsg(`Allocated for all students & every semester (${res.allocatedCount} newly enrolled, ${res.totalEnrolled} total enrolled).`);
                           }}
                         >
-                          Allocate for All Students (College-wide)
+                          Allocate for All Students &amp; Every Semester
                         </Action>
                         <Action
                           className="secondary"
@@ -1754,8 +1826,8 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
             <div className="playlist-unit" key={group.unit}>
               <div className="playlist-unit-title">{group.unit}</div>
               {group.items.map(({ lesson: item, number }) => {
-                const hasVideo = item.media.some(m => m.mime === 'video/mp4');
-                const hasPdf = item.media.some(m => m.mime === 'application/pdf');
+                const hasVideo = item.media.some(m => m.mime === 'video/mp4') || driveVideos.some(v => v.lessonId === item.id && v.uploadStatus === 'COMPLETED');
+                const hasPdf = item.media.some(m => m.mime === 'application/pdf') || courseDocs.some(d => d.lessonId === item.id);
                 const hasCaptions = item.media.some(m => m.mime === 'text/vtt');
                 return (
                   <button
@@ -1781,6 +1853,11 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
           {!course.lessons.length && <p className="muted">Lessons will appear here.</p>}
         </aside>
       </div>
+      {pdfPreview && (
+        <Suspense fallback={<Loading />}>
+          <InAppPdfViewer title={pdfPreview.title} url={pdfPreview.url} onClose={() => setPdfPreview(null)} />
+        </Suspense>
+      )}
     </>
   );
 }
