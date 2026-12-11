@@ -951,7 +951,7 @@ function Video({ media, captions, lesson, student, courseId }: { media: Media; c
           aria-label={lesson.title}
           controls
           playsInline
-          controlsList="nodownload nofullscreen noplaybackrate"
+          controlsList="nodownload noplaybackrate"
           disablePictureInPicture
           preload="metadata"
           crossOrigin={captions ? 'anonymous' : undefined}

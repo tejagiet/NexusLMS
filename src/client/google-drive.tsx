@@ -541,14 +541,24 @@ export function GoogleDriveVideoPlayer({
 
   return (
     <div className="stack" style={{ gap: 8 }}>
-      {(lessonTitle || video.description) && (
-        <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
-          <div>
-            {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
-            {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
-          </div>
+      <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
+        <div>
+          {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
+          {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
         </div>
-      )}
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => {
+            const el = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+            if (!el) return;
+            if (el.requestFullscreen) void el.requestFullscreen();
+            else el.webkitEnterFullscreen?.();
+          }}
+        >
+          Fullscreen
+        </button>
+      </div>
 
       <ErrorMessage error={playbackQ.error} />
       {playbackQ.isPending && <Loading />}
@@ -559,7 +569,7 @@ export function GoogleDriveVideoPlayer({
           src={streamUrl}
           controls
           playsInline
-          controlsList="nodownload nofullscreen noplaybackrate"
+          controlsList="nodownload noplaybackrate"
           disablePictureInPicture
           preload="auto"
           style={{ width: '100%', borderRadius: 10, background: '#0b1220' }}
