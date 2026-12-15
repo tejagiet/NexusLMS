@@ -1,7 +1,7 @@
 import { Link, useParams } from 'react-router-dom';
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CheckCircle2, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users } from 'lucide-react';
+import { Building2, CheckCircle2, Edit3, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { academicDate, academicDeadline, api, label } from './api';
 import { GoogleDriveStorageDashboard } from './google-drive';
 import type { CourseDetail, StudentAlert } from './types';
@@ -354,9 +354,124 @@ export function Notices({ student, userId }: { student: boolean; userId: string 
 }
 
 type AcademicDepartment = { id: string; name: string; code: string; branches: { id: string; parentId: string | null; name: string; sections: { id: string; name: string; semester: string }[] }[] };
-type AdminUser = { id: string; name: string; email: string; employeeId: string | null; pin?: string | null; departmentId: string | null; active: boolean; roles: string[] };
+type AdminUser = {
+  id: string; name: string; email: string; employeeId: string | null; pin?: string | null; mobile?: string | null;
+  departmentId: string | null; sectionId?: string | null; sectionName?: string | null; sectionSemester?: string | null; branchName?: string | null;
+  active: boolean; roles: string[];
+};
 type StorageUsage = { maxBytes: number; states: { state: string; bytes: number }[] };
 const semesters = ['First year (Semesters 1 and 2)', 'Semester 3', 'Semester 4', 'Semester 5', 'Semester 6'];
+const ALL_USER_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'] as const;
+const HOD_ALLOWED_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN'] as const;
+
+function ManagedUserEditor({
+  target,
+  departments,
+  availableRoles,
+  isSelf,
+  onClose,
+  onSaved
+}: {
+  target: AdminUser;
+  departments: AcademicDepartment[];
+  availableRoles: readonly string[];
+  isSelf: boolean;
+  onClose: () => void;
+  onSaved: () => Promise<unknown>;
+}) {
+  const [selectedRoles, setSelectedRoles] = useState<string[]>(target.roles);
+  const [deptId, setDeptId] = useState<string>(target.departmentId ?? '');
+  const sections = useMemo(
+    () =>
+      departments
+        .filter(d => !deptId || d.id === deptId)
+        .flatMap(d => d.branches.flatMap(b => b.sections.map(s => ({ id: s.id, label: `${d.code} · ${b.name} · ${s.semester} · ${s.name}` })))),
+    [departments, deptId]
+  );
+
+  const toggleRole = (r: string) => {
+    setSelectedRoles(prev => {
+      if (prev.includes(r)) return prev.length > 1 ? prev.filter(x => x !== r) : prev;
+      return [...prev, r];
+    });
+  };
+
+  return (
+    <div className="inset stack" style={{ border: '1px solid var(--accent)' }}>
+      <div className="panel-head" style={{ marginBottom: 0 }}>
+        <div>
+          <strong>Edit account: {target.name}</strong>
+          <small className="muted" style={{ display: 'block' }}>{target.email}</small>
+        </div>
+        <button type="button" className="ghost" onClick={onClose}><X size={16} /> Close</button>
+      </div>
+      <Form
+        key={target.id}
+        reset={false}
+        text="Save user changes"
+        submit={async form => {
+          const password = String(form.get('password') ?? '').trim();
+          await api('/admin/users/' + target.id, 'PATCH', {
+            name: String(form.get('name') ?? '').trim(),
+            email: String(form.get('email') ?? '').trim(),
+            pin: String(form.get('pin') ?? '').trim() || null,
+            employeeId: String(form.get('employeeId') ?? '').trim() || null,
+            mobile: String(form.get('mobile') ?? '').trim() || null,
+            departmentId: String(form.get('departmentId') ?? '').trim() || null,
+            sectionId: String(form.get('sectionId') ?? '').trim() || null,
+            roles: selectedRoles,
+            ...(isSelf ? {} : { active: form.get('active') === 'true' }),
+            ...(password ? { password } : {})
+          });
+          await onSaved();
+          onClose();
+        }}
+      >
+        <div className="academic-create-grid">
+          <Field name="name" title="Full name" defaultValue={target.name} />
+          <Field name="email" title="Email" type="email" defaultValue={target.email} />
+          <Field name="pin" title="Student PIN (optional)" defaultValue={target.pin ?? ''} required={false} />
+          <Field name="employeeId" title="Employee ID (optional)" defaultValue={target.employeeId ?? ''} required={false} />
+        </div>
+        <div className="academic-create-grid">
+          <Field name="mobile" title="Mobile (optional)" defaultValue={target.mobile ?? ''} required={false} />
+          <label>Department
+            <select name="departmentId" value={deptId} onChange={e => setDeptId(e.target.value)}>
+              <option value="">Institution-wide (No single department)</option>
+              {departments.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+            </select>
+          </label>
+          <label>Section (for students)
+            <select key={deptId} name="sectionId" defaultValue={target.sectionId ?? ''}>
+              <option value="">No section</option>
+              {sections.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+          </label>
+          {!isSelf && (
+            <label>Account status
+              <select name="active" defaultValue={target.active ? 'true' : 'false'}>
+                <option value="true">Active</option>
+                <option value="false">Inactive</option>
+              </select>
+            </label>
+          )}
+        </div>
+        <div className="stack" style={{ gap: 6 }}>
+          <small className="muted" style={{ fontWeight: 600 }}>Assigned roles</small>
+          <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
+            {availableRoles.map(r => (
+              <label key={r} className="check" style={{ margin: 0 }}>
+                <input type="checkbox" checked={selectedRoles.includes(r)} onChange={() => toggleRole(r)} />
+                <span>{label(r)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <Field name="password" title="Reset password (min 8 chars, leave blank to keep)" type="password" required={false} />
+      </Form>
+    </div>
+  );
+}
 
 function formatBytes(bytes: number) {
   if (bytes <= 0) return '0 B';
@@ -366,10 +481,11 @@ function formatBytes(bytes: number) {
   return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
 }
 
-function AcademicStructure({ data, isPending, error, onRefresh }: {
+function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
   data?: AcademicDepartment[];
   isPending: boolean;
   error: unknown;
+  isTopExec: boolean;
   onRefresh: () => Promise<unknown>;
 }) {
   const [branchDepartment, setBranchDepartment] = useState('');
@@ -399,18 +515,20 @@ function AcademicStructure({ data, isPending, error, onRefresh }: {
     <section className="stack">
       <ErrorMessage error={error} />
       <div className="academic-create-grid">
-        <article className="panel">
-          <div className="panel-head">
-            <div>
-              <h3><Building2 size={17} /> Add department</h3>
-              <small className="muted">Create top-level academic departments</small>
+        {isTopExec && (
+          <article className="panel">
+            <div className="panel-head">
+              <div>
+                <h3><Building2 size={17} /> Add department</h3>
+                <small className="muted">Create top-level academic departments</small>
+              </div>
             </div>
-          </div>
-          <Form text="Add department" submit={create('department')}>
-            <Field name="name" title="Department name" />
-            <Field name="code" title="Department code" />
-          </Form>
-        </article>
+            <Form text="Add department" submit={create('department')}>
+              <Field name="name" title="Department name" />
+              <Field name="code" title="Department code" />
+            </Form>
+          </article>
+        )}
 
         <article className="panel">
           <div className="panel-head">
@@ -476,7 +594,7 @@ function AcademicStructure({ data, isPending, error, onRefresh }: {
         <div className="panel-head" style={{ flexWrap: 'wrap', gap: '12px' }}>
           <div>
             <h3>Institutional hierarchy ({filtered.length})</h3>
-            <small className="muted">Inspect departments, branches, and open any section workspace directly.</small>
+            <small className="muted">Inspect, manage, or delete departments, branches, and class sections.</small>
           </div>
           <div className="toolbar" style={{ margin: 0, minWidth: 260 }}>
             <input
@@ -499,9 +617,21 @@ function AcademicStructure({ data, isPending, error, onRefresh }: {
                     <span className="pin-badge">{d.code}</span>
                     <strong>{d.name}</strong>
                   </div>
-                  <div className="inline">
+                  <div className="inline" style={{ flexWrap: 'wrap' }}>
                     <span className="pill">{d.branches.length} {d.branches.length === 1 ? 'branch' : 'branches'}</span>
                     <span className="pill">{totalSec} {totalSec === 1 ? 'section' : 'sections'}</span>
+                    {isTopExec && (
+                      <Action
+                        className="ghost"
+                        run={async () => {
+                          if (!window.confirm(`Delete department ${d.name} (${d.code}) and its branches/sections? Users and courses will be detached cleanly.`)) return;
+                          await api(`/admin/academic-structure/department/${d.id}`, 'DELETE');
+                          await onRefresh();
+                        }}
+                      >
+                        <Trash2 size={14} /> Delete dept
+                      </Action>
+                    )}
                   </div>
                 </div>
                 {d.branches.length ? (
@@ -512,14 +642,38 @@ function AcademicStructure({ data, isPending, error, onRefresh }: {
                         <div key={b.id} style={{ paddingLeft: b.parentId ? '1.25rem' : 0, borderLeft: b.parentId ? '2px solid var(--line)' : 'none' }}>
                           <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 4 }}>
                             <span style={{ fontWeight: 600 }}>{parentName ? `${parentName} / ${b.name}` : b.name}</span>
-                            <small className="muted">{b.sections.length} {b.sections.length === 1 ? 'section' : 'sections'}</small>
+                            <div className="inline">
+                              <small className="muted">{b.sections.length} {b.sections.length === 1 ? 'section' : 'sections'}</small>
+                              <Action
+                                className="ghost"
+                                run={async () => {
+                                  if (!window.confirm(`Delete branch "${b.name}" and its sections?`)) return;
+                                  await api(`/admin/academic-structure/branch/${b.id}`, 'DELETE');
+                                  await onRefresh();
+                                }}
+                              >
+                                <Trash2 size={13} /> Delete
+                              </Action>
+                            </div>
                           </div>
                           {b.sections.length > 0 ? (
                             <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
                               {b.sections.map(s => (
-                                <Link key={s.id} className="secondary" style={{ padding: '4px 10px', fontSize: '.8rem' }} to={`/sections/${s.id}/overview`}>
-                                  {s.semester} · <strong>{s.name}</strong>
-                                </Link>
+                                <div key={s.id} className="inline" style={{ gap: 2 }}>
+                                  <Link className="secondary" style={{ padding: '4px 10px', fontSize: '.8rem' }} to={`/sections/${s.id}/overview`}>
+                                    {s.semester} · <strong>{s.name}</strong>
+                                  </Link>
+                                  <Action
+                                    className="ghost"
+                                    run={async () => {
+                                      if (!window.confirm(`Delete section "${s.name}" (${s.semester})?`)) return;
+                                      await api(`/admin/academic-structure/section/${s.id}`, 'DELETE');
+                                      await onRefresh();
+                                    }}
+                                  >
+                                    <Trash2 size={13} />
+                                  </Action>
+                                </div>
                               ))}
                             </div>
                           ) : (
@@ -541,13 +695,15 @@ function AcademicStructure({ data, isPending, error, onRefresh }: {
   );
 }
 
-export function Administration({ userId }: { userId: string }) {
+export function Administration({ userId, role = 'ADMIN' }: { userId: string; role?: string }) {
   const { view } = useParams();
+  const isTopExec = ['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL'].includes(role);
+  const creatableRoles = isTopExec ? ALL_USER_ROLES : HOD_ALLOWED_ROLES;
   const pages = {
-    'academic-structure': { title: 'Academic structure', icon: Building2, desc: 'Configure departments, branches, and class sections across the institution.' },
-    faculty: { title: 'Faculty', icon: UserPlus, desc: 'Onboard lecturers, lab technicians, and heads of department.' },
-    accounts: { title: 'Accounts', icon: Users, desc: 'Audit all institutional accounts, roles, and session activation status.' },
-    storage: { title: 'Storage', icon: HardDrive, desc: 'Monitor Backblaze / local media capacity and clean up expired reservations.' }
+    'academic-structure': { title: 'Academic structure', icon: Building2, desc: 'Configure and manage departments, branches, and class sections across the institution.' },
+    faculty: { title: 'Faculty & Management', icon: UserPlus, desc: 'Onboard, edit, and manage lecturers, lab technicians, HODs, and management officers.' },
+    accounts: { title: 'All User Accounts', icon: Users, desc: 'Create, edit, activate/deactivate, reset passwords, or delete any user account.' },
+    storage: { title: 'Storage', icon: HardDrive, desc: 'Monitor Google Drive, Backblaze, or local media capacity and clean up expired reservations.' }
   } as const;
   const activeKey = (view && view in pages ? view : 'academic-structure') as keyof typeof pages;
   const tabMeta = pages[activeKey];
@@ -564,6 +720,9 @@ export function Administration({ userId }: { userId: string }) {
   const [accountQuery, setAccountQuery] = useState('');
   const [accountRole, setAccountRole] = useState('');
   const [accountStatus, setAccountStatus] = useState('');
+  const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
+  const [newUserDept, setNewUserDept] = useState('');
+  const [newUserRole, setNewUserRole] = useState<string>('STUDENT');
 
   const deptCount = structure.data?.length ?? 0;
   const branchCount = structure.data?.reduce((sum, d) => sum + d.branches.length, 0) ?? 0;
@@ -571,7 +730,7 @@ export function Administration({ userId }: { userId: string }) {
 
   const allUsers = users.data ?? [];
   const facultyUsers = useMemo(
-    () => allUsers.filter(u => u.roles.some(r => ['LECTURER', 'LAB_TECHNICIAN', 'HOD'].includes(r))),
+    () => allUsers.filter(u => u.roles.some(r => r !== 'STUDENT')),
     [allUsers]
   );
   const activeAccountsCount = allUsers.filter(u => u.active).length;
@@ -597,13 +756,25 @@ export function Administration({ userId }: { userId: string }) {
     });
   }, [allUsers, accountQuery, accountRole, accountStatus]);
 
+  const newUserSections = useMemo(
+    () =>
+      (structure.data ?? [])
+        .filter(d => !newUserDept || d.id === newUserDept)
+        .flatMap(d => d.branches.flatMap(b => b.sections.map(s => ({ id: s.id, label: `${d.code} · ${b.name} · ${s.semester} · ${s.name}` })))),
+    [structure.data, newUserDept]
+  );
+
   const usedBytes = storage.data?.states.reduce((total, row) => total + row.bytes, 0) ?? 0;
   const maxBytes = storage.data?.maxBytes ?? 0;
   const storagePct = maxBytes > 0 ? Math.min(100, Math.round((usedBytes / maxBytes) * 100)) : 0;
 
+  const refreshUsers = async () => {
+    await Promise.all([users.refetch(), client.invalidateQueries({ queryKey: ['students'] })]);
+  };
+
   return (
     <>
-      <PageTitle tag="System administration" title={tab} description={tabMeta.desc} />
+      <PageTitle tag="Administration &amp; Management" title={tab} description={tabMeta.desc} />
 
       <div className="stats monitor-stats" style={{ marginBottom: '1rem' }}>
         <article className="stat">
@@ -614,7 +785,7 @@ export function Administration({ userId }: { userId: string }) {
         <article className="stat">
           <span><UserCheck size={18} /></span>
           <strong>{facultyUsers.length}</strong>
-          <small>Faculty &amp; lab staff ({facultyUsers.filter(u => u.active).length} active)</small>
+          <small>Staff &amp; management ({facultyUsers.filter(u => u.active).length} active)</small>
         </article>
         <article className="stat">
           <span><Users size={18} /></span>
@@ -650,6 +821,7 @@ export function Administration({ userId }: { userId: string }) {
             data={structure.data}
             isPending={structure.isPending}
             error={structure.error}
+            isTopExec={isTopExec}
             onRefresh={() => structure.refetch()}
           />
         )}
@@ -657,14 +829,21 @@ export function Administration({ userId }: { userId: string }) {
         {activeKey === 'faculty' && (
           <div className="admin-faculty-layout">
             <section className="panel">
-              <h3><UserPlus size={18} /> Create faculty account</h3>
-              <p className="muted">Assign a department and institutional role. Staff can sign in with their email or employee ID.</p>
+              <h3><UserPlus size={18} /> Create staff or management account</h3>
+              <p className="muted">Onboard lecturers, lab technicians, HODs, or institutional management officers.</p>
               <ErrorMessage error={structure.error} />
               <Form
-                text="Create faculty"
+                text="Create account"
                 submit={async form => {
-                  await api('/admin/faculty', 'POST', Object.fromEntries(form));
-                  await users.refetch();
+                  await api('/admin/users', 'POST', {
+                    name: String(form.get('name') ?? '').trim(),
+                    email: String(form.get('email') ?? '').trim(),
+                    employeeId: String(form.get('employeeId') ?? '').trim() || null,
+                    role: String(form.get('role') ?? 'LECTURER'),
+                    departmentId: String(form.get('departmentId') ?? '').trim() || null,
+                    password: String(form.get('password') ?? '')
+                  });
+                  await refreshUsers();
                 }}
               >
                 <div className="form-row">
@@ -674,17 +853,17 @@ export function Administration({ userId }: { userId: string }) {
                 <div className="form-row">
                   <Field name="employeeId" title="Employee ID" />
                   <label>Role
-                    <select name="role" required>
-                      <option value="LECTURER">Lecturer</option>
-                      <option value="LAB_TECHNICIAN">Lab technician</option>
-                      <option value="HOD">Head of department</option>
+                    <select name="role" required defaultValue="LECTURER">
+                      {creatableRoles.filter(r => r !== 'STUDENT').map(r => (
+                        <option key={r} value={r}>{label(r)}</option>
+                      ))}
                     </select>
                   </label>
                 </div>
                 <div className="form-row">
                   <label>Department
-                    <select name="departmentId" required defaultValue="">
-                      <option value="" disabled>Select department</option>
+                    <select name="departmentId" required={!isTopExec} defaultValue="">
+                      {isTopExec ? <option value="">Institution-wide (All departments)</option> : <option value="" disabled>Select department</option>}
                       {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
                     </select>
                   </label>
@@ -696,10 +875,20 @@ export function Administration({ userId }: { userId: string }) {
             <section className="panel stack">
               <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
                 <div>
-                  <h3>Faculty directory ({filteredFaculty.length})</h3>
-                  <small className="muted">Teaching faculty, lab technicians, and heads of department</small>
+                  <h3>Staff &amp; management directory ({filteredFaculty.length})</h3>
+                  <small className="muted">Edit details, reset passwords, deactivate, or delete accounts</small>
                 </div>
               </div>
+              {editingUser && (
+                <ManagedUserEditor
+                  target={editingUser}
+                  departments={structure.data ?? []}
+                  availableRoles={creatableRoles}
+                  isSelf={editingUser.id === userId}
+                  onClose={() => setEditingUser(null)}
+                  onSaved={refreshUsers}
+                />
+              )}
               <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
                 <input
                   aria-label="Search faculty"
@@ -708,10 +897,10 @@ export function Administration({ userId }: { userId: string }) {
                   onChange={e => setFacultyQuery(e.target.value)}
                 />
                 <select aria-label="Filter faculty role" value={facultyRole} onChange={e => setFacultyRole(e.target.value)}>
-                  <option value="">All roles</option>
-                  <option value="LECTURER">Lecturer</option>
-                  <option value="LAB_TECHNICIAN">Lab technician</option>
-                  <option value="HOD">Head of department</option>
+                  <option value="">All staff roles</option>
+                  {ALL_USER_ROLES.filter(r => r !== 'STUDENT').map(r => (
+                    <option key={r} value={r}>{label(r)}</option>
+                  ))}
                 </select>
                 <select aria-label="Filter faculty department" value={facultyDept} onChange={e => setFacultyDept(e.target.value)}>
                   <option value="">All departments</option>
@@ -720,17 +909,18 @@ export function Administration({ userId }: { userId: string }) {
               </div>
               <ErrorMessage error={users.error} />
               {users.isPending && <Loading />}
-              {!users.isPending && !filteredFaculty.length && <Empty title="No matching faculty accounts" />}
+              {!users.isPending && !filteredFaculty.length && <Empty title="No matching staff accounts" />}
               {filteredFaculty.length > 0 && (
                 <div className="table-wrap">
                   <table>
                     <thead>
                       <tr>
-                        <th>Faculty</th>
+                        <th>Name</th>
                         <th>Employee ID</th>
                         <th>Role</th>
                         <th>Department</th>
                         <th>Status</th>
+                        <th>Controls</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -748,11 +938,31 @@ export function Administration({ userId }: { userId: string }) {
                                 {u.roles.map(r => <span key={r} className="pill">{label(r)}</span>)}
                               </div>
                             </td>
-                            <td>{dept ? `${dept.code} · ${dept.name}` : '—'}</td>
+                            <td>{dept ? `${dept.code} · ${dept.name}` : 'Institution'}</td>
                             <td>
                               <span className={u.active ? 'status-pill status-published' : 'status-pill status-deleted'}>
                                 {u.active ? 'Active' : 'Inactive'}
                               </span>
+                            </td>
+                            <td>
+                              <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+                                <button type="button" className="ghost" onClick={() => setEditingUser(u)}>
+                                  <Edit3 size={14} /> Edit
+                                </button>
+                                {u.id !== userId && (
+                                  <Action
+                                    className="ghost"
+                                    run={async () => {
+                                      if (!window.confirm(`Permanently delete ${u.name} (${u.email})? Existing courses/notices will transfer to you.`)) return;
+                                      await api('/admin/users/' + u.id, 'DELETE');
+                                      if (editingUser?.id === u.id) setEditingUser(null);
+                                      await refreshUsers();
+                                    }}
+                                  >
+                                    <Trash2 size={14} /> Delete
+                                  </Action>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -766,99 +976,187 @@ export function Administration({ userId }: { userId: string }) {
         )}
 
         {activeKey === 'accounts' && (
-          <section className="panel stack">
-            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
-              <div>
-                <h3>Institutional accounts ({filteredAccounts.length})</h3>
-                <small className="muted">Activate or deactivate user accounts and revoke active sessions.</small>
+          <div className="stack">
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h3><UserPlus size={18} /> Create user account</h3>
+                  <small className="muted">Create any institutional user (student, faculty, lab technician, HOD, principal, vice principal, or admin).</small>
+                </div>
               </div>
-            </div>
-            <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
-              <input
-                aria-label="Search accounts"
-                placeholder="Search name, email, PIN, or employee ID..."
-                value={accountQuery}
-                onChange={e => setAccountQuery(e.target.value)}
-              />
-              <select aria-label="Filter account role" value={accountRole} onChange={e => setAccountRole(e.target.value)}>
-                <option value="">All roles</option>
-                <option value="STUDENT">Student</option>
-                <option value="LECTURER">Lecturer</option>
-                <option value="LAB_TECHNICIAN">Lab technician</option>
-                <option value="HOD">Head of department</option>
-                <option value="VICE_PRINCIPAL">Vice principal</option>
-                <option value="PRINCIPAL">Principal</option>
-                <option value="ADMIN">Admin</option>
-              </select>
-              <select aria-label="Filter account status" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
-                <option value="">All statuses</option>
-                <option value="active">Active only</option>
-                <option value="inactive">Inactive only</option>
-              </select>
-            </div>
-            <ErrorMessage error={users.error} />
-            {users.isPending && <Loading />}
-            {!users.isPending && !filteredAccounts.length && <Empty title="No matching accounts" />}
-            {filteredAccounts.length > 0 && (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>User</th>
-                      <th>ID / PIN</th>
-                      <th>Department</th>
-                      <th>Roles</th>
-                      <th>Status</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredAccounts.map(user => {
-                      const dept = structure.data?.find(d => d.id === user.departmentId);
-                      const identityCode = user.pin || user.employeeId;
-                      return (
-                        <tr key={user.id}>
-                          <td>
-                            <strong>{user.name}</strong>
-                            <small style={{ display: 'block' }}>{user.email}</small>
-                          </td>
-                          <td>{identityCode ? <span className="pin-badge">{identityCode}</span> : '—'}</td>
-                          <td>{dept ? dept.code : 'Institution'}</td>
-                          <td>
-                            <div className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
-                              {user.roles.map(r => <span key={r} className="pill">{label(r)}</span>)}
-                            </div>
-                          </td>
-                          <td>
-                            <span className={user.active ? 'status-pill status-published' : 'status-pill status-deleted'}>
-                              {user.active ? 'Active' : 'Inactive'}
-                            </span>
-                          </td>
-                          <td>
-                            {user.id !== userId ? (
-                              <Action
-                                className="secondary"
-                                run={async () => {
-                                  if (!user.active || window.confirm('Deactivate this account and revoke its sessions?')) {
-                                    await api('/admin/users/' + user.id, 'PATCH', { active: !user.active });
-                                    await users.refetch();
-                                  }
-                                }}
-                              >
-                                {user.active ? 'Deactivate' : 'Activate'}
-                              </Action>
-                            ) : (
-                              <span className="pill"><ShieldCheck size={13} /> Current session</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <Form
+                text="Create user"
+                submit={async form => {
+                  await api('/admin/users', 'POST', {
+                    name: String(form.get('name') ?? '').trim(),
+                    email: String(form.get('email') ?? '').trim(),
+                    role: newUserRole,
+                    pin: String(form.get('pin') ?? '').trim() || null,
+                    employeeId: String(form.get('employeeId') ?? '').trim() || null,
+                    mobile: String(form.get('mobile') ?? '').trim() || null,
+                    departmentId: String(form.get('departmentId') ?? '').trim() || null,
+                    sectionId: String(form.get('sectionId') ?? '').trim() || null,
+                    password: String(form.get('password') ?? '')
+                  });
+                  await refreshUsers();
+                }}
+              >
+                <div className="academic-create-grid">
+                  <Field name="name" title="Full name" />
+                  <Field name="email" title="Institutional email" type="email" />
+                  <label>Role
+                    <select name="role" value={newUserRole} onChange={e => setNewUserRole(e.target.value)} required>
+                      {creatableRoles.map(r => (
+                        <option key={r} value={r}>{label(r)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <Field name="password" title="Initial password (min 8 chars)" type="password" />
+                </div>
+                <div className="academic-create-grid">
+                  {newUserRole === 'STUDENT' ? (
+                    <Field name="pin" title="Student PIN (e.g. 24295-AI-001)" required={false} />
+                  ) : (
+                    <Field name="employeeId" title="Employee ID" required={false} />
+                  )}
+                  <Field name="mobile" title="Mobile (optional)" required={false} />
+                  <label>Department
+                    <select name="departmentId" value={newUserDept} onChange={e => setNewUserDept(e.target.value)}>
+                      <option value="">Institution-wide / Unassigned</option>
+                      {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+                    </select>
+                  </label>
+                  <label>Section (for students)
+                    <select key={newUserDept} name="sectionId" defaultValue="">
+                      <option value="">No section</option>
+                      {newUserSections.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+                    </select>
+                  </label>
+                </div>
+              </Form>
+            </section>
+
+            <section className="panel stack">
+              <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <h3>Institutional accounts ({filteredAccounts.length})</h3>
+                  <small className="muted">Edit profiles, change roles, reset passwords, deactivate, or permanently delete users.</small>
+                </div>
               </div>
-            )}
-          </section>
+              {editingUser && (
+                <ManagedUserEditor
+                  target={editingUser}
+                  departments={structure.data ?? []}
+                  availableRoles={creatableRoles}
+                  isSelf={editingUser.id === userId}
+                  onClose={() => setEditingUser(null)}
+                  onSaved={refreshUsers}
+                />
+              )}
+              <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
+                <input
+                  aria-label="Search accounts"
+                  placeholder="Search name, email, PIN, or employee ID..."
+                  value={accountQuery}
+                  onChange={e => setAccountQuery(e.target.value)}
+                />
+                <select aria-label="Filter account role" value={accountRole} onChange={e => setAccountRole(e.target.value)}>
+                  <option value="">All roles</option>
+                  {ALL_USER_ROLES.map(r => (
+                    <option key={r} value={r}>{label(r)}</option>
+                  ))}
+                </select>
+                <select aria-label="Filter account status" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
+                  <option value="">All statuses</option>
+                  <option value="active">Active only</option>
+                  <option value="inactive">Inactive only</option>
+                </select>
+              </div>
+              <ErrorMessage error={users.error} />
+              {users.isPending && <Loading />}
+              {!users.isPending && !filteredAccounts.length && <Empty title="No matching accounts" />}
+              {filteredAccounts.length > 0 && (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>User</th>
+                        <th>ID / PIN</th>
+                        <th>Department / Section</th>
+                        <th>Roles</th>
+                        <th>Status</th>
+                        <th>Controls</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredAccounts.map(user => {
+                        const dept = structure.data?.find(d => d.id === user.departmentId);
+                        const identityCode = user.pin || user.employeeId;
+                        return (
+                          <tr key={user.id}>
+                            <td>
+                              <strong>{user.name}</strong>
+                              <small style={{ display: 'block' }}>{user.email}</small>
+                            </td>
+                            <td>{identityCode ? <span className="pin-badge">{identityCode}</span> : '—'}</td>
+                            <td>
+                              {dept ? dept.code : 'Institution'}
+                              {user.sectionName ? <small style={{ display: 'block' }}>{user.sectionName}</small> : null}
+                            </td>
+                            <td>
+                              <div className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
+                                {user.roles.map(r => <span key={r} className="pill">{label(r)}</span>)}
+                              </div>
+                            </td>
+                            <td>
+                              <span className={user.active ? 'status-pill status-published' : 'status-pill status-deleted'}>
+                                {user.active ? 'Active' : 'Inactive'}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+                                <button type="button" className="ghost" onClick={() => setEditingUser(user)}>
+                                  <Edit3 size={14} /> Edit
+                                </button>
+                                {user.id !== userId ? (
+                                  <>
+                                    <Action
+                                      className="secondary"
+                                      run={async () => {
+                                        if (!user.active || window.confirm('Deactivate this account and revoke its sessions?')) {
+                                          await api('/admin/users/' + user.id, 'PATCH', { active: !user.active });
+                                          await refreshUsers();
+                                        }
+                                      }}
+                                    >
+                                      {user.active ? 'Deactivate' : 'Activate'}
+                                    </Action>
+                                    <Action
+                                      className="ghost"
+                                      run={async () => {
+                                        if (!window.confirm(`Permanently delete user "${user.name}" (${user.email})?`)) return;
+                                        await api('/admin/users/' + user.id, 'DELETE');
+                                        if (editingUser?.id === user.id) setEditingUser(null);
+                                        await refreshUsers();
+                                      }}
+                                    >
+                                      <Trash2 size={14} /> Delete
+                                    </Action>
+                                  </>
+                                ) : (
+                                  <span className="pill"><ShieldCheck size={13} /> Current session</span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
         )}
 
         {activeKey === 'storage' && (

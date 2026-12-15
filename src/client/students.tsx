@@ -6,11 +6,13 @@ import {
   BookOpen,
   CheckCircle2,
   Download,
+  Edit3,
   ExternalLink,
   FileSpreadsheet,
   Filter,
   GraduationCap,
   Search,
+  Trash2,
   UserCheck,
   UserPlus,
   Users,
@@ -548,6 +550,8 @@ export function Students({ administrator }: { administrator: boolean }) {
   const [filterSection, setFilterSection] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive' | 'unassigned'>('all');
   const [search, setSearch] = useState('');
+  const [editingStudent, setEditingStudent] = useState<StudentRow | null>(null);
+  const [editDeptId, setEditDeptId] = useState('');
 
   const students = useQuery({
     queryKey: ['students'],
@@ -800,6 +804,79 @@ export function Students({ administrator }: { administrator: boolean }) {
           <ErrorMessage error={students.error} />
           {students.isPending && <Loading />}
 
+          {administrator && editingStudent && (
+            <div className="inset stack" style={{ border: '1px solid var(--accent)' }}>
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <div>
+                  <strong>Edit student: {editingStudent.name}</strong>
+                  <small className="muted" style={{ display: 'block' }}>{editingStudent.email}</small>
+                </div>
+                <button type="button" className="ghost" onClick={() => setEditingStudent(null)}>
+                  <X size={16} /> Close
+                </button>
+              </div>
+              <Form
+                key={editingStudent.id}
+                reset={false}
+                text="Save student changes"
+                submit={async form => {
+                  const pw = String(form.get('password') ?? '').trim();
+                  await api('/admin/users/' + editingStudent.id, 'PATCH', {
+                    name: String(form.get('name') ?? '').trim(),
+                    email: String(form.get('email') ?? '').trim(),
+                    pin: String(form.get('pin') ?? '').trim() || null,
+                    mobile: String(form.get('mobile') ?? '').trim() || null,
+                    departmentId: String(form.get('departmentId') ?? '').trim() || null,
+                    sectionId: String(form.get('sectionId') ?? '').trim() || null,
+                    ...(pw ? { password: pw } : {})
+                  });
+                  setEditingStudent(null);
+                  await students.refetch();
+                }}
+              >
+                <div className="academic-create-grid">
+                  <Field name="name" title="Full name" defaultValue={editingStudent.name} />
+                  <Field name="pin" title="Student PIN" defaultValue={editingStudent.pin ?? ''} required={false} />
+                  <Field name="email" title="Email" type="email" defaultValue={editingStudent.email} />
+                  <Field name="mobile" title="Mobile (optional)" defaultValue={editingStudent.mobile ?? ''} required={false} />
+                </div>
+                <div className="academic-create-grid">
+                  <label>
+                    Department
+                    <select
+                      name="departmentId"
+                      value={editDeptId}
+                      onChange={e => setEditDeptId(e.target.value)}
+                    >
+                      <option value="">Unassigned</option>
+                      {departments.data?.map(d => (
+                        <option key={d.id} value={d.id}>{d.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Section
+                    <select key={editDeptId} name="sectionId" defaultValue={editingStudent.sectionId ?? ''}>
+                      <option value="">Unassigned</option>
+                      {departments.data
+                        ?.filter(d => !editDeptId || d.id === editDeptId)
+                        .flatMap(d =>
+                          d.branches.flatMap(b =>
+                            b.sections.map(s => (
+                              <option key={s.id} value={s.id}>
+                                {d.name} / {b.name} / {s.semester} / {s.name}
+                              </option>
+                            ))
+                          )
+                        )}
+                    </select>
+                  </label>
+                  <Field name="password" title="Reset password (leave blank to keep)" type="password" required={false} />
+                </div>
+              </Form>
+            </div>
+          )}
+
           {students.isSuccess &&
             (shown.length ? (
               <div className="table-wrap">
@@ -856,16 +933,39 @@ export function Students({ administrator }: { administrator: boolean }) {
                               Analytics
                             </Link>
                             {administrator && (
-                              <Action
-                                className="secondary"
-                                run={async () => {
-                                  if (u.active && !window.confirm('Deactivate this student and end their sessions?')) return;
-                                  await api('/admin/users/' + u.id, 'PATCH', { active: !u.active });
-                                  await students.refetch();
-                                }}
-                              >
-                                {u.active ? 'Deactivate' : 'Activate'}
-                              </Action>
+                              <>
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  onClick={() => {
+                                    setEditingStudent(u);
+                                    setEditDeptId(u.department?.id ?? '');
+                                  }}
+                                >
+                                  <Edit3 size={14} /> Edit
+                                </button>
+                                <Action
+                                  className="secondary"
+                                  run={async () => {
+                                    if (u.active && !window.confirm('Deactivate this student and end their sessions?')) return;
+                                    await api('/admin/users/' + u.id, 'PATCH', { active: !u.active });
+                                    await students.refetch();
+                                  }}
+                                >
+                                  {u.active ? 'Deactivate' : 'Activate'}
+                                </Action>
+                                <Action
+                                  className="ghost"
+                                  run={async () => {
+                                    if (!window.confirm(`Permanently delete student ${u.name} (${u.pin || u.email})? This removes their enrollments, submissions, and records.`)) return;
+                                    await api('/admin/users/' + u.id, 'DELETE');
+                                    if (editingStudent?.id === u.id) setEditingStudent(null);
+                                    await students.refetch();
+                                  }}
+                                >
+                                  <Trash2 size={14} /> Delete
+                                </Action>
+                              </>
                             )}
                           </div>
                         </td>

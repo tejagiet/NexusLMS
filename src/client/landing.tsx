@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ClipboardCheck,
   Download,
+  FileText,
   GraduationCap,
   Layers,
   Lock,
@@ -14,6 +15,7 @@ import {
   Scale,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Sun,
   Trophy,
   Users
@@ -32,42 +34,162 @@ const HIERARCHY_CHAIN = [
   'Section'
 ];
 
+const HERO_PREVIEWS = [
+  {
+    id: 'student',
+    label: 'Student View',
+    context: 'CME · Semester 3 · Section A',
+    badge: 'Active Context',
+    footer: 'Students cannot self-verify notebooks or alter PINs',
+    rows: [
+      {
+        icon: BookOpen,
+        title: 'Video Lectures & Daily Learning',
+        detail: '94% unique watched intervals verified via HTTP 206 stream',
+        pill: 'Completed',
+        verified: false
+      },
+      {
+        icon: ClipboardCheck,
+        title: 'Handwritten Physical Notebook',
+        detail: 'Submitted in class · Approved or rejected for rewrite without marks',
+        pill: 'Faculty Verified',
+        verified: true
+      },
+      {
+        icon: FileText,
+        title: 'Study Materials & PDF Notes',
+        detail: 'In-app PDF document viewer synced with Google Drive',
+        pill: 'Synced',
+        verified: false
+      },
+      {
+        icon: Trophy,
+        title: 'Competition Rank Snapshot',
+        detail: 'Tie-aware RANK() across Section, Branch & Department cohorts',
+        pill: '#1 Standing',
+        verified: true
+      }
+    ]
+  },
+  {
+    id: 'faculty',
+    label: 'Faculty Register',
+    context: 'Section Workspace · 17 Tabs',
+    badge: 'Subject Authority',
+    footer: 'Theory and Practical grading stays scoped to mapped subject faculty',
+    rows: [
+      {
+        icon: ClipboardCheck,
+        title: 'Bulk Physical Verification',
+        detail: 'Verify or reject handwritten submissions across a section PIN roster',
+        pill: 'Live Register',
+        verified: true
+      },
+      {
+        icon: Scale,
+        title: 'Weighted Marks (20 / 20 / 20 / 40)',
+        detail: 'Assignments · Practicals · Internal · Exam with null protection',
+        pill: '100% Rule',
+        verified: false
+      },
+      {
+        icon: Users,
+        title: 'Class Teacher Oversight',
+        detail: 'Manage attendance rosters, section notices, and daily compliance',
+        pill: 'Roster Mapped',
+        verified: false
+      },
+      {
+        icon: Layers,
+        title: 'Course Studio & Media',
+        detail: 'Auto-detected video durations and Drive PDF study materials',
+        pill: 'Published',
+        verified: true
+      }
+    ]
+  },
+  {
+    id: 'executive',
+    label: 'HOD & Principal',
+    context: 'Institutional Control · 7 Portals',
+    badge: 'Audit Ready',
+    footer: 'Published mark corrections route through formal HOD approval',
+    rows: [
+      {
+        icon: Building2,
+        title: 'Department Comparison Matrix',
+        detail: 'Track completion rates and notebook verification across all branches',
+        pill: 'Live Postgres',
+        verified: true
+      },
+      {
+        icon: ShieldCheck,
+        title: 'Result Correction Queue',
+        detail: 'Approve or audit post-publication mark revisions with full history',
+        pill: 'Verified Flow',
+        verified: true
+      },
+      {
+        icon: Award,
+        title: 'Cohort Standings & Exports',
+        detail: 'Generate consolidated CSV & A4 PDF academic registers instantly',
+        pill: 'Export Ready',
+        verified: false
+      },
+      {
+        icon: Smartphone,
+        title: 'Academic Notice Dispatch',
+        detail: 'Push real-time alerts straight to student & faculty Android apps',
+        pill: 'Instant Push',
+        verified: false
+      }
+    ]
+  }
+] as const;
+
 const WORKFLOW_CARDS = [
   {
     icon: Building2,
     tag: 'Centralized Explorer',
     title: '17-Tab Section Workspace',
-    body: 'Persist department, branch, semester and section context across Overview, Students, Faculty, Subjects, Courses, Evaluation Registers, Marks and Reports.'
+    body: 'Persist department, branch, semester and section context across Overview, Students, Faculty, Subjects, Courses, Evaluation Registers, Marks and Reports.',
+    featured: true
   },
   {
     icon: ClipboardCheck,
     tag: 'Physical Notebooks',
     title: 'Handwritten Verification Register',
-    body: 'Students prepare physical handwritten notebooks while faculty verify submissions individually or in bulk—approving verified notes or rejecting for rewrite without marks.'
+    body: 'Students prepare physical handwritten notebooks while faculty verify submissions individually or in bulk—approving verified notes or rejecting for rewrite without marks.',
+    featured: true
   },
   {
     icon: Users,
     tag: 'Role Governance',
     title: 'Class Teacher & Subject Faculty',
-    body: 'Class Teachers manage rosters and section oversight while Theory and Practical subject faculty retain exclusive grading authority for their subjects.'
+    body: 'Class Teachers manage rosters and section oversight while Theory and Practical subject faculty retain exclusive grading authority for their subjects.',
+    featured: false
   },
   {
     icon: Scale,
     tag: 'Marks Engine',
     title: 'Weighted Schemes & Corrections',
-    body: 'Configure weighted schemes (e.g. 20 / 20 / 20 / 40 = 100%), safeguard incomplete marks from silent zeros, and route published edits through HOD approval.'
+    body: 'Configure weighted schemes (e.g. 20 / 20 / 20 / 40 = 100%), safeguard incomplete marks from silent zeros, and route published edits through HOD approval.',
+    featured: false
   },
   {
     icon: Trophy,
     tag: 'Cohort Standings',
     title: 'Competition RANK() & Privacy',
-    body: 'Calculate tie-aware ranks across Section, Class, Branch and Department cohorts with opt-in student leaderboards.'
+    body: 'Calculate tie-aware ranks across Section, Class, Branch and Department cohorts with opt-in student leaderboards.',
+    featured: false
   },
   {
     icon: BookOpen,
     tag: 'Media Delivery',
-    title: 'Private Streaming & Progress',
-    body: 'Signed Backblaze B2 & HTTP 206 Byte-Range video playback merges watched intervals reliably and links directly to daily learning requirements.'
+    title: 'Private Streaming & PDF Notes',
+    body: 'HTTP 206 Byte-Range video playback and in-app PDF notes streaming link watched progress directly to daily learning requirements.',
+    featured: false
   }
 ];
 
@@ -75,7 +197,7 @@ const PORTAL_ROLES = [
   {
     role: 'Students',
     badge: 'PIN Roster',
-    points: ['My Results & Consolidated Ranks', 'Daily Video & Activity Checklist', 'Physical Notebook Remarks & Certificates']
+    points: ['My Results & Consolidated Ranks', 'Daily Video & PDF Notes Viewer', 'Physical Notebook Remarks & Certificates']
   },
   {
     role: 'Lecturers & Class Teachers',
@@ -96,19 +218,23 @@ const PORTAL_ROLES = [
 
 export function Landing() {
   const [dark, setDark] = useState(() => localStorage.getItem('nexus-theme') === 'dark');
+  const [activeTab, setActiveTab] = useState<(typeof HERO_PREVIEWS)[number]['id']>('student');
+
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     localStorage.setItem('nexus-theme', dark ? 'dark' : 'light');
     syncNativeStatusBar(dark ? 'DARK' : 'LIGHT');
   }, [dark]);
 
+  const currentPreview = HERO_PREVIEWS.find(item => item.id === activeTab) ?? HERO_PREVIEWS[0];
+
   return (
-    <div className="landing-page">
+    <div className="landing-page landing-v2">
       <header className="landing-nav">
         <div className="landing-container landing-nav-inner">
-          <div className="brand">
+          <Link to="/" className="brand">
             <span className="brand-mark">
-              <GraduationCap size={24} />
+              <GraduationCap size={22} />
             </span>
             <div>
               <strong>
@@ -116,9 +242,9 @@ export function Landing() {
               </strong>
               <small>GIET Polytechnic College</small>
             </div>
-          </div>
+          </Link>
 
-          <nav className="landing-links" aria-label="Landing sections">
+          <nav className="landing-links landing-v2-navpill" aria-label="Landing sections">
             <a href="#architecture">Hierarchy</a>
             <a href="#workflows">Capabilities</a>
             <a href="#portals">Portals</a>
@@ -126,7 +252,7 @@ export function Landing() {
 
           <div className="landing-nav-actions">
             <Link className="secondary" to="/download-apk">
-              <Smartphone size={16} /> Android App
+              <Smartphone size={15} /> Android App
             </Link>
             <button
               type="button"
@@ -134,43 +260,48 @@ export function Landing() {
               aria-label={dark ? 'Use light theme' : 'Use dark theme'}
               onClick={() => setDark(!dark)}
             >
-              {dark ? <Sun size={18} /> : <Moon size={18} />}
+              {dark ? <Sun size={17} /> : <Moon size={17} />}
             </button>
             <Link className="primary" to="/login">
-              Sign in <ArrowRight size={16} />
+              Sign in <ArrowRight size={15} />
             </Link>
           </div>
         </div>
       </header>
 
       <main>
-        <section className="landing-hero">
-          <div className="landing-container landing-hero-grid">
+        <section className="landing-hero landing-v2-hero">
+          <div className="landing-v2-gridbg" aria-hidden="true" />
+          <div className="landing-container landing-hero-grid landing-v2-hero-grid">
             <div className="landing-hero-copy">
-              <span className="landing-pill">
-                <ShieldCheck size={14} /> GIET Polytechnic College · Academic Platform
+              <span className="landing-pill landing-v2-badge">
+                <span className="landing-v2-pulse" aria-hidden="true" />
+                <ShieldCheck size={14} /> GIET Polytechnic College · Institutional Platform
               </span>
-              <h1>
-                Unified Campus Teaching, <span>Physical Notebook Verification</span> &amp; Evaluation Engine.
+
+              <h1 className="landing-v2-title">
+                Unified Campus Teaching,{' '}
+                <span className="landing-v2-gradient-text">Physical Notebook Verification</span> &amp; Evaluation Engine.
               </h1>
-              <p className="landing-lead">
-                NEXUS LMS connects departments, branches, semesters and sections into one academic workspace—combining private
-                lecture streaming, handwritten physical notebook registers, weighted marks calculation and competition rankings.
+
+              <p className="landing-lead landing-v2-lead">
+                NEXUS LMS unifies departments, branches, semesters, and sections inside a single live academic workspace—pairing
+                private video streaming and PDF notes with handwritten notebook verification and weighted cohort rankings.
               </p>
 
               <div className="landing-cta-row">
                 <Link className="landing-cta-primary" to="/login">
-                  Open Academic Portal <ArrowRight size={18} />
+                  Open Academic Portal <ArrowRight size={17} />
                 </Link>
                 <Link className="landing-cta-secondary" to="/download-apk">
-                  <Download size={17} /> Download Android APK
+                  <Download size={16} /> Download Android APK
                 </Link>
-                <a className="landing-cta-secondary" href="#workflows">
-                  Explore Capabilities
+                <a className="landing-v2-text-cta" href="#workflows">
+                  Explore capabilities <ChevronRight size={15} />
                 </a>
               </div>
 
-              <div className="landing-metrics">
+              <div className="landing-metrics landing-v2-metrics">
                 <div>
                   <strong>7 Portals</strong>
                   <span>Role-scoped access</span>
@@ -190,65 +321,58 @@ export function Landing() {
               </div>
             </div>
 
-            <aside className="landing-preview" aria-label="Academic workspace preview">
-              <div className="landing-preview-card">
-                <div className="landing-preview-head">
-                  <div>
-                    <span className="eyebrow">Section Workspace Preview</span>
-                    <strong>CME · Semester 3 · Section A</strong>
+            <aside className="landing-preview" aria-label="Interactive workspace preview">
+              <div className="landing-preview-card landing-v2-showcase">
+                <div className="landing-v2-showcase-bar">
+                  <div className="landing-v2-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
                   </div>
-                  <span className="pill verified-pill">Active Context</span>
+                  <div className="landing-v2-tab-switch" role="tablist" aria-label="Preview portal mode">
+                    {HERO_PREVIEWS.map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === item.id}
+                        className={activeTab === item.id ? 'active' : ''}
+                        onClick={() => setActiveTab(item.id)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="landing-preview-head landing-v2-showcase-head">
+                  <div>
+                    <span className="eyebrow">
+                      <Sparkles size={11} /> Workspace Preview
+                    </span>
+                    <strong>{currentPreview.context}</strong>
+                  </div>
+                  <span className="pill verified-pill">{currentPreview.badge}</span>
                 </div>
 
                 <div className="landing-preview-steps">
-                  <div className="landing-step-row">
-                    <span>
-                      <BookOpen size={16} />
-                    </span>
-                    <div>
-                      <strong>Video Lectures &amp; Daily Learning</strong>
-                      <small>94% unique covered intervals verified</small>
+                  {currentPreview.rows.map(({ icon: Icon, title, detail, pill, verified }) => (
+                    <div key={title} className="landing-step-row landing-v2-step-row">
+                      <span className="landing-v2-step-icon">
+                        <Icon size={16} />
+                      </span>
+                      <div className="landing-v2-step-copy">
+                        <strong>{title}</strong>
+                        <small>{detail}</small>
+                      </div>
+                      <span className={verified ? 'pill verified-pill' : 'pill'}>{pill}</span>
                     </div>
-                    <span className="pill">Completed</span>
-                  </div>
-
-                  <div className="landing-step-row">
-                    <span>
-                      <ClipboardCheck size={16} />
-                    </span>
-                    <div>
-                      <strong>Handwritten Physical Notebook</strong>
-                      <small>Approved &amp; Verified or Rejected for Rewrite</small>
-                    </div>
-                    <span className="pill verified-pill">Faculty Verified</span>
-                  </div>
-
-                  <div className="landing-step-row">
-                    <span>
-                      <Scale size={16} />
-                    </span>
-                    <div>
-                      <strong>Weighted Marks (20 / 20 / 20 / 40)</strong>
-                      <small>Assignments · Practicals · Internal · Exam</small>
-                    </div>
-                    <span className="pill">91.5%</span>
-                  </div>
-
-                  <div className="landing-step-row">
-                    <span>
-                      <Trophy size={16} />
-                    </span>
-                    <div>
-                      <strong>Competition Rank Snapshot</strong>
-                      <small>Section, Branch &amp; Department cohorts</small>
-                    </div>
-                    <span className="pill">#1 Standing</span>
-                  </div>
+                  ))}
                 </div>
 
-                <div className="landing-preview-foot">
+                <div className="landing-preview-foot landing-v2-showcase-foot">
                   <span>
-                    <Lock size={14} /> Students cannot self-verify notebooks or alter PINs
+                    <Lock size={13} /> {currentPreview.footer}
                   </span>
                 </div>
               </div>
@@ -256,20 +380,21 @@ export function Landing() {
           </div>
         </section>
 
-        <section id="architecture" className="landing-hierarchy">
+        <section id="architecture" className="landing-hierarchy landing-v2-hierarchy">
           <div className="landing-container">
-            <div className="landing-section-head">
+            <div className="landing-section-head landing-v2-section-head">
               <span className="eyebrow">Institutional Architecture</span>
               <h2>One hierarchical source of truth from College to Section</h2>
+              <p>Every student PIN, course target, notebook register, and mark entry inherits structured institutional context.</p>
             </div>
-            <div className="landing-chain" aria-label="Academic hierarchy">
+            <div className="landing-chain landing-v2-chain" aria-label="Academic hierarchy">
               {HIERARCHY_CHAIN.map((node, index) => (
                 <div key={node} className="landing-chain-item">
-                  <div className="landing-chain-node">
-                    <small>Level {index + 1}</small>
+                  <div className="landing-chain-node landing-v2-chain-node">
+                    <small>0{index + 1}</small>
                     <strong>{node}</strong>
                   </div>
-                  {index < HIERARCHY_CHAIN.length - 1 && <ChevronRight size={18} className="landing-chain-arrow" />}
+                  {index < HIERARCHY_CHAIN.length - 1 && <ChevronRight size={16} className="landing-chain-arrow" />}
                 </div>
               ))}
             </div>
@@ -278,18 +403,23 @@ export function Landing() {
 
         <section id="workflows" className="landing-section">
           <div className="landing-container">
-            <div className="landing-section-head">
+            <div className="landing-section-head landing-v2-section-head">
               <span className="eyebrow">Core Capabilities</span>
               <h2>Engineered for real diploma academic workflows</h2>
-              <p>Every register, mark calculation and monitoring dashboard queries live Neon PostgreSQL records.</p>
+              <p>Every register, mark calculation, and monitoring dashboard queries live Neon PostgreSQL records.</p>
             </div>
-            <div className="landing-feature-grid">
-              {WORKFLOW_CARDS.map(({ icon: Icon, tag, title, body }) => (
-                <article key={title} className="landing-feature-card">
-                  <span className="landing-feature-icon">
-                    <Icon size={20} />
-                  </span>
-                  <span className="eyebrow">{tag}</span>
+            <div className="landing-feature-grid landing-v2-bento">
+              {WORKFLOW_CARDS.map(({ icon: Icon, tag, title, body, featured }) => (
+                <article
+                  key={title}
+                  className={featured ? 'landing-feature-card landing-v2-bento-featured' : 'landing-feature-card landing-v2-bento-card'}
+                >
+                  <div className="landing-v2-card-top">
+                    <span className="landing-feature-icon">
+                      <Icon size={20} />
+                    </span>
+                    <span className="eyebrow">{tag}</span>
+                  </div>
                   <h3>{title}</h3>
                   <p>{body}</p>
                 </article>
@@ -298,16 +428,16 @@ export function Landing() {
           </div>
         </section>
 
-        <section id="portals" className="landing-portals">
+        <section id="portals" className="landing-portals landing-v2-portals">
           <div className="landing-container">
             <div className="landing-section-head landing-section-head-light">
               <span className="eyebrow">Seven Institutional Portals</span>
               <h2>Tailored workspaces for every role on campus</h2>
-              <p>Switch cleanly between institutional oversight, teaching registers, lab work and student progress.</p>
+              <p>Switch cleanly between institutional oversight, teaching registers, lab work, and student progress.</p>
             </div>
             <div className="landing-portal-grid">
               {PORTAL_ROLES.map(item => (
-                <article key={item.role} className="landing-portal-card">
+                <article key={item.role} className="landing-portal-card landing-v2-portal-card">
                   <span className="landing-portal-badge">{item.badge}</span>
                   <h3>{item.role}</h3>
                   <ul>
@@ -324,15 +454,18 @@ export function Landing() {
         </section>
 
         <section className="landing-bottom-cta">
-          <div className="landing-container landing-cta-banner">
-            <div>
+          <div className="landing-container landing-cta-banner landing-v2-cta-banner">
+            <div className="landing-v2-cta-copy">
               <span className="eyebrow">Ready to continue</span>
               <h2>Access your GIET Polytechnic academic workspace</h2>
-              <p>Sign in with your institutional email, student PIN, or faculty employee ID.</p>
+              <p>Sign in with your institutional email, student PIN, or faculty employee ID—or install the Android app.</p>
             </div>
-            <div className="row wrap">
+            <div className="landing-v2-cta-actions">
               <Link className="hero-button" to="/login">
-                <Award size={17} /> Enter NEXUS Portal <ArrowRight size={17} />
+                <Award size={17} /> Enter NEXUS Portal <ArrowRight size={16} />
+              </Link>
+              <Link className="landing-v2-ghost-cta" to="/download-apk">
+                <Download size={16} /> Get Android APK
               </Link>
             </div>
           </div>
@@ -346,7 +479,7 @@ export function Landing() {
             <strong>NEXUS LMS</strong>
             <span>· GIET Polytechnic College</span>
           </div>
-          <span>React · NestJS · Neon PostgreSQL · Backblaze B2</span>
+          <span>React · NestJS · Neon PostgreSQL · Google Drive &amp; Backblaze B2</span>
         </div>
       </footer>
     </div>

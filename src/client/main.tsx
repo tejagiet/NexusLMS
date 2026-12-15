@@ -262,16 +262,16 @@ function MobileBehaviourSettings() {
 function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
   useEffect(() => { syncNativeStatusBar('DARK'); }, []);
   return <main className="signin"><div className="signin-brand"><Brand/><div className="signin-message"><span className="eyebrow">Institutional learning</span><h1>Your campus.<br/>Your classroom.</h1><p>Access courses, complete daily learning and keep academic work in one place.</p></div><div className="signin-art"><i/><i/><i/><BookOpen size={86} strokeWidth={1}/></div></div>
-    <div className="signin-form"><PageTitle title="Sign in to NEXUS" description="Use your institutional account to open your portal."/>
+    <div className="signin-form"><div className="signin-card"><PageTitle title="Sign in to NEXUS" description="Use your institutional account to open your portal."/>
       <Form reset={false} text="Sign in" submit={async data => { onLogin(await login(String(data.get('identifier')), String(data.get('password')))); }}>
         <Field name="identifier" title="Email, student PIN or employee ID"/><Field name="password" title="Password" type="password"/>
       </Form>
       {!isNativeApp() && (
-        <div style={{ marginTop: 14 }}>
+        <div className="signin-apk-link">
           <Link className="text-link" to="/download-apk"><Smartphone size={15}/> Download NEXUS Android App (.apk)</Link>
         </div>
       )}
-    </div></main>;
+    </div></div></main>;
 }
 
 function Dashboard({ user, role }: { user: Viewer; role: string }) {
@@ -448,7 +448,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
           ...(facultyRole ? [{ to: '/schemes', name: 'Schemes & Corrections', icon: Scale }, { to: '/rankings-register', name: 'Rankings Register', icon: Trophy }] : [])
         ]),
     { to: '/notices', name: student ? 'Notifications' : 'Academic notices', icon: Bell },
-    ...(role === 'ADMIN' ? [{ to: '/admin', name: 'Administration', icon: Settings }] : []),
+    ...(execRole ? [{ to: '/admin', name: role === 'ADMIN' ? 'Administration' : 'Users & Controls', icon: Settings }] : []),
     ...(facultyRole ? [{ to: '/students', name: 'Students', icon: UserCircle }, { to: '/students/analytics', name: 'Student analytics', icon: Activity }] : []),
     ...(!isNativeApp() ? [{ to: '/download-apk', name: 'Download Android APK', icon: Smartphone }] : []),
     { to: '/profile', name: 'Profile', icon: UserCircle }
@@ -507,12 +507,12 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="/daily" element={student ? <DailyLearning/> : <Navigate to="/monitoring" replace/>}/>
       <Route path="/monitoring" element={!student ? <Monitoring role={role}/> : <Navigate to="/daily" replace/>}/>
       <Route path="/notices" element={<Notices student={student} userId={user.id}/>}/>
-      <Route path="/admin/:view?" element={role === 'ADMIN' ? <Administration userId={user.id}/> : <Navigate to="/" replace/>}/>
+      <Route path="/admin/:view?" element={execRole ? <Administration userId={user.id} role={role}/> : <Navigate to="/" replace/>}/>
       <Route path="/my-results" element={student ? <StudentResultsPortal/> : <Navigate to="/" replace/>}/>
       <Route path="/rankings" element={student ? <Rankings/> : <Navigate to="/" replace/>}/>
       <Route path="/students/:id/profile" element={<StudentAcademicProfilePage/>}/>
       <Route path="/students/analytics" element={facultyRole ? <StudentAnalyticsPage/> : <Navigate to="/" replace/>}/>
-      <Route path="/students" element={facultyRole ? <Students administrator={role === 'ADMIN'}/> : <Navigate to="/" replace/>}/>
+      <Route path="/students" element={facultyRole ? <Students administrator={execRole}/> : <Navigate to="/" replace/>}/>
       <Route path="/profile" element={<><PageTitle title="Profile" description={user.roles.map(value => portal[value] ?? label(value)).join(', ')}/><div className="stack"><section className="panel form-panel"><h3>Account details</h3>{user.roles.includes('STUDENT') ? <><p>{user.name}</p><p>{user.email}</p><StudentContact/></> : <Form reset={false} text="Save details" submit={async data => {
         const updated = await api<Viewer>('/auth/profile', 'POST', Object.fromEntries(data)); onProfile(updated); await client.invalidateQueries();
       }}><Field name="name" title="Full name" defaultValue={user.name}/><Field name="email" title="Sign-in email" type="email" defaultValue={user.email}/><Field name="currentPassword" title="Confirm current password" type="password"/></Form>}</section>
@@ -559,6 +559,9 @@ function App() {
   const location = useLocation();
   const navigate = useNavigate();
   const [user, setUser] = useState<Viewer | null>();
+  useEffect(() => {
+    document.documentElement.classList.toggle('native-app', isNativeApp());
+  }, []);
   const setNormalizedUser = (next: Viewer | null) => {
     setUser(next ? { ...next, roles: normalizeRoles(next.roles) } : null);
   };

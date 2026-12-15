@@ -721,7 +721,7 @@ export class StorageManagementController {
 
   private assertAdmin(req: AuthRequest) {
     const actor = userFrom(req);
-    if (!has(actor, 'ADMIN')) throw new ForbiddenException('Only administrators can manage Google Drive storage.');
+    if (!has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL')) throw new ForbiddenException('Only administrators and management can manage Google Drive storage.');
     return actor;
   }
 

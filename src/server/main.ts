@@ -151,7 +151,19 @@ export async function createServerApp() {
     next();
   });
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-  app.enableCors({ origin: permittedOrigins(), credentials: true });
+  const expressApp = app.getHttpAdapter().getInstance() as { set?: (key: string, value: unknown) => void };
+  expressApp.set?.('trust proxy', true);
+  const allowedOriginList = permittedOrigins();
+  app.enableCors({
+    origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      if (!origin || allowedOriginList.includes(origin) || /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+    credentials: true
+  });
   app.useGlobalFilters(new DatabaseErrors());
   app.enableShutdownHooks();
   await connectWithRetry(app.get(Db));

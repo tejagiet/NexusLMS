@@ -11,7 +11,7 @@ import type { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { AuthGuard, AuthRequest } from './auth';
-import { canCreate, courseAccess, Db, identifier, input, userFrom } from './core';
+import { canCreate, courseAccess, Db, has, identifier, input, userFrom } from './core';
 import type { MediaState } from './types';
 
 interface Provider {
@@ -232,7 +232,7 @@ export class StorageController {
 
   @Post('cleanup')
   async cleanup(@Req() req: AuthRequest) {
-    if (!userFrom(req).roles.includes('ADMIN')) throw new ForbiddenException();
+    if (!has(userFrom(req), 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL')) throw new ForbiddenException();
     const expired = await this.db.queryAll<MediaRow>(
       `SELECT * FROM "Media" WHERE "state" = 'PENDING' AND "expiresAt" < $1 LIMIT 100`,
       [new Date(Date.now() - 3_600_000)]

@@ -12,6 +12,7 @@
     "build:web": "tsc -p tsconfig.client.json --noEmit && vite build",
     "start": "node dist-server/src/server/main.js",
     "test": "tsx --tsconfig tsconfig.server.json --test tests/*.test.ts",
+    "test:load": "node --env-file-if-exists=.env --import tsx scripts/load-test.ts",
     "db:migrate": "tsx --tsconfig tsconfig.server.json database/migrate.ts",
     "db:seed": "tsx --tsconfig tsconfig.server.json database/seed.ts",
     "db:local": "tsx --tsconfig tsconfig.server.json database/local-db.ts",

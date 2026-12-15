@@ -1,11 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { Body, Controller, ForbiddenException, Get, Inject, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { authenticateNotificationPoll, AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
 import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
 import { queryMonitoringRows } from './learning';
 import type { Role } from './types';
+
+const ALL_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'] as const;
+const HOD_MANAGEABLE_ROLES = new Set<Role>(['STUDENT', 'LECTURER', 'LAB_TECHNICIAN']);
+const isTopManagement = (actor: ReturnType<typeof userFrom>) => has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL');
+const assertManageAuthority = (actor: ReturnType<typeof userFrom>) => {
+  if (isTopManagement(actor)) return { top: true as const, departmentId: null as string | null };
+  if (has(actor, 'HOD') && actor.departmentId) return { top: false as const, departmentId: actor.departmentId };
+  throw new ForbiddenException();
+};
 
 const NOTICE_TYPES = [
   'ACADEMIC_NOTICE',
@@ -53,13 +62,17 @@ export class OperationsController {
   @UseGuards(AuthGuard)
   @Get('admin/academic-structure')
   async academicStructure(@Req() req: AuthRequest) {
-    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    const scopeAuth = assertManageAuthority(userFrom(req));
+    const deptFilter = scopeAuth.top ? '' : `WHERE "id" = $1`;
+    const deptParams = scopeAuth.top ? [] : [scopeAuth.departmentId];
     const [departments, branches, sections] = await Promise.all([
       this.db.queryAll<{ id: string; code: string; name: string; institution_id: string | null }>(
-        `SELECT "id", "code", "name", "institution_id" FROM "Department" ORDER BY "name" ASC`
+        `SELECT "id", "code", "name", "institution_id" FROM "Department" ${deptFilter} ORDER BY "name" ASC`,
+        deptParams
       ),
       this.db.queryAll<{ id: string; name: string; departmentId: string; parentId: string | null; code: string | null }>(
-        `SELECT "id", "name", "departmentId", "parentId", "code" FROM "Branch" ORDER BY "name" ASC`
+        `SELECT "id", "name", "departmentId", "parentId", "code" FROM "Branch" ${scopeAuth.top ? '' : 'WHERE "departmentId" = $1'} ORDER BY "name" ASC`,
+        deptParams
       ),
       this.db.queryAll<{
         id: string; name: string; semester: string; branchId: string;
@@ -92,7 +105,8 @@ export class OperationsController {
   @UseGuards(AuthGuard)
   @Post('admin/academic-structure')
   async createAcademicUnit(@Req() req: AuthRequest, @Body() body: unknown) {
-    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
     const name = z.string().trim().min(1).max(120);
     const data = input(z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('department'), name, code: z.string().trim().min(1).max(24).toUpperCase() }),
@@ -100,12 +114,14 @@ export class OperationsController {
       z.object({ kind: z.literal('section'), name, branchId: identifier, semester: z.enum(['First year (Semesters 1 and 2)', 'Semester 3', 'Semester 4', 'Semester 5', 'Semester 6']) })
     ]), body);
     if (data.kind === 'department') {
+      if (!scopeAuth.top) throw new ForbiddenException('Only institutional administrators and management can create departments');
       return this.db.queryOne(
         `INSERT INTO "Department" ("id", "code", "name") VALUES ($1, $2, $3) RETURNING "id", "code", "name"`,
         [randomUUID(), data.code, data.name]
       );
     }
     if (data.kind === 'branch') {
+      if (!scopeAuth.top && data.departmentId !== scopeAuth.departmentId) throw new ForbiddenException();
       if (data.parentId) {
         const parent = await this.db.queryOne<{ id: string }>(
           `SELECT "id" FROM "Branch" WHERE "id" = $1 AND "departmentId" = $2 AND "parentId" IS NULL`,
@@ -119,11 +135,83 @@ export class OperationsController {
         [randomUUID(), data.departmentId, data.name, data.parentId || null]
       );
     }
+    if (!scopeAuth.top) {
+      const branch = await this.db.queryOne<{ departmentId: string }>(`SELECT "departmentId" FROM "Branch" WHERE "id" = $1`, [data.branchId]);
+      if (!branch || branch.departmentId !== scopeAuth.departmentId) throw new ForbiddenException();
+    }
     return this.db.queryOne(
       `INSERT INTO "AcademicSection" ("id", "branchId", "semester", "name") VALUES ($1, $2, $3, $4)
        RETURNING "id", "branchId", "semester", "name"`,
       [randomUUID(), data.branchId, data.semester, data.name]
     );
+  }
+
+  @UseGuards(AuthGuard)
+  @Delete('admin/academic-structure/:kind/:id')
+  async deleteAcademicUnit(@Req() req: AuthRequest, @Param('kind') kind: string, @Param('id') id: string) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const cleanId = input(identifier, id);
+    if (kind !== 'department' && kind !== 'branch' && kind !== 'section') {
+      throw new ForbiddenException('Invalid academic unit type');
+    }
+    if (kind === 'department') {
+      if (!scopeAuth.top) throw new ForbiddenException('Only institutional administrators and management can delete departments');
+      return this.db.transaction(async tx => {
+        const existing = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [cleanId]);
+        if (!existing) throw new NotFoundException('Department not found');
+        const branchIds = (await tx.queryAll<{ id: string }>(`SELECT "id" FROM "Branch" WHERE "departmentId" = $1`, [cleanId])).map(b => b.id);
+        if (branchIds.length) {
+          const secIds = (await tx.queryAll<{ id: string }>(`SELECT "id" FROM "AcademicSection" WHERE "branchId" = ANY($1::text[])`, [branchIds])).map(s => s.id);
+          if (secIds.length) {
+            await tx.execute(`UPDATE "User" SET "sectionId" = NULL WHERE "sectionId" = ANY($1::text[])`, [secIds]);
+            await tx.execute(`UPDATE "Course" SET "audienceSectionId" = NULL WHERE "audienceSectionId" = ANY($1::text[])`, [secIds]);
+            await tx.execute(`DELETE FROM "AcademicSection" WHERE "id" = ANY($1::text[])`, [secIds]);
+          }
+          await tx.execute(`UPDATE "Course" SET "branch_id" = NULL WHERE "branch_id" = ANY($1::text[])`, [branchIds]);
+          await tx.execute(`UPDATE "Branch" SET "parentId" = NULL WHERE "parentId" = ANY($1::text[])`, [branchIds]);
+          await tx.execute(`DELETE FROM "Branch" WHERE "id" = ANY($1::text[])`, [branchIds]);
+        }
+        await tx.execute(`UPDATE "User" SET "departmentId" = NULL WHERE "departmentId" = $1`, [cleanId]);
+        await tx.execute(`UPDATE "Course" SET "departmentId" = NULL WHERE "departmentId" = $1`, [cleanId]);
+        await tx.execute(`DELETE FROM "Department" WHERE "id" = $1`, [cleanId]);
+        await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'DELETE_DEPARTMENT', $3)`, [randomUUID(), actor.id, cleanId]);
+        return { ok: true, id: cleanId };
+      });
+    }
+    if (kind === 'branch') {
+      return this.db.transaction(async tx => {
+        const existing = await tx.queryOne<{ id: string; departmentId: string }>(`SELECT "id", "departmentId" FROM "Branch" WHERE "id" = $1`, [cleanId]);
+        if (!existing) throw new NotFoundException('Branch not found');
+        if (!scopeAuth.top && existing.departmentId !== scopeAuth.departmentId) throw new ForbiddenException();
+        const childBranches = (await tx.queryAll<{ id: string }>(`SELECT "id" FROM "Branch" WHERE "parentId" = $1`, [cleanId])).map(b => b.id);
+        const allBranchIds = [cleanId, ...childBranches];
+        const secIds = (await tx.queryAll<{ id: string }>(`SELECT "id" FROM "AcademicSection" WHERE "branchId" = ANY($1::text[])`, [allBranchIds])).map(s => s.id);
+        if (secIds.length) {
+          await tx.execute(`UPDATE "User" SET "sectionId" = NULL WHERE "sectionId" = ANY($1::text[])`, [secIds]);
+          await tx.execute(`UPDATE "Course" SET "audienceSectionId" = NULL WHERE "audienceSectionId" = ANY($1::text[])`, [secIds]);
+          await tx.execute(`DELETE FROM "AcademicSection" WHERE "id" = ANY($1::text[])`, [secIds]);
+        }
+        await tx.execute(`UPDATE "Course" SET "branch_id" = NULL WHERE "branch_id" = ANY($1::text[])`, [allBranchIds]);
+        await tx.execute(`DELETE FROM "Branch" WHERE "id" = ANY($1::text[])`, [childBranches]);
+        await tx.execute(`DELETE FROM "Branch" WHERE "id" = $1`, [cleanId]);
+        await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'DELETE_BRANCH', $3)`, [randomUUID(), actor.id, cleanId]);
+        return { ok: true, id: cleanId };
+      });
+    }
+    return this.db.transaction(async tx => {
+      const existing = await tx.queryOne<{ id: string; departmentId: string }>(
+        `SELECT s."id", b."departmentId" FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1`,
+        [cleanId]
+      );
+      if (!existing) throw new NotFoundException('Section not found');
+      if (!scopeAuth.top && existing.departmentId !== scopeAuth.departmentId) throw new ForbiddenException();
+      await tx.execute(`UPDATE "User" SET "sectionId" = NULL WHERE "sectionId" = $1`, [cleanId]);
+      await tx.execute(`UPDATE "Course" SET "audienceSectionId" = NULL WHERE "audienceSectionId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "AcademicSection" WHERE "id" = $1`, [cleanId]);
+      await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'DELETE_SECTION', $3)`, [randomUUID(), actor.id, cleanId]);
+      return { ok: true, id: cleanId };
+    });
   }
 
   @UseGuards(AuthGuard)
@@ -1002,7 +1090,7 @@ export class OperationsController {
   @Patch('submissions/:id/grade')
   async grade(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
-    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL')) throw new ForbiddenException();
+    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN')) throw new ForbiddenException();
     const data = input(z.object({ score: z.number().int().min(0).max(100), feedback: z.string().max(5000) }), body);
     const submission = await this.db.queryOne<{ id: string; courseId: string }>(
       `SELECT s."id", a."courseId"
@@ -1140,7 +1228,7 @@ export class OperationsController {
   @Patch('practicals/:id/grade')
   async gradePractical(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
-    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL')) throw new ForbiddenException('Only authorized academic faculty may award final practical marks');
+    if (!has(actor, 'LECTURER', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN')) throw new ForbiddenException('Only authorized academic faculty may award final practical marks');
     const record = await this.db.queryOne<{ id: string; courseId: string; maxMarks: number }>(
       `SELECT "id", "courseId", "max_marks" AS "maxMarks" FROM "PracticalRecord" WHERE "id" = $1`,
       [id]
@@ -1228,36 +1316,317 @@ export class OperationsController {
   @UseGuards(AuthGuard)
   @Get('admin/users')
   users(@Req() req: AuthRequest) {
-    if (!has(userFrom(req), 'ADMIN')) throw new ForbiddenException();
+    const scopeAuth = assertManageAuthority(userFrom(req));
+    const params: unknown[] = [];
+    const whereClause = scopeAuth.top ? '' : `WHERE u."departmentId" = $${params.push(scopeAuth.departmentId)}`;
     return this.db.queryAll<{
-      id: string; name: string; email: string; employeeId: string | null; pin: string | null; roles: Role[]; departmentId: string | null; active: boolean;
+      id: string;
+      name: string;
+      email: string;
+      employeeId: string | null;
+      pin: string | null;
+      mobile: string | null;
+      roles: Role[];
+      departmentId: string | null;
+      sectionId: string | null;
+      sectionName: string | null;
+      sectionSemester: string | null;
+      branchName: string | null;
+      active: boolean;
     }>(
-      `SELECT ${actorColumns}, "employeeId", "pin", "active" FROM "User" ORDER BY "name" ASC LIMIT 200`
+      `SELECT u."id", u."name", u."email", u."roles"::text[] AS "roles", u."departmentId",
+              u."employeeId", u."pin", u."mobile", u."sectionId", u."active",
+              s."name" AS "sectionName", s."semester" AS "sectionSemester", b."name" AS "branchName"
+       FROM "User" u
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       ${whereClause}
+       ORDER BY u."name" ASC
+       LIMIT 1000`,
+      params
     );
   }
 
   @UseGuards(AuthGuard)
-  @Patch('admin/users/:id')
-  async activate(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+  @Post('admin/users')
+  async createManagedUser(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
-    if (!has(actor, 'ADMIN') || actor.id === id) throw new ForbiddenException();
-    const { active } = input(z.object({ active: z.boolean() }), body);
+    const scopeAuth = assertManageAuthority(actor);
+    const data = input(z.object({
+      name: z.string().trim().min(2).max(100),
+      email: z.string().trim().email().max(254).toLowerCase(),
+      password: z.string().min(8).max(256),
+      role: z.enum(ALL_ROLES).optional(),
+      roles: z.array(z.enum(ALL_ROLES)).min(1).optional(),
+      pin: z.union([z.string().trim().max(64), z.null()]).optional(),
+      employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
+      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      active: z.boolean().optional().default(true)
+    }), body);
+
+    const assignedRoles = [...new Set(data.roles?.length ? data.roles : data.role ? [data.role] : ['STUDENT' as const])] as Role[];
+    const departmentId = scopeAuth.top ? (data.departmentId || null) : scopeAuth.departmentId;
+    const sectionId = data.sectionId || null;
+
+    if (!scopeAuth.top) {
+      if (assignedRoles.some(r => !HOD_MANAGEABLE_ROLES.has(r))) {
+        throw new ForbiddenException('HOD can create Student, Lecturer, and Lab Technician accounts in their department');
+      }
+      if (data.departmentId && data.departmentId !== scopeAuth.departmentId) {
+        throw new ForbiddenException('Department is outside your HOD scope');
+      }
+    }
+
+    if (departmentId) {
+      const dept = await this.db.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [departmentId]);
+      if (!dept) throw new ForbiddenException('Choose an existing department');
+    }
+    if (sectionId) {
+      const sec = await this.db.queryOne<{ id: string; departmentId: string }>(
+        `SELECT s."id", b."departmentId" FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1`,
+        [sectionId]
+      );
+      if (!sec) throw new ForbiddenException('Choose an existing section');
+      if (departmentId && sec.departmentId !== departmentId) {
+        throw new ForbiddenException('The selected section does not belong to the chosen department');
+      }
+    }
+
+    const pin = data.pin?.trim() || null;
+    const employeeId = data.employeeId?.trim() || null;
+    const mobile = data.mobile?.trim() || null;
+    const passwordHash = await hash(data.password);
+
+    return this.db.transaction(async tx => {
+      const userId = randomUUID();
+      const created = await tx.queryOne<{
+        id: string; name: string; email: string; employeeId: string | null; pin: string | null;
+        mobile: string | null; roles: Role[]; departmentId: string | null; sectionId: string | null; active: boolean;
+      }>(
+        `INSERT INTO "User" ("id", "name", "email", "pin", "employeeId", "mobile", "departmentId", "sectionId", "password", "roles", "active")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::"Role"[], $11)
+         RETURNING "id", "name", "email", "employeeId", "pin", "mobile", "departmentId", "sectionId", "active", "roles"::text[] AS "roles"`,
+        [userId, data.name, data.email, pin, employeeId, mobile, departmentId, sectionId, passwordHash, assignedRoles, data.active]
+      );
+      if (!created) throw new ConflictException('Unable to create user');
+
+      if (assignedRoles.includes('STUDENT') && sectionId) {
+        const assignId = randomUUID();
+        await tx.execute(
+          `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "assigned_by_id", "active")
+           VALUES ($1, $2, $3, $4, TRUE)`,
+          [assignId, userId, sectionId, actor.id]
+        );
+        await tx.execute(
+          `INSERT INTO "academic_assignment_history" ("id", "entity_type", "entity_id", "user_id", "section_id", "action", "actor_id")
+           VALUES ($1, 'STUDENT_SECTION', $2, $3, $4, 'REGISTERED_IN_SECTION', $5)`,
+          [randomUUID(), assignId, userId, sectionId, actor.id]
+        );
+      }
+
+      if (assignedRoles.includes('STUDENT')) {
+        await tx.execute(
+          `INSERT INTO "Enrollment" ("id", "courseId", "userId")
+           SELECT md5(c."id" || ':' || $1)::text, c."id", $1
+           FROM "Course" c
+           WHERE c."college_wide" = true AND c."status" IN ('PUBLISHED', 'ACTIVE')
+           ON CONFLICT ("courseId", "userId") DO NOTHING`,
+          [userId]
+        );
+      }
+
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CREATE_USER', $3)`,
+        [randomUUID(), actor.id, userId]
+      );
+      return created;
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('admin/users/:id')
+  async updateManagedUser(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const cleanId = input(identifier, id);
+    const data = input(z.object({
+      active: z.boolean().optional(),
+      name: z.string().trim().min(2).max(100).optional(),
+      email: z.string().trim().email().max(254).toLowerCase().optional(),
+      pin: z.union([z.string().trim().max(64), z.null()]).optional(),
+      employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
+      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      roles: z.array(z.enum(ALL_ROLES)).min(1).optional(),
+      departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      password: z.union([z.string().min(8).max(256), z.literal('')]).optional()
+    }), body);
+
+    if (actor.id === cleanId && data.active === false) {
+      throw new ForbiddenException('You cannot deactivate your own account');
+    }
+
+    const existing = await this.db.queryOne<{
+      id: string; roles: Role[]; departmentId: string | null; sectionId: string | null; active: boolean;
+    }>(
+      `SELECT "id", "roles"::text[] AS "roles", "departmentId", "sectionId", "active" FROM "User" WHERE "id" = $1`,
+      [cleanId]
+    );
+    if (!existing) throw new NotFoundException('User not found');
+
+    if (!scopeAuth.top) {
+      if (existing.departmentId !== scopeAuth.departmentId || existing.roles.some(r => !HOD_MANAGEABLE_ROLES.has(r))) {
+        throw new ForbiddenException('User is outside your department management scope');
+      }
+      if (data.roles && data.roles.some(r => !HOD_MANAGEABLE_ROLES.has(r))) {
+        throw new ForbiddenException('HOD cannot assign institutional management roles');
+      }
+      if (data.departmentId !== undefined && (data.departmentId || null) !== scopeAuth.departmentId) {
+        throw new ForbiddenException('Cannot move user outside your department');
+      }
+    }
+
+    if (existing.roles.includes('ADMIN')) {
+      const willDropAdmin = (data.roles && !data.roles.includes('ADMIN')) || data.active === false;
+      if (willDropAdmin) {
+        const otherAdmins = await this.db.queryOne<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS "cnt" FROM "User" WHERE "id" <> $1 AND "active" = TRUE AND 'ADMIN'::"Role" = ANY("roles")`,
+          [cleanId]
+        );
+        if ((otherAdmins?.cnt ?? 0) === 0) {
+          throw new ForbiddenException('At least one active Administrator account must remain in the system');
+        }
+      }
+    }
+
+    const nextDeptId = data.departmentId !== undefined ? (data.departmentId || null) : existing.departmentId;
+    const nextSectionId = data.sectionId !== undefined ? (data.sectionId || null) : existing.sectionId;
+    if (data.departmentId !== undefined && nextDeptId) {
+      const dept = await this.db.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [nextDeptId]);
+      if (!dept) throw new ForbiddenException('Choose an existing department');
+    }
+    if (data.sectionId !== undefined && nextSectionId) {
+      const sec = await this.db.queryOne<{ id: string; departmentId: string }>(
+        `SELECT s."id", b."departmentId" FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1`,
+        [nextSectionId]
+      );
+      if (!sec) throw new ForbiddenException('Choose an existing section');
+      if (nextDeptId && sec.departmentId !== nextDeptId) {
+        throw new ForbiddenException('Selected section belongs to a different department');
+      }
+    }
+
+    const passwordHash = data.password ? await hash(data.password) : null;
+    const setClauses: string[] = [];
+    const params: unknown[] = [cleanId];
+    if (data.name !== undefined) setClauses.push(`"name" = $${params.push(data.name)}`);
+    if (data.email !== undefined) setClauses.push(`"email" = $${params.push(data.email)}`);
+    if (data.pin !== undefined) setClauses.push(`"pin" = $${params.push(data.pin?.trim() || null)}`);
+    if (data.employeeId !== undefined) setClauses.push(`"employeeId" = $${params.push(data.employeeId?.trim() || null)}`);
+    if (data.mobile !== undefined) setClauses.push(`"mobile" = $${params.push(data.mobile?.trim() || null)}`);
+    if (data.roles !== undefined) setClauses.push(`"roles" = $${params.push([...new Set(data.roles)])}::"Role"[]`);
+    if (data.departmentId !== undefined) setClauses.push(`"departmentId" = $${params.push(nextDeptId)}`);
+    if (data.sectionId !== undefined) setClauses.push(`"sectionId" = $${params.push(nextSectionId)}`);
+    if (data.active !== undefined) setClauses.push(`"active" = $${params.push(data.active)}`);
+    if (passwordHash) setClauses.push(`"password" = $${params.push(passwordHash)}`);
+    if (!setClauses.length) return existing;
+
     return this.db.transaction(async tx => {
       const user = await tx.queryOne<{
-        id: string; name: string; email: string; roles: Role[]; departmentId: string | null; active: boolean;
+        id: string; name: string; email: string; roles: Role[]; departmentId: string | null;
+        sectionId: string | null; employeeId: string | null; pin: string | null; mobile: string | null; active: boolean;
       }>(
-        `UPDATE "User" SET "active" = $2 WHERE "id" = $1 RETURNING ${actorColumns}, "active"`,
-        [id, active]
+        `UPDATE "User" SET ${setClauses.join(', ')} WHERE "id" = $1
+         RETURNING ${actorColumns}, "employeeId", "pin", "mobile", "sectionId", "active"`,
+        params
       );
-      if (!active) {
-        await tx.execute(`UPDATE "Session" SET "revokedAt" = NOW() WHERE "userId" = $1 AND "revokedAt" IS NULL`, [id]);
-        invalidateSessionCache({ userId: id });
+      if (data.sectionId !== undefined && nextSectionId !== existing.sectionId) {
+        await tx.execute(`UPDATE "student_section_assignments" SET "active" = FALSE WHERE "student_id" = $1 AND "active" = TRUE`, [cleanId]);
+        if (nextSectionId) {
+          const assignId = randomUUID();
+          await tx.execute(
+            `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "assigned_by_id", "active")
+             VALUES ($1, $2, $3, $4, TRUE)`,
+            [assignId, cleanId, nextSectionId, actor.id]
+          );
+        }
       }
+      if (data.active === false || passwordHash || data.roles !== undefined) {
+        if (data.active === false || passwordHash) {
+          await tx.execute(`UPDATE "Session" SET "revokedAt" = NOW() WHERE "userId" = $1 AND "revokedAt" IS NULL`, [cleanId]);
+        }
+        invalidateSessionCache({ userId: cleanId });
+      }
+      const auditAction =
+        Object.keys(data).length === 1 && data.active !== undefined
+          ? (data.active ? 'ACTIVATE_ACCOUNT' : 'DEACTIVATE_ACCOUNT')
+          : 'UPDATE_USER';
       await tx.execute(
         `INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, $4)`,
-        [randomUUID(), actor.id, id, active ? 'ACTIVATE_ACCOUNT' : 'DEACTIVATE_ACCOUNT']
+        [randomUUID(), actor.id, cleanId, auditAction]
       );
       return user;
     });
+  }
+
+  @UseGuards(AuthGuard)
+  @Delete('admin/users/:id')
+  async deleteManagedUser(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const cleanId = input(identifier, id);
+    if (actor.id === cleanId) {
+      throw new ForbiddenException('You cannot delete your own currently signed-in account');
+    }
+
+    const target = await this.db.queryOne<{ id: string; roles: Role[]; departmentId: string | null }>(
+      `SELECT "id", "roles"::text[] AS "roles", "departmentId" FROM "User" WHERE "id" = $1`,
+      [cleanId]
+    );
+    if (!target) throw new NotFoundException('User not found');
+
+    if (!scopeAuth.top) {
+      if (target.departmentId !== scopeAuth.departmentId || target.roles.some(r => !HOD_MANAGEABLE_ROLES.has(r))) {
+        throw new ForbiddenException('User is outside your department management scope');
+      }
+    }
+
+    if (target.roles.includes('ADMIN')) {
+      const otherAdmins = await this.db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS "cnt" FROM "User" WHERE "id" <> $1 AND "active" = TRUE AND 'ADMIN'::"Role" = ANY("roles")`,
+        [cleanId]
+      );
+      if ((otherAdmins?.cnt ?? 0) === 0) {
+        throw new ForbiddenException('Cannot delete the last remaining active Administrator account');
+      }
+    }
+
+    await this.db.transaction(async tx => {
+      await tx.execute(`UPDATE "Course" SET "ownerId" = $2 WHERE "ownerId" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "Notice" SET "authorId" = $2 WHERE "authorId" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "PracticalRecord" SET "recorderId" = $2 WHERE "recorderId" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "physical_notes_verifications" SET "faculty_id" = $2 WHERE "faculty_id" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "physical_notes_evaluations" SET "evaluator_id" = $2 WHERE "evaluator_id" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "evaluation_records" SET "evaluator_id" = $2 WHERE "evaluator_id" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "result_publications" SET "published_by_id" = $2 WHERE "published_by_id" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "result_corrections" SET "requested_by_id" = $2 WHERE "requested_by_id" = $1`, [cleanId, actor.id]);
+      await tx.execute(`UPDATE "video_assets" SET "uploaded_by" = $2 WHERE "uploaded_by" = $1`, [cleanId, actor.id]);
+
+      await tx.execute(`DELETE FROM "Session" WHERE "userId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "Enrollment" WHERE "userId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "Progress" WHERE "userId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "Submission" WHERE "userId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "PracticalRecord" WHERE "studentId" = $1`, [cleanId]);
+      await tx.execute(`DELETE FROM "User" WHERE "id" = $1`, [cleanId]);
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, 'DELETE_USER')`,
+        [randomUUID(), actor.id, cleanId]
+      );
+    });
+
+    invalidateSessionCache({ userId: cleanId });
+    return { ok: true, id: cleanId };
   }
 }

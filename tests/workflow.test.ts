@@ -509,6 +509,47 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     const notesRep = await auth(api.get(`/api/reports/academic?type=PHYSICAL_NOTES&format=CSV&sectionId=${sectionId}`), classTeacher).expect(200);
     assert.match(notesRep.text, /Verification Status/);
     assert.doesNotMatch(notesRep.text, /"Awarded"/);
+
+    // Administrator & Management user + academic unit CRUD controls
+    const vpCreated = await auth(api.post('/api/admin/users'), principal).send({
+      name: 'Campus VP',
+      email: 'vp-mgmt@giet.invalid',
+      employeeId: 'EMP-VP-9',
+      role: 'VICE_PRINCIPAL',
+      password: 'password123'
+    }).expect(201);
+    assert.deepEqual(vpCreated.body.roles, ['VICE_PRINCIPAL']);
+    await auth(api.post('/api/admin/users'), hod).send({
+      name: 'Disallowed Exec',
+      email: 'bad-hod-exec@giet.invalid',
+      role: 'PRINCIPAL',
+      departmentId: deptId,
+      password: 'password123'
+    }).expect(403);
+    const hodCreatedLec = await auth(api.post('/api/admin/users'), hod).send({
+      name: 'Dept Lecturer Two',
+      email: 'lec2@giet.invalid',
+      employeeId: 'EMP-LEC-2',
+      role: 'LECTURER',
+      departmentId: deptId,
+      password: 'password123'
+    }).expect(201);
+    const updatedVp = await auth(api.patch(`/api/admin/users/${vpCreated.body.id}`), admin).send({
+      name: 'Campus VP Updated',
+      mobile: '+919876500001'
+    }).expect(200);
+    assert.equal(updatedVp.body.name, 'Campus VP Updated');
+    await auth(api.delete(`/api/admin/users/${principal.id}`), principal).expect(403);
+    await auth(api.delete(`/api/admin/users/${admin.id}`), principal).expect(403);
+    await auth(api.delete(`/api/admin/users/${hodCreatedLec.body.id}`), hod).expect(200);
+    await auth(api.delete(`/api/admin/users/${vpCreated.body.id}`), principal).expect(200);
+    const tempSec = await auth(api.post('/api/admin/academic-structure'), principal).send({
+      kind: 'section',
+      branchId: branchRes.body.id,
+      semester: 'Semester 4',
+      name: 'CME-TEMP'
+    }).expect(201);
+    await auth(api.delete(`/api/admin/academic-structure/section/${tempSec.body.id}`), principal).expect(200);
   } finally {
     await app.close();
     await server.stop();
