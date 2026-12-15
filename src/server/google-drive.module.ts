@@ -10,7 +10,7 @@ import jwt from 'jsonwebtoken';
 import type { Response } from 'express';
 import { z } from 'zod';
 import { authenticateStreamRequest, AuthGuard, AuthRequest, createStreamTicket } from './auth';
-import { canCreate, courseAccess, Db, has, identifier, input, permittedOrigins, userFrom } from './core';
+import { canCreate, courseAccess, Db, has, identifier, input, isPermittedOrigin, userFrom } from './core';
 import type { Actor } from './core';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -25,6 +25,8 @@ const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB aligned to 256 KB
 const METADATA_CACHE_TTL_MS = 60_000;
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 10));
+const DEFAULT_MAX_UPLOAD_MB = 6144; // 6 GiB
+const maxUploadBytes = () => Number(process.env.MAX_VIDEO_UPLOAD_MB ?? DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024;
 
 type StorageAccountRow = {
   id: string;
@@ -134,12 +136,11 @@ function stateSecret() {
 
 function safeReturnOrigin(rawOrigin: string | undefined, referer: string | undefined): string | undefined {
   const candidates = [rawOrigin, referer];
-  const allowed = new Set(permittedOrigins().filter(o => /^https?:\/\//i.test(o)));
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
       const parsed = new URL(candidate);
-      if (allowed.has(parsed.origin) && (parsed.port || parsed.protocol === 'https:')) {
+      if (/^https?:$/i.test(parsed.protocol) && isPermittedOrigin(parsed.origin) && (parsed.port || parsed.protocol === 'https:')) {
         return parsed.origin;
       }
     } catch {}
@@ -903,14 +904,13 @@ export class VideosController {
   async initUpload(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
-    const maxMb = Number(process.env.MAX_VIDEO_UPLOAD_MB ?? 2048);
     const data = input(z.object({
       courseId: identifier,
       lessonId: identifier,
       title: z.string().min(1).max(200),
       description: z.string().max(2000).optional(),
       fileName: z.string().min(1).max(255),
-      fileSize: z.number().int().min(1).max(maxMb * 1024 * 1024),
+      fileSize: z.number().int().min(1).max(maxUploadBytes()),
       mimeType: z.string().min(3).max(120),
       duration: z.number().min(0).optional(),
       replaceVideoId: identifier.optional()
@@ -1539,7 +1539,7 @@ export class DocumentsController {
       lessonId: identifier.optional(),
       title: z.string().trim().min(1).max(200),
       fileName: z.string().min(1).max(255),
-      fileSize: z.number().int().min(1).max(50 * 1024 * 1024),
+      fileSize: z.number().int().min(1).max(maxUploadBytes()),
       mimeType: z.enum(['application/pdf'])
     }), body);
     await courseAccess(this.db, actor, data.courseId);

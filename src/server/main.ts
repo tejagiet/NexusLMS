@@ -10,7 +10,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { AcademicsModule } from './academics.module';
 import { AuthController, AuthGuard } from './auth';
-import { Db, isPgError, permittedOrigins } from './core';
+import { Db, isPermittedOrigin, isPgError } from './core';
 import { CoursesController } from './courses';
 import { EvaluationModule } from './evaluation.module';
 import { GoogleDriveModule } from './google-drive.module';
@@ -98,8 +98,8 @@ function validateEnvironment() {
     JWT_REFRESH_SECRET: z.string().min(32),
     APPLICATION_MODE: z.literal('standalone').default('standalone'),
     STORAGE_PROVIDER: z.enum(['backblaze', 'local']),
-    STORAGE_MAX_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(6000000000),
-    MAX_VIDEO_UPLOAD_MB: z.coerce.number().int().positive().max(5000).default(500),
+    STORAGE_MAX_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(20000000000),
+    MAX_VIDEO_UPLOAD_MB: z.coerce.number().int().positive().max(20480).default(6144),
     UPLOAD_URL_EXPIRY_SECONDS: z.coerce.number().int().positive().max(604800).default(900),
     PLAYBACK_URL_EXPIRY_SECONDS: z.coerce.number().int().positive().max(604800).default(3600)
   }).superRefine((value, context) => {
@@ -153,14 +153,9 @@ export async function createServerApp() {
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   const expressApp = app.getHttpAdapter().getInstance() as { set?: (key: string, value: unknown) => void };
   expressApp.set?.('trust proxy', true);
-  const allowedOriginList = permittedOrigins();
   app.enableCors({
     origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-      if (!origin || allowedOriginList.includes(origin) || /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin)) {
-        callback(null, true);
-        return;
-      }
-      callback(null, false);
+      callback(null, isPermittedOrigin(origin));
     },
     credentials: true
   });

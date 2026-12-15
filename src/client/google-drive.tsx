@@ -361,7 +361,7 @@ export function GoogleDriveVideoUploader({
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <div>
           <h4><HardDrive size={16} /> Google Drive Resumable Video Upload</h4>
-          <small className="muted">Upload one or more course videos (MP4, WebM, MOV, MKV) directly to Google Drive with automatic folder organization.</small>
+          <small className="muted">Upload one or more course videos (MP4, WebM, MOV, MKV · up to 6 GB each) directly to Google Drive with automatic folder organization.</small>
         </div>
       </div>
 
@@ -690,7 +690,7 @@ export function GoogleDriveDocumentUploader({
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <div>
           <h4><FileText size={16} /> Course Notes Document Upload (PDF)</h4>
-          <small className="muted">Upload PDF study notes for students to read directly inside the app.</small>
+          <small className="muted">Upload PDF study notes (up to 6 GB) for students to read directly inside the app.</small>
         </div>
       </div>
 

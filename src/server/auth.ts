@@ -4,7 +4,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { Db, input, permittedOrigins, userFrom } from './core';
+import { Db, input, isPermittedOrigin, userFrom } from './core';
 import type { Actor } from './core';
 import type { Role } from './types';
 
@@ -24,7 +24,7 @@ function readRefresh(request: Request) {
 }
 
 function checkOrigin(request: Request) {
-  if (request.headers.origin && !permittedOrigins().includes(request.headers.origin)) {
+  if (request.headers.origin && !isPermittedOrigin(request.headers.origin)) {
     throw new UnauthorizedException('Origin is not permitted');
   }
 }

@@ -92,7 +92,7 @@ export class MediaController {
       lessonId: identifier,
       name: z.string().min(1).max(250),
       mime: z.enum(['video/mp4', 'application/pdf', 'text/vtt']),
-      bytes: z.number().int().min(1).max(Number(process.env.MAX_VIDEO_UPLOAD_MB ?? 500) * 1024 * 1024)
+      bytes: z.number().int().min(1).max(Number(process.env.MAX_VIDEO_UPLOAD_MB ?? 6144) * 1024 * 1024)
     }), body);
     await courseAccess(this.db, actor, data.courseId);
     const allowedStatuses = ['DRAFT', 'PUBLISHED', 'ACTIVE'];
@@ -109,7 +109,7 @@ export class MediaController {
       const sumRow = await tx.queryOne<{ total: string | null }>(
         `SELECT COALESCE(SUM("bytes"), 0)::text AS "total" FROM "Media" WHERE "state" IN ('PENDING', 'READY')`
       );
-      if (BigInt(sumRow?.total ?? '0') + BigInt(data.bytes) > BigInt(process.env.STORAGE_MAX_BYTES ?? 6000000000)) {
+      if (BigInt(sumRow?.total ?? '0') + BigInt(data.bytes) > BigInt(process.env.STORAGE_MAX_BYTES ?? 20000000000)) {
         throw new ConflictException('Storage quota exceeded');
       }
       const mediaId = randomUUID();
@@ -225,7 +225,7 @@ export class StorageController {
        FROM "Media" WHERE "state" IN ('PENDING', 'READY') GROUP BY "state"`
     );
     return {
-      maxBytes: Number(process.env.STORAGE_MAX_BYTES ?? 6000000000),
+      maxBytes: Number(process.env.STORAGE_MAX_BYTES ?? 20000000000),
       states: rows.map(row => ({ state: row.state, bytes: Number(row.total ?? 0) }))
     };
   }

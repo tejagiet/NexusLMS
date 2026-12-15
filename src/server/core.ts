@@ -146,3 +146,9 @@ export function permittedOrigins(): string[] {
   const mobile = ['http://localhost', 'https://localhost', 'capacitor://localhost'];
   return [...new Set([...base, ...extra, ...mobile])];
 }
+
+export function isPermittedOrigin(origin?: string): boolean {
+  if (!origin) return true;
+  if (permittedOrigins().includes(origin)) return true;
+  return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin);
+}

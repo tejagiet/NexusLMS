@@ -560,6 +560,26 @@ html:not(.native-app) .role-box {
   margin-bottom: 10px;
 }
 
+html:not(.native-app) .role-box select {
+  width: auto;
+  max-width: 155px;
+  border: none;
+  background: transparent;
+  padding: 0.15rem 0.25rem;
+  box-shadow: none;
+  font-weight: 650;
+}
+
+html:not(.native-app) .role-box select:focus {
+  box-shadow: none;
+  border: none;
+}
+
+html:not(.native-app) .icon {
+  padding: 0;
+  flex: none;
+}
+
 html:not(.native-app) .role-icon {
   border-radius: 10px;
   background: linear-gradient(135deg, var(--accent), #0d9488);
@@ -804,6 +824,15 @@ html:not(.native-app) .hero-button:hover {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
 }
 
+html:not(.native-app) .section-workspace-hero h1,
+html:not(.native-app) .section-workspace-hero h2 {
+  color: #ffffff;
+}
+
+html:not(.native-app) .section-workspace-hero p {
+  color: #d7f0e8;
+}
+
 /* Course Cards */
 html:not(.native-app) .course-grid {
   gap: 20px;
@@ -828,18 +857,23 @@ html:not(.native-app) .course-cover {
   background:
     radial-gradient(240px 140px at 90% 10%, rgba(45, 212, 191, 0.28), transparent 65%),
     linear-gradient(135deg, #0b3c37 0%, #0f6259 100%);
+  color: #ecfdf5;
   padding: 18px 20px;
 }
 
-html:not(.native-app) .course-tag {
-  background: rgba(255, 255, 255, 0.15);
+html:not(.native-app) .course-cover > span,
+html:not(.native-app) .course-cover-top > span:first-child {
   color: #ecfdf5;
-  backdrop-filter: blur(6px);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 999px;
+}
+
+html:not(.native-app) .course-tag {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 7px;
   font-size: 0.72rem;
   font-weight: 600;
-  padding: 3px 10px;
+  padding: 3px 9px;
 }
 
 html:not(.native-app) .course-body {
@@ -882,19 +916,29 @@ html:not(.native-app) .playlist a {
 
 html:not(.native-app) .tabs {
   border-bottom: 1px solid var(--line);
-  gap: 6px;
-  padding-bottom: 2px;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 16px;
 }
 
 html:not(.native-app) .tabs button {
   font-family: var(--font-sans);
   font-weight: 600;
   font-size: 0.9rem;
+  color: var(--muted);
+  background: transparent;
+  border: none;
   border-radius: 9px 9px 0 0;
-  padding: 10px 14px;
+  padding: 9px 14px;
   transition: color 140ms ease, background-color 140ms ease;
 }
 
+html:not(.native-app) .tabs button:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+html:not(.native-app) .tabs button.selected,
 html:not(.native-app) .tabs button[aria-selected="true"],
 html:not(.native-app) .tabs button.active {
   color: var(--accent-text);
@@ -911,33 +955,40 @@ html:not(.native-app) .table-wrap {
   overflow-x: auto;
 }
 
-html:not(.native-app) .table {
+html:not(.native-app) .table,
+html:not(.native-app) .table-wrap table {
   border-collapse: collapse;
   width: 100%;
 }
 
-html:not(.native-app) .table thead th {
+html:not(.native-app) .table thead th,
+html:not(.native-app) .table-wrap table thead th {
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  padding: 12px 16px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--line);
+  white-space: nowrap;
 }
 
-html:not(.native-app) .table tbody td {
-  padding: 13px 16px;
+html:not(.native-app) .table tbody td,
+html:not(.native-app) .table-wrap table tbody td {
+  padding: 12px 14px;
   border-bottom: 1px solid var(--line);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
+  vertical-align: middle;
 }
 
-html:not(.native-app) .table tbody tr:last-child td {
+html:not(.native-app) .table tbody tr:last-child td,
+html:not(.native-app) .table-wrap table tbody tr:last-child td {
   border-bottom: none;
 }
 
-html:not(.native-app) .table tbody tr:hover td {
+html:not(.native-app) .table tbody tr:hover td,
+html:not(.native-app) .table-wrap table tbody tr:hover td {
   background: color-mix(in srgb, var(--pale) 32%, transparent);
 }
 
@@ -1034,8 +1085,11 @@ html:not(.native-app) .signin-brand .eyebrow {
 }
 
 html:not(.native-app) .signin-form {
+  width: 100%;
+  max-width: none;
+  margin: 0;
   background: var(--bg);
-  padding: clamp(24px, 5vw, 56px);
+  padding: clamp(20px, 4vw, 56px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1047,8 +1101,12 @@ html:not(.native-app) .signin-card {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-xl);
-  padding: clamp(24px, 4vw, 38px);
+  padding: clamp(22px, 4vw, 38px);
   box-shadow: var(--shadow-lg);
+}
+
+html:not(.native-app) .signin-card .page-title h1 {
+  font-size: clamp(1.55rem, 2.2vw, 2rem);
 }
 
 html:not(.native-app) .signin-card .page-title {
@@ -1210,15 +1268,65 @@ html:not(.native-app) .landing-cta-banner p {
 @media (max-width: 790px) {
   html:not(.native-app) .workspace {
     grid-template-columns: 1fr;
+    height: auto;
+    min-height: 100dvh;
+  }
+  html:not(.native-app) .main {
+    height: auto;
+    min-height: 100dvh;
+    overflow-y: visible;
   }
   html:not(.native-app) .topbar {
-    padding: 10px 16px;
+    padding: 10px 14px;
+    min-height: 56px;
   }
   html:not(.native-app) .content {
-    padding: 18px 16px 84px;
+    padding: 18px 14px 88px;
+  }
+  html:not(.native-app) .dash-date {
+    float: none;
+    width: fit-content;
+    margin-bottom: 12px;
   }
   html:not(.native-app) .hero {
-    padding: 22px 20px;
+    padding: 20px 18px;
+  }
+  html:not(.native-app) .signin-brand {
+    min-height: auto;
+    padding: 22px 18px;
+  }
+  html:not(.native-app) .signin-form {
+    padding: 20px 14px 28px;
+    align-items: flex-start;
+  }
+  html:not(.native-app) .signin-card {
+    padding: 22px 18px;
+  }
+}
+
+@media (max-width: 600px) {
+  html:not(.native-app) .landing-nav-inner {
+    height: 62px;
+    gap: 8px;
+  }
+  html:not(.native-app) .landing-nav .brand small {
+    display: none;
+  }
+  html:not(.native-app) .landing-nav-actions {
+    gap: 6px;
+  }
+  html:not(.native-app) .landing-nav-actions a.secondary,
+  html:not(.native-app) .landing-nav-actions a.primary {
+    padding: 7px 10px;
+    font-size: 0.78rem;
+  }
+  html:not(.native-app) .landing-v2-tab-switch {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  html:not(.native-app) .landing-v2-tab-switch button {
+    flex: 1 1 auto;
+    text-align: center;
   }
 }
 
