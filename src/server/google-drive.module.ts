@@ -20,14 +20,61 @@ const GOOGLE_DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const GOOGLE_DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
 const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
 const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid email profile';
+const GOOGLE_DRIVE_FULL_READ_SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly openid email profile';
 const DEFAULT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024; // 15 GB
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska']);
-const CHUNK_SIZE_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 32 * 1024 * 1024; // 32 MB direct/Node chunks, 3 MB Vercel serverless cap
-const DIRECT_CHUNK_SIZE_BYTES = 32 * 1024 * 1024; // 32 MB aligned to 256 KB
+const VIDEO_FILE_EXTENSIONS = /\.(mp4|m4v|webm|mov|mkv)$/i;
+
+type DriveFileMetadata = {
+  id: string;
+  name?: string;
+  size?: string;
+  mimeType?: string;
+  trashed?: boolean;
+  parents?: string[];
+  videoMediaMetadata?: { durationMillis?: string };
+};
+
+function escapeDriveQuery(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function extractDriveFileId(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z0-9_-]{3,160}$/.test(trimmed)) return trimmed;
+  try {
+    const url = new URL(trimmed);
+    const idParam = url.searchParams.get('id');
+    if (idParam && /^[a-zA-Z0-9_-]{3,160}$/.test(idParam)) return idParam;
+    const match = url.pathname.match(/\/(?:file\/d|folders|d)\/([a-zA-Z0-9_-]{3,160})/);
+    if (match?.[1]) return match[1];
+  } catch {}
+  return null;
+}
+const CHUNK_SIZE_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 64 * 1024 * 1024; // 64 MB Node relay chunks, 3 MB Vercel serverless cap
+const DIRECT_CHUNK_SIZE_BYTES = 128 * 1024 * 1024; // 128 MB aligned to 256 KB for full-line-speed direct streaming
 const METADATA_CACHE_TTL_MS = 60_000;
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 10));
 const DEFAULT_MAX_UPLOAD_MB = 6144; // 6 GiB
 const maxUploadBytes = () => Number(process.env.MAX_VIDEO_UPLOAD_MB ?? DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024;
+
+function resolveBrowserOrigin(req: AuthRequest): string | undefined {
+  const candidates: string[] = [];
+  if (typeof req.headers.origin === 'string') candidates.push(req.headers.origin);
+  if (typeof req.headers.referer === 'string') {
+    try {
+      candidates.push(new URL(req.headers.referer).origin);
+    } catch {}
+  }
+  const xfHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+  const xfProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].split(',')[0].trim() : 'https';
+  if (xfHost) candidates.push(`${xfProto}://${xfHost}`);
+  for (const c of candidates) {
+    if (c && isPermittedOrigin(c)) return c;
+  }
+  return undefined;
+}
 
 type StorageAccountRow = {
   id: string;
@@ -153,7 +200,7 @@ function safeReturnOrigin(rawOrigin: string | undefined, referer: string | undef
 export class GoogleDriveService {
   private readonly accessTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
   private readonly refreshInFlight = new Map<string, Promise<string>>();
-  private readonly fileMetaCache = new Map<string, { data: { id: string; size?: string; mimeType?: string; name?: string }; expiresAtMs: number }>();
+  private readonly fileMetaCache = new Map<string, { data: DriveFileMetadata; expiresAtMs: number }>();
   private activeAccountCache: { row: StorageAccountRow; expiresAtMs: number } | undefined;
   private activePlaybackSessions = 0;
   private totalStreamedBytes = 0;
@@ -187,7 +234,7 @@ export class GoogleDriveService {
     );
   }
 
-  createAuthUrl(actorId: string, returnOrigin?: string): string {
+  createAuthUrl(actorId: string, returnOrigin?: string, fullDriveAccess = false): string {
     const { clientId, redirectUri } = oauthConfig(returnOrigin);
     const state = jwt.sign(
       { sub: actorId, nonce: randomUUID(), redirectUri, ...(returnOrigin ? { returnOrigin } : {}) },
@@ -198,7 +245,7 @@ export class GoogleDriveService {
       client_id: clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: GOOGLE_DRIVE_SCOPE,
+      scope: fullDriveAccess ? GOOGLE_DRIVE_FULL_READ_SCOPE : GOOGLE_DRIVE_SCOPE,
       access_type: 'offline',
       prompt: 'consent',
       include_granted_scopes: 'true',
@@ -606,16 +653,122 @@ export class GoogleDriveService {
     return { folderId: parentId, folderPath: currentPath, subjectId: courseMeta.subjectId };
   }
 
-  async getFileMetadata(account: StorageAccountRow, fileId: string) {
+  async getFileMetadata(account: StorageAccountRow, fileId: string): Promise<DriveFileMetadata> {
     const cached = this.fileMetaCache.get(fileId);
     if (cached && Date.now() < cached.expiresAtMs) return cached.data;
-    const res = await this.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,trashed`);
-    if (res.status === 404) throw new NotFoundException('Video file no longer exists in Google Drive');
+    const res = await this.driveFetch(
+      account,
+      `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,trashed,parents,videoMediaMetadata(durationMillis)&supportsAllDrives=true`
+    );
+    if (res.status === 404) {
+      throw new NotFoundException('Video file no longer exists in Google Drive (or grant Drive Read Access in Storage Settings if it lives in another Drive folder).');
+    }
     if (!res.ok) throw new ServiceUnavailableException(`Failed to fetch video metadata from Google Drive (HTTP ${res.status})`);
-    const data = (await res.json()) as { id: string; name?: string; size?: string; mimeType?: string; trashed?: boolean };
+    const data = (await res.json()) as DriveFileMetadata;
     if (data.trashed) throw new NotFoundException('Video file has been trashed in Google Drive');
     this.fileMetaCache.set(fileId, { data, expiresAtMs: Date.now() + METADATA_CACHE_TTL_MS });
     return data;
+  }
+
+  async browseDriveFiles(
+    account: StorageAccountRow,
+    opts: { folderId?: string; q?: string; pageToken?: string }
+  ) {
+    const rawFolder = opts.folderId?.trim() || 'root';
+    const isAllMode = rawFolder === 'all';
+    const effectiveFolderId = rawFolder === 'nexus'
+      ? (account.rootFolderId || 'root')
+      : isAllMode
+        ? 'all'
+        : rawFolder;
+
+    let folder: { id: string; name: string; parentId: string | null } = isAllMode
+      ? { id: 'all', name: 'All Accessible Drive Videos', parentId: null }
+      : effectiveFolderId === 'root'
+        ? { id: 'root', name: 'My Drive', parentId: null }
+        : { id: effectiveFolderId, name: effectiveFolderId === account.rootFolderId ? 'NEXUS-LMS' : 'Folder', parentId: 'root' };
+
+    if (!isAllMode && effectiveFolderId !== 'root') {
+      try {
+        const folderRes = await this.driveFetch(
+          account,
+          `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(effectiveFolderId)}?fields=id,name,parents,mimeType&supportsAllDrives=true`
+        );
+        if (folderRes.ok) {
+          const info = (await folderRes.json()) as { id: string; name?: string; parents?: string[] };
+          folder = {
+            id: info.id || effectiveFolderId,
+            name: info.name || folder.name,
+            parentId: info.parents?.[0] ?? null
+          };
+        }
+      } catch {}
+    }
+
+    const qParts: string[] = ['trashed = false'];
+    const videoFilter = `(mimeType contains 'video/' or name contains '.mp4' or name contains '.webm' or name contains '.mov' or name contains '.mkv' or name contains '.m4v')`;
+    if (isAllMode) {
+      qParts.push(videoFilter);
+    } else {
+      qParts.push(`'${escapeDriveQuery(effectiveFolderId)}' in parents`);
+      qParts.push(`(mimeType = 'application/vnd.google-apps.folder' or ${videoFilter})`);
+    }
+    const search = opts.q?.trim();
+    if (search) {
+      qParts.push(`name contains '${escapeDriveQuery(search)}'`);
+    }
+
+    const params = new URLSearchParams({
+      q: qParts.join(' and '),
+      fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,videoMediaMetadata(durationMillis),webViewLink)',
+      orderBy: isAllMode ? 'modifiedTime desc,name' : 'folder,name',
+      pageSize: '60',
+      includeItemsFromAllDrives: 'true',
+      supportsAllDrives: 'true'
+    });
+    if (opts.pageToken?.trim()) params.set('pageToken', opts.pageToken.trim());
+
+    const listRes = await this.driveFetch(account, `${GOOGLE_DRIVE_API}/files?${params.toString()}`);
+    if (!listRes.ok) {
+      throw new ServiceUnavailableException(`Failed to browse Google Drive files (HTTP ${listRes.status})`);
+    }
+
+    const payload = (await listRes.json()) as {
+      nextPageToken?: string;
+      files?: Array<{
+        id: string;
+        name?: string;
+        mimeType?: string;
+        size?: string;
+        modifiedTime?: string;
+        parents?: string[];
+        videoMediaMetadata?: { durationMillis?: string };
+        webViewLink?: string;
+      }>;
+    };
+
+    const items = (payload.files ?? []).map(file => {
+      const mimeType = file.mimeType || 'application/octet-stream';
+      const isFolder = mimeType === 'application/vnd.google-apps.folder';
+      const durationMs = Number(file.videoMediaMetadata?.durationMillis || 0);
+      return {
+        id: file.id,
+        name: file.name || 'Untitled',
+        mimeType,
+        isFolder,
+        sizeBytes: file.size ? Number(file.size) : 0,
+        durationSeconds: Number.isFinite(durationMs) && durationMs > 0 ? Math.max(1, Math.round(durationMs / 1000)) : null,
+        modifiedTime: file.modifiedTime ?? null,
+        webViewLink: file.webViewLink ?? null
+      };
+    });
+
+    return {
+      rootFolderId: account.rootFolderId,
+      folder,
+      items,
+      nextPageToken: payload.nextPageToken ?? null
+    };
   }
 
   async streamDriveFile(
@@ -729,18 +882,20 @@ export class StorageManagementController {
 
   @UseGuards(AuthGuard)
   @Get('google/connect')
-  connect(@Req() req: AuthRequest) {
+  connect(@Req() req: AuthRequest, @Query('fullDrive') fullDrive?: string) {
     const actor = this.assertAdmin(req);
     const origin = safeReturnOrigin(req.headers.origin as string | undefined, req.headers.referer as string | undefined);
-    return { url: this.drive.createAuthUrl(actor.id, origin) };
+    const fullDriveAccess = fullDrive === '1' || fullDrive === 'true';
+    return { url: this.drive.createAuthUrl(actor.id, origin, fullDriveAccess) };
   }
 
   @UseGuards(AuthGuard)
   @Post('reconnect')
-  reconnect(@Req() req: AuthRequest) {
+  reconnect(@Req() req: AuthRequest, @Query('fullDrive') fullDrive?: string) {
     const actor = this.assertAdmin(req);
     const origin = safeReturnOrigin(req.headers.origin as string | undefined, req.headers.referer as string | undefined);
-    return { url: this.drive.createAuthUrl(actor.id, origin) };
+    const fullDriveAccess = fullDrive === '1' || fullDrive === 'true';
+    return { url: this.drive.createAuthUrl(actor.id, origin, fullDriveAccess) };
   }
 
   @UseGuards(AuthGuard)
@@ -846,6 +1001,154 @@ export class VideosController {
     await courseAccess(this.db, actor, video.courseId);
   }
 
+  private async deleteDriveFileIfOwned(account: StorageAccountRow, videoId: string, googleDriveFileId: string | null) {
+    if (!googleDriveFileId) return false;
+    const uploadSession = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "video_upload_sessions" WHERE "video_id" = $1 LIMIT 1`,
+      [videoId]
+    );
+    if (!uploadSession) return false;
+    const otherRef = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "video_assets" WHERE "google_drive_file_id" = $1 AND "id" <> $2 LIMIT 1`,
+      [googleDriveFileId, videoId]
+    );
+    if (otherRef) return false;
+    await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(googleDriveFileId)}`, { method: 'DELETE' }).catch(() => {});
+    await this.drive.refreshQuota(account).catch(() => {});
+    return true;
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('drive/browse')
+  async browseDrive(
+    @Req() req: AuthRequest,
+    @Query('folderId') folderId?: string,
+    @Query('q') q?: string,
+    @Query('pageToken') pageToken?: string,
+    @Query('courseId') courseId?: string
+  ) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    if (courseId) await courseAccess(this.db, actor, input(identifier, courseId));
+    const account = await this.drive.getActiveAccount(true);
+    return this.drive.browseDriveFiles(account, { folderId, q, pageToken });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('link-drive')
+  async linkDriveVideo(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      courseId: identifier,
+      lessonId: identifier,
+      fileIdOrUrl: z.string().min(3).max(600),
+      title: z.string().min(1).max(200).optional(),
+      description: z.string().max(2000).optional(),
+      duration: z.number().min(0).optional(),
+      replaceVideoId: identifier.optional(),
+      publishImmediately: z.boolean().optional()
+    }), body);
+
+    await courseAccess(this.db, actor, data.courseId);
+    const lesson = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2 LIMIT 1`,
+      [data.lessonId, data.courseId]
+    );
+    if (!lesson) throw new NotFoundException('Lesson not found in this course');
+
+    const fileId = extractDriveFileId(data.fileIdOrUrl);
+    if (!fileId) {
+      throw new BadRequestException('Provide a valid Google Drive file URL or file ID.');
+    }
+
+    const account = await this.drive.getActiveAccount(true);
+    const meta = await this.drive.getFileMetadata(account, fileId);
+    const mimeType = meta.mimeType || 'video/mp4';
+    if (mimeType === 'application/vnd.google-apps.folder') {
+      throw new BadRequestException('Selected Google Drive item is a folder. Open the folder and select a video file.');
+    }
+    const fileName = meta.name || `drive-video-${fileId}.mp4`;
+    if (!ALLOWED_VIDEO_MIMES.has(mimeType) && !mimeType.startsWith('video/') && !VIDEO_FILE_EXTENSIONS.test(fileName)) {
+      throw new BadRequestException(`Unsupported Drive file format (${mimeType}). Select a video file (MP4, WebM, MOV, or MKV).`);
+    }
+
+    const fileSize = Number(meta.size || 0);
+    const durationMs = Number(meta.videoMediaMetadata?.durationMillis || 0);
+    const detectedDuration = data.duration && Number.isFinite(data.duration) && data.duration >= 1
+      ? Math.min(86400, Math.round(data.duration))
+      : Number.isFinite(durationMs) && durationMs > 0
+        ? Math.min(86400, Math.max(1, Math.round(durationMs / 1000)))
+        : null;
+    const courseMeta = await this.db.queryOne<{ subjectId: string | null }>(
+      `SELECT s."id" AS "subjectId" FROM "Course" c LEFT JOIN "subjects" s ON s."code" = c."subjectCode" WHERE c."id" = $1 LIMIT 1`,
+      [data.courseId]
+    );
+    const resolvedTitle = (data.title?.trim() || fileName.replace(/\.[a-z0-9]{2,5}$/i, '') || 'Course Video').slice(0, 200);
+    const publicationStatus = data.publishImmediately === false ? 'DRAFT' : 'PUBLISHED';
+    const folderId = meta.parents?.[0] ?? null;
+
+    let videoId: string = randomUUID();
+    if (data.replaceVideoId) {
+      const existing = await this.db.queryOne<{ id: string; googleDriveFileId: string | null }>(
+        `SELECT "id", "google_drive_file_id" AS "googleDriveFileId" FROM "video_assets" WHERE "id" = $1 AND "course_id" = $2 LIMIT 1`,
+        [data.replaceVideoId, data.courseId]
+      );
+      if (existing) {
+        await this.deleteDriveFileIfOwned(account, existing.id, existing.googleDriveFileId);
+        await this.db.execute(`DELETE FROM "video_upload_sessions" WHERE "video_id" = $1`, [existing.id]);
+        videoId = existing.id;
+        await this.db.execute(
+          `UPDATE "video_assets"
+           SET "storage_account_id" = $2, "subject_id" = $3, "lesson_id" = $4, "google_drive_file_id" = $5,
+               "google_drive_folder_id" = $6, "title" = $7, "description" = $8, "file_name" = $9,
+               "file_size" = $10, "mime_type" = $11, "duration" = $12, "upload_status" = 'COMPLETED',
+               "publication_status" = $13, "uploaded_by" = $14, "updated_at" = NOW()
+           WHERE "id" = $1`,
+          [
+            videoId, account.id, courseMeta?.subjectId ?? null, data.lessonId, fileId, folderId,
+            resolvedTitle, data.description ?? null, fileName, String(Math.max(0, Math.round(fileSize))),
+            mimeType, detectedDuration, publicationStatus, actor.id
+          ]
+        );
+      }
+    }
+
+    const exists = await this.db.queryOne<{ id: string }>(`SELECT "id" FROM "video_assets" WHERE "id" = $1`, [videoId]);
+    if (!exists) {
+      await this.db.execute(
+        `INSERT INTO "video_assets" (
+           "id", "storage_account_id", "course_id", "subject_id", "lesson_id", "google_drive_file_id", "google_drive_folder_id",
+           "title", "description", "file_name", "file_size", "mime_type", "duration",
+           "upload_status", "publication_status", "uploaded_by"
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'COMPLETED', $14, $15)`,
+        [
+          videoId, account.id, data.courseId, courseMeta?.subjectId ?? null, data.lessonId, fileId, folderId,
+          resolvedTitle, data.description ?? null, fileName, String(Math.max(0, Math.round(fileSize))),
+          mimeType, detectedDuration, publicationStatus, actor.id
+        ]
+      );
+    }
+
+    if (detectedDuration) {
+      await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [data.lessonId, detectedDuration]);
+    }
+
+    return {
+      videoId,
+      courseId: data.courseId,
+      lessonId: data.lessonId,
+      googleDriveFileId: fileId,
+      title: resolvedTitle,
+      fileName,
+      fileSize: Math.max(0, Math.round(fileSize)),
+      mimeType,
+      duration: detectedDuration,
+      uploadStatus: 'COMPLETED',
+      publicationStatus
+    };
+  }
+
   @UseGuards(AuthGuard)
   @Get('course/:courseId')
   async listByCourse(@Req() req: AuthRequest, @Param('courseId') courseId: string) {
@@ -929,13 +1232,24 @@ export class VideosController {
     if (!lesson) throw new NotFoundException('Lesson not found in this course');
 
     const account = await this.drive.getActiveAccount(true);
-    const quota = await this.drive.refreshQuota(account);
+    const totalNum = Number(account.totalStorage || 0);
+    const usedNum = Number(account.usedStorage || 0);
+    const recentQuota = account.lastCheckedAt && Date.now() - new Date(account.lastCheckedAt).getTime() < 60_000 && totalNum > 0
+      ? { availableStorage: Math.max(0, totalNum - usedNum) }
+      : null;
+
+    const originHeader = resolveBrowserOrigin(req);
+    const [quota, folderInfo] = await Promise.all([
+      recentQuota && recentQuota.availableStorage >= data.fileSize * 1.5
+        ? Promise.resolve(recentQuota)
+        : this.drive.refreshQuota(account),
+      this.drive.ensureLessonVideoFolder(account, data.courseId)
+    ]);
     if (data.fileSize > quota.availableStorage) {
       throw new ConflictException(`Insufficient Google Drive storage. Available: ${Math.round(quota.availableStorage / (1024 * 1024))} MB.`);
     }
 
-    const originHeader = typeof req.headers.origin === 'string' && isPermittedOrigin(req.headers.origin) ? req.headers.origin : undefined;
-    const { folderId, subjectId } = await this.drive.ensureLessonVideoFolder(account, data.courseId);
+    const { folderId, subjectId } = folderInfo;
     const initRes = await this.drive.driveFetch(
       account,
       `${GOOGLE_DRIVE_UPLOAD_API}?uploadType=resumable&fields=id,name,size,mimeType`,
@@ -972,9 +1286,7 @@ export class VideosController {
         [data.replaceVideoId, data.courseId]
       );
       if (existing) {
-        if (existing.googleDriveFileId) {
-          await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(existing.googleDriveFileId)}`, { method: 'DELETE' }).catch(() => {});
-        }
+        await this.deleteDriveFileIfOwned(account, existing.id, existing.googleDriveFileId);
         videoId = existing.id;
         await this.db.execute(
           `UPDATE "video_assets"
@@ -1156,10 +1468,13 @@ export class VideosController {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const videoId = input(identifier, id);
-    const data = input(z.object({ googleDriveFileId: z.string().trim().min(1).max(255).optional() }), body ?? {});
+    const data = input(z.object({
+      googleDriveFileId: z.string().trim().min(1).max(255).optional(),
+      duration: z.number().min(0).optional()
+    }), body ?? {});
     const video = await this.db.queryOne<VideoAssetRow>(
-      `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId",
-              "upload_status" AS "uploadStatus", "file_size"::text AS "fileSize"
+      `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "lesson_id" AS "lessonId",
+              "google_drive_file_id" AS "googleDriveFileId", "upload_status" AS "uploadStatus", "file_size"::text AS "fileSize", "duration"
        FROM "video_assets" WHERE "id" = $1`,
       [videoId]
     );
@@ -1180,15 +1495,24 @@ export class VideosController {
 
     if (data.googleDriveFileId) {
       const account = await this.drive.getActiveAccount(true);
-      await this.drive.getFileMetadata(account, data.googleDriveFileId);
+      const meta = await this.drive.getFileMetadata(account, data.googleDriveFileId);
+      const driveDurationMs = Number(meta.videoMediaMetadata?.durationMillis || 0);
+      const finalDuration = data.duration && Number.isFinite(data.duration) && data.duration >= 1
+        ? Math.min(86400, Math.round(data.duration))
+        : Number.isFinite(driveDurationMs) && driveDurationMs > 0
+          ? Math.min(86400, Math.max(1, Math.round(driveDurationMs / 1000)))
+          : null;
       await this.db.execute(
         `UPDATE "video_upload_sessions" SET "uploaded_bytes" = $2, "status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
         [session.id, session.totalBytes]
       );
       await this.db.execute(
-        `UPDATE "video_assets" SET "google_drive_file_id" = $2, "upload_status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
-        [videoId, data.googleDriveFileId]
+        `UPDATE "video_assets" SET "google_drive_file_id" = $2, "duration" = COALESCE($3, "duration"), "upload_status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
+        [videoId, data.googleDriveFileId, finalDuration]
       );
+      if (finalDuration && !video.duration) {
+        await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [video.lessonId, finalDuration]);
+      }
       void this.drive.refreshQuota(account).catch(() => {});
       return { videoId, uploadStatus: 'COMPLETED', googleDriveFileId: data.googleDriveFileId };
     }
@@ -1384,15 +1708,15 @@ export class VideosController {
     if (!video) throw new NotFoundException('Video not found');
     await courseAccess(this.db, actor, video.courseId);
 
+    let removedFromDrive = false;
     if (video.googleDriveFileId) {
       try {
         const account = await this.drive.getActiveAccount(true);
-        await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(video.googleDriveFileId)}`, { method: 'DELETE' });
-        await this.drive.refreshQuota(account).catch(() => {});
+        removedFromDrive = await this.deleteDriveFileIfOwned(account, videoId, video.googleDriveFileId);
       } catch {}
     }
     await this.db.execute(`DELETE FROM "video_assets" WHERE "id" = $1`, [videoId]);
-    return { deleted: true, id: videoId };
+    return { deleted: true, id: videoId, removedFromDrive };
   }
 
   @UseGuards(AuthGuard)
@@ -1614,7 +1938,7 @@ export class DocumentsController {
       if (!lesson) throw new NotFoundException('Lesson not found in this course');
     }
 
-    const originHeader = typeof req.headers.origin === 'string' && isPermittedOrigin(req.headers.origin) ? req.headers.origin : undefined;
+    const originHeader = resolveBrowserOrigin(req);
     const account = await this.drive.getActiveAccount(true);
     const { folderId } = await this.drive.ensureCourseFolderPath(account, data.courseId, 'Notes');
     const initRes = await this.drive.driveFetch(

@@ -150,5 +150,8 @@ export function permittedOrigins(): string[] {
 export function isPermittedOrigin(origin?: string): boolean {
   if (!origin) return true;
   if (permittedOrigins().includes(origin)) return true;
+  if (process.env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
   return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin);
 }

@@ -93,6 +93,7 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
   await new Promise<void>(resolve => mockDriveServer.listen(0, '127.0.0.1', resolve));
   const mockPort = (mockDriveServer.address() as { port: number }).port;
 
+  const deletedDriveFileIds: string[] = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (inputUrl: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const u = typeof inputUrl === 'string' ? inputUrl : inputUrl instanceof URL ? inputUrl.toString() : inputUrl.url;
@@ -106,6 +107,14 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (u.startsWith('https://www.googleapis.com/drive/v3/files?q=')) {
+      if (u.includes('videoMediaMetadata')) {
+        return new Response(JSON.stringify({
+          files: [
+            { id: 'drive-folder-9', name: 'Recorded Classes', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+            { id: 'drive-linked-1', name: 'existing-lecture.mp4', mimeType: 'video/mp4', size: String(videoBytes.length), parents: ['drive-folder-9'], videoMediaMetadata: { durationMillis: '95000' } }
+          ]
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
       return new Response(JSON.stringify({ files: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (u.startsWith('https://www.googleapis.com/drive/v3/files?fields=id')) {
@@ -114,8 +123,26 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
     if (u.startsWith('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable')) {
       return new Response(null, { status: 200, headers: { Location: `http://127.0.0.1:${mockPort}/upload-session/abc` } });
     }
+    if (init?.method === 'DELETE' && u.startsWith('https://www.googleapis.com/drive/v3/files/')) {
+      const id = decodeURIComponent(u.replace('https://www.googleapis.com/drive/v3/files/', '').split('?')[0]);
+      deletedDriveFileIds.push(id);
+      return new Response(null, { status: 204 });
+    }
     if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-file-1?fields=')) {
       return new Response(JSON.stringify({ id: 'drive-file-1', name: 'lecture.mp4', size: String(videoBytes.length), mimeType: 'video/mp4', trashed: false }), {
+        status: 200, headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-linked-1?fields=')) {
+      return new Response(JSON.stringify({
+        id: 'drive-linked-1',
+        name: 'existing-lecture.mp4',
+        size: String(videoBytes.length),
+        mimeType: 'video/mp4',
+        trashed: false,
+        parents: ['drive-folder-9'],
+        videoMediaMetadata: { durationMillis: '95000' }
+      }), {
         status: 200, headers: { 'Content-Type': 'application/json' }
       });
     }
@@ -125,7 +152,7 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
         headers: { 'Content-Type': 'application/pdf', 'Content-Length': String(pdfBytes.length) }
       });
     }
-    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-file-1?alt=media')) {
+    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-file-1?alt=media') || u.startsWith('https://www.googleapis.com/drive/v3/files/drive-linked-1?alt=media')) {
       const reqHeaders = new Headers(init?.headers);
       const range = reqHeaders.get('Range');
       if (range) {
@@ -285,6 +312,47 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
     const docStream = await api.get(docList.body[0].viewUrl).expect(200);
     assert.match(String(docStream.headers['content-type']), /application\/pdf/);
     await auth(api.get(`/api/documents/${docList.body[0].id}/stream`), student2).expect(403);
+
+    // Admin can request full Drive read scope URL
+    const fullDriveRes = await auth(api.get('/api/storage/google/connect?fullDrive=1'), admin).expect(200);
+    assert.ok(String(fullDriveRes.body.url).includes('drive.readonly'));
+
+    // Browse existing Google Drive files & attach an existing Drive video by URL without re-uploading
+    await auth(api.get('/api/videos/drive/browse?folderId=root'), student).expect(403);
+    const browseRes = await auth(api.get(`/api/videos/drive/browse?folderId=root&courseId=${courseId}`), lecturer).expect(200);
+    assert.equal(browseRes.body.items.length, 2);
+    assert.equal(browseRes.body.items[0].isFolder, true);
+    assert.equal(browseRes.body.items[1].id, 'drive-linked-1');
+    assert.equal(browseRes.body.items[1].durationSeconds, 95);
+
+    const lesson2Res = await auth(api.post(`/api/courses/${courseId}/lessons`), lecturer).send({
+      title: 'Existing Drive Lecture',
+      unit: 'Unit 1',
+      chapter: 'Chapter 2',
+      position: 2,
+      duration: 1
+    }).expect(201);
+    const lesson2Id = lesson2Res.body.id as string;
+
+    const linkRes = await auth(api.post('/api/videos/link-drive'), lecturer).send({
+      courseId,
+      lessonId: lesson2Id,
+      fileIdOrUrl: 'https://drive.google.com/file/d/drive-linked-1/view?usp=sharing'
+    }).expect(201);
+    assert.equal(linkRes.body.googleDriveFileId, 'drive-linked-1');
+    assert.equal(linkRes.body.duration, 95);
+    assert.equal(linkRes.body.publicationStatus, 'PUBLISHED');
+
+    const linkedStream = await auth(api.get(`/api/videos/${linkRes.body.videoId}/stream`), student)
+      .set('Range', 'bytes=0-9')
+      .expect(206);
+    assert.equal(Buffer.from(linkedStream.body).toString(), '0123456789');
+
+    // Deleting a linked Drive video unlinks it from the course without deleting the original Drive file
+    const unlinkRes = await auth(api.delete(`/api/videos/${linkRes.body.videoId}`), lecturer).expect(200);
+    assert.equal(unlinkRes.body.deleted, true);
+    assert.equal(unlinkRes.body.removedFromDrive, false);
+    assert.ok(!deletedDriveFileIds.includes('drive-linked-1'));
   } finally {
     globalThis.fetch = origFetch;
     await app.close();

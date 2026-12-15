@@ -190,6 +190,10 @@ async function bootstrap() {
   const { app, config } = await createServerApp();
   const host = process.env.HOST?.trim() || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
   await app.listen(config.PORT, host);
+  const httpServer = app.getHttpServer() as { requestTimeout?: number; keepAliveTimeout?: number; headersTimeout?: number };
+  httpServer.requestTimeout = 0;
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 120_000;
   startOAuthCallbackBridge(config.PORT);
 }
 

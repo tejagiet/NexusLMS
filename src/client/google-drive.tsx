@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, FileText, Film,
-  HardDrive, Play, RefreshCw, RotateCcw, Trash2, Upload, X
+  Activity, AlertTriangle, ArrowUp, CheckCircle2, Cloud, CloudOff, FileText, Film,
+  Folder, FolderOpen, HardDrive, Link2, Play, RefreshCw, RotateCcw, Search, Trash2, Upload, X
 } from 'lucide-react';
-import { api, apiUploadChunk, directPutDriveChunk, probeVideoDurationSeconds, resolveMediaUrl } from './api';
+import { api, apiUploadChunk, directPutDriveChunk, probeDriveUploadOffset, probeVideoDurationSeconds, resolveMediaUrl } from './api';
 import { Action, ErrorMessage, Loading } from './ui';
 
 async function uploadResumableFile(opts: {
@@ -17,27 +17,48 @@ async function uploadResumableFile(opts: {
   proxyChunkSize?: number;
   proxyHeaders?: Record<string, string>;
   signal?: AbortSignal;
-  onProgress: (uploadedBytes: number, speedBps: number, etaSeconds: number | null) => void;
+  onProgress: (uploadedBytes: number, speedBps: number, etaSeconds: number | null, transport: 'direct' | 'relay') => void;
 }): Promise<{ fileId?: string; completedViaDirect: boolean }> {
   let offset = opts.initialOffset ?? 0;
   let useDirect = Boolean(opts.directUploadUrl);
   let directFileId: string | undefined;
   let completedViaDirect = false;
+
   const startedAt = Date.now();
   const baseOffset = offset;
+  let sampleAt = startedAt;
+  let sampleBytes = offset;
+  let ewmaSpeedBps = 0;
+  let lastEmitAt = 0;
+  let chunkRetries = 0;
 
-  const report = (currentTotalBytes: number) => {
-    const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
-    const sessionBytes = Math.max(0, currentTotalBytes - baseOffset);
-    const speedBps = sessionBytes / elapsedSec;
+  const report = (currentTotalBytes: number, force = false) => {
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 150) return;
+    lastEmitAt = now;
+
+    const dt = (now - sampleAt) / 1000;
+    if (dt >= 0.4 && currentTotalBytes >= sampleBytes) {
+      const instantBps = (currentTotalBytes - sampleBytes) / dt;
+      ewmaSpeedBps = ewmaSpeedBps > 0 ? ewmaSpeedBps * 0.6 + instantBps * 0.4 : instantBps;
+      sampleAt = now;
+      sampleBytes = currentTotalBytes;
+    }
+
+    const totalElapsed = Math.max(0.25, (now - startedAt) / 1000);
+    const avgBps = Math.max(0, currentTotalBytes - baseOffset) / totalElapsed;
+    const speedBps = ewmaSpeedBps > 0 ? ewmaSpeedBps : avgBps;
     const remaining = Math.max(0, opts.file.size - currentTotalBytes);
     const eta = speedBps > 0 ? remaining / speedBps : null;
-    opts.onProgress(currentTotalBytes, speedBps, eta);
+    opts.onProgress(currentTotalBytes, speedBps, eta, useDirect ? 'direct' : 'relay');
   };
 
   while (offset < opts.file.size) {
     if (opts.signal?.aborted) throw new Error('Upload cancelled');
-    const stepSize = useDirect ? (opts.directChunkSize || 32 * 1024 * 1024) : (opts.proxyChunkSize || 32 * 1024 * 1024);
+    const adaptiveDirectStep = ewmaSpeedBps >= 5 * 1024 * 1024
+      ? 256 * 1024 * 1024
+      : (opts.directChunkSize || 128 * 1024 * 1024);
+    const stepSize = useDirect ? adaptiveDirectStep : (opts.proxyChunkSize || 64 * 1024 * 1024);
     const end = Math.min(offset + stepSize, opts.file.size);
     const blob = opts.file.slice(offset, end);
     const contentRange = `bytes ${offset}-${end - 1}/${opts.file.size}`;
@@ -52,6 +73,7 @@ async function uploadResumableFile(opts: {
           opts.signal,
           loadedInChunk => report(Math.min(opts.file.size, offset + loadedInChunk))
         );
+        chunkRetries = 0;
         if (res.status >= 200 && res.status < 300) {
           directFileId = res.fileId;
           completedViaDirect = true;
@@ -59,10 +81,33 @@ async function uploadResumableFile(opts: {
         } else {
           offset = res.nextOffset ?? end;
         }
-        report(offset);
+        report(offset, true);
         continue;
       } catch (err) {
-        if (err instanceof Error && err.message === 'DIRECT_CORS_OR_NETWORK' && offset === 0) {
+        if (opts.signal?.aborted || (err instanceof Error && err.message === 'Upload cancelled')) {
+          throw err;
+        }
+        if (err instanceof Error && err.message === 'DIRECT_CORS_OR_NETWORK') {
+          if (chunkRetries < 2) {
+            chunkRetries += 1;
+            try {
+              const probed = await probeDriveUploadOffset(opts.directUploadUrl, opts.file.size, opts.signal);
+              if (probed.status >= 200 && probed.status < 300) {
+                directFileId = probed.fileId;
+                completedViaDirect = true;
+                offset = opts.file.size;
+                report(offset, true);
+                break;
+              }
+              if (typeof probed.nextOffset === 'number' && probed.nextOffset >= offset) {
+                offset = probed.nextOffset;
+              }
+              await new Promise(r => setTimeout(r, 250 * chunkRetries));
+              continue;
+            } catch {}
+          }
+          // Fall back cleanly to server relay without losing progress
+          chunkRetries = 0;
           useDirect = false;
           continue;
         }
@@ -70,17 +115,30 @@ async function uploadResumableFile(opts: {
       }
     }
 
-    const res = await apiUploadChunk<{ uploadedBytes?: number; googleDriveFileId?: string }>(
-      opts.proxyPath,
-      blob,
-      contentRange,
-      opts.signal,
-      opts.proxyHeaders,
-      loadedInChunk => report(Math.min(opts.file.size, offset + loadedInChunk))
-    );
-    if (res.googleDriveFileId) directFileId = res.googleDriveFileId;
-    offset = res.uploadedBytes ?? end;
-    report(offset);
+    try {
+      const res = await apiUploadChunk<{ uploadedBytes?: number; googleDriveFileId?: string }>(
+        opts.proxyPath,
+        blob,
+        contentRange,
+        opts.signal,
+        opts.proxyHeaders,
+        loadedInChunk => report(Math.min(opts.file.size, offset + loadedInChunk))
+      );
+      chunkRetries = 0;
+      if (res.googleDriveFileId) directFileId = res.googleDriveFileId;
+      offset = res.uploadedBytes ?? end;
+      report(offset, true);
+    } catch (err) {
+      if (opts.signal?.aborted || (err instanceof Error && err.message === 'Upload cancelled')) {
+        throw err;
+      }
+      if (chunkRetries < 2) {
+        chunkRetries += 1;
+        await new Promise(r => setTimeout(r, 300 * chunkRetries));
+        continue;
+      }
+      throw err;
+    }
   }
 
   return { fileId: directFileId, completedViaDirect };
@@ -154,6 +212,34 @@ function fmtEta(seconds: number | null) {
   return `${m}m ${s}s`;
 }
 
+function fmtDuration(seconds: number | null | undefined) {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.round(seconds % 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+type DriveBrowseItem = {
+  id: string;
+  name: string;
+  mimeType: string;
+  isFolder: boolean;
+  sizeBytes: number;
+  durationSeconds: number | null;
+  modifiedTime: string | null;
+  webViewLink: string | null;
+};
+
+type DriveBrowseResponse = {
+  rootFolderId: string | null;
+  folder: { id: string; name: string; parentId: string | null };
+  items: DriveBrowseItem[];
+  nextPageToken: string | null;
+};
+
 export function GoogleDriveStorageDashboard() {
   const client = useQueryClient();
   const statusQ = useQuery({
@@ -201,6 +287,12 @@ export function GoogleDriveStorageDashboard() {
                 window.location.href = res.url;
               }}>
                 <RotateCcw size={15} /> Reconnect
+              </Action>
+              <Action className="secondary" run={async () => {
+                const res = await api<{ url: string }>('/storage/reconnect?fullDrive=1', 'POST');
+                window.location.href = res.url;
+              }}>
+                <FolderOpen size={15} /> Grant Drive Read Access
               </Action>
               <Action className="secondary" run={async () => {
                 if (!window.confirm('Disconnect Google Drive? Existing video metadata stays in PostgreSQL, but streaming and uploads will pause until reconnected.')) return;
@@ -304,14 +396,24 @@ type UploadQueueItem = {
   title: string;
   description: string;
   lessonId: string;
+  replaceVideoId?: string;
   videoId?: string;
   uploadedBytes: number;
   totalBytes: number;
   speedBps: number;
   etaSeconds: number | null;
+  transport?: 'direct' | 'relay';
   status: 'queued' | 'uploading' | 'completed' | 'failed' | 'cancelled';
   error?: string;
 };
+
+const MAX_CONCURRENT_FILE_UPLOADS = 2;
+
+function fmtMbps(bytesPerSec: number) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 Mbps';
+  const mbps = (bytesPerSec * 8) / 1_000_000;
+  return `${mbps >= 10 ? mbps.toFixed(1) : mbps.toFixed(2)} Mbps`;
+}
 
 export function GoogleDriveVideoUploader({
   courseId,
@@ -324,13 +426,23 @@ export function GoogleDriveVideoUploader({
   selectedLessonId: string;
   onDone: () => Promise<unknown>;
 }) {
+  const [mode, setMode] = useState<'upload' | 'drive'>('upload');
   const [drag, setDrag] = useState(false);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [lessonId, setLessonId] = useState(selectedLessonId || lessons[0]?.id || '');
   const [replaceVideoId, setReplaceVideoId] = useState('');
   const [queue, setQueue] = useState<UploadQueueItem[]>([]);
+  const [driveFolderId, setDriveFolderId] = useState('root');
+  const [driveSearchInput, setDriveSearchInput] = useState('');
+  const [driveSearch, setDriveSearch] = useState('');
+  const [driveUrlOrId, setDriveUrlOrId] = useState('');
+  const [linkingId, setLinkingId] = useState<string | null>(null);
+  const [driveNotice, setDriveNotice] = useState('');
+  const [driveError, setDriveError] = useState('');
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const activeUploadsRef = useRef(0);
+  const pendingUploadsRef = useRef<UploadQueueItem[]>([]);
 
   useEffect(() => {
     if (selectedLessonId) setLessonId(selectedLessonId);
@@ -341,8 +453,62 @@ export function GoogleDriveVideoUploader({
     queryFn: () => api<DriveVideoAsset[]>(`/videos/course/${courseId}`)
   });
 
+  const driveBrowseQ = useQuery({
+    queryKey: ['google-drive-browse', courseId, driveFolderId, driveSearch],
+    enabled: mode === 'drive',
+    queryFn: () => {
+      const qs = new URLSearchParams({ folderId: driveFolderId, courseId });
+      if (driveSearch.trim()) qs.set('q', driveSearch.trim());
+      return api<DriveBrowseResponse>(`/videos/drive/browse?${qs.toString()}`);
+    }
+  });
+
+  async function attachDriveFile(fileIdOrUrl: string, suggestedTitle?: string, suggestedDuration?: number | null, trackingId?: string) {
+    if (!lessonId) {
+      setDriveError('Select a target lesson first.');
+      return;
+    }
+    setDriveError('');
+    setDriveNotice('');
+    setLinkingId(trackingId || fileIdOrUrl);
+    try {
+      const lessonTitle = lessons.find(l => l.id === lessonId)?.title || 'Lesson video';
+      await api('/videos/link-drive', 'POST', {
+        courseId,
+        lessonId,
+        fileIdOrUrl: fileIdOrUrl.trim(),
+        title: title.trim() || suggestedTitle || lessonTitle,
+        description: description.trim() || undefined,
+        duration: suggestedDuration && suggestedDuration > 0 ? suggestedDuration : undefined,
+        replaceVideoId: replaceVideoId || undefined,
+        publishImmediately: true
+      });
+      setTitle('');
+      setDescription('');
+      setReplaceVideoId('');
+      setDriveUrlOrId('');
+      setDriveNotice('Added video from Google Drive location to the selected lesson.');
+      await Promise.all([videosQ.refetch(), onDone()]);
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Unable to link video from Google Drive.');
+    } finally {
+      setLinkingId(null);
+    }
+  }
+
   function updateItem(localId: string, patch: Partial<UploadQueueItem>) {
     setQueue(prev => prev.map(item => (item.localId === localId ? { ...item, ...patch } : item)));
+  }
+
+  function pumpQueue() {
+    while (activeUploadsRef.current < MAX_CONCURRENT_FILE_UPLOADS && pendingUploadsRef.current.length > 0) {
+      const next = pendingUploadsRef.current.shift()!;
+      activeUploadsRef.current += 1;
+      void runUpload(next, false).finally(() => {
+        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+        pumpQueue();
+      });
+    }
   }
 
   async function runUpload(item: UploadQueueItem, resumeExisting = false) {
@@ -353,16 +519,20 @@ export function GoogleDriveVideoUploader({
     try {
       let videoId = item.videoId;
       let offset = 0;
-      let proxyChunkSize = 32 * 1024 * 1024;
+      let proxyChunkSize = 64 * 1024 * 1024;
       let directUploadUrl: string | undefined;
       let directChunkSize: number | undefined;
       const mimeType = item.file.type || 'video/mp4';
+      const durationPromise = resumeExisting ? Promise.resolve(undefined) : probeVideoDurationSeconds(item.file);
 
       if (resumeExisting && videoId) {
         const st = await api<{ uploadedBytes: number }>(`/videos/upload/${videoId}/status`);
         offset = st.uploadedBytes || 0;
       } else {
-        const detectedDuration = await probeVideoDurationSeconds(item.file);
+        const fastDuration = await Promise.race([
+          durationPromise,
+          new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 350))
+        ]);
         const init = await api<{
           videoId: string; chunkSize: number; directUploadUrl?: string; directChunkSize?: number;
         }>('/videos/upload/init', 'POST', {
@@ -373,14 +543,14 @@ export function GoogleDriveVideoUploader({
           fileName: item.file.name,
           fileSize: item.file.size,
           mimeType,
-          duration: detectedDuration,
-          replaceVideoId: replaceVideoId || undefined
+          duration: fastDuration,
+          replaceVideoId: item.replaceVideoId || undefined
         });
         videoId = init.videoId;
         proxyChunkSize = init.chunkSize || proxyChunkSize;
         directUploadUrl = init.directUploadUrl;
         directChunkSize = init.directChunkSize;
-        updateItem(item.localId, { videoId });
+        updateItem(item.localId, { videoId, transport: directUploadUrl ? 'direct' : 'relay' });
       }
 
       const result = await uploadResumableFile({
@@ -392,12 +562,19 @@ export function GoogleDriveVideoUploader({
         proxyPath: `/videos/upload/${videoId}/chunk`,
         proxyChunkSize,
         signal: ac.signal,
-        onProgress: (uploadedBytes, speedBps, etaSeconds) => {
-          updateItem(item.localId, { uploadedBytes, speedBps, etaSeconds });
+        onProgress: (uploadedBytes, speedBps, etaSeconds, transport) => {
+          updateItem(item.localId, { uploadedBytes, speedBps, etaSeconds, transport });
         }
       });
 
-      await api(`/videos/upload/${videoId}/complete`, 'POST', result.fileId ? { googleDriveFileId: result.fileId } : {});
+      const resolvedDuration = await Promise.race([
+        durationPromise,
+        new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 150))
+      ]);
+      await api(`/videos/upload/${videoId}/complete`, 'POST', {
+        ...(result.fileId ? { googleDriveFileId: result.fileId } : {}),
+        ...(resolvedDuration ? { duration: resolvedDuration } : {})
+      });
       updateItem(item.localId, { status: 'completed', uploadedBytes: item.file.size, etaSeconds: 0 });
       await Promise.all([videosQ.refetch(), onDone()]);
     } catch (err) {
@@ -415,12 +592,13 @@ export function GoogleDriveVideoUploader({
   function enqueueFiles(files: FileList | null) {
     if (!files?.length || !lessonId) return;
     const lessonTitle = lessons.find(l => l.id === lessonId)?.title || 'Lesson video';
-    const items: UploadQueueItem[] = Array.from(files).map(file => ({
+    const items: UploadQueueItem[] = Array.from(files).map((file, idx) => ({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       file,
       title: title.trim() || lessonTitle,
       description: description.trim(),
       lessonId,
+      replaceVideoId: idx === 0 ? replaceVideoId || undefined : undefined,
       uploadedBytes: 0,
       totalBytes: file.size,
       speedBps: 0,
@@ -431,17 +609,32 @@ export function GoogleDriveVideoUploader({
     setTitle('');
     setDescription('');
     setReplaceVideoId('');
-    for (const item of items) {
-      void runUpload(item, false);
-    }
+    pendingUploadsRef.current.push(...items);
+    pumpQueue();
   }
 
   return (
     <div className="panel stack" style={{ marginTop: 12 }}>
-      <div className="panel-head" style={{ marginBottom: 0 }}>
+      <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h4><HardDrive size={16} /> Google Drive Resumable Video Upload</h4>
-          <small className="muted">Upload one or more course videos (MP4, WebM, MOV, MKV · up to 6 GB each) directly to Google Drive with automatic folder organization.</small>
+          <h4><HardDrive size={16} /> Google Drive Course Video</h4>
+          <small className="muted">Upload a new video (up to 6 GB) or attach an existing video directly from a Google Drive folder or file link.</small>
+        </div>
+        <div className="inline" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={mode === 'upload' ? '' : 'secondary'}
+            onClick={() => setMode('upload')}
+          >
+            <Upload size={14} /> Upload File
+          </button>
+          <button
+            type="button"
+            className={mode === 'drive' ? '' : 'secondary'}
+            onClick={() => setMode('drive')}
+          >
+            <FolderOpen size={14} /> Add from Drive Location
+          </button>
         </div>
       </div>
 
@@ -470,26 +663,156 @@ export function GoogleDriveVideoUploader({
         <input value={description} onChange={e => setDescription(e.target.value)} placeholder="Topic notes or lecture overview" />
       </label>
 
-      <div
-        className={'upload-zone' + (drag ? ' dragging' : '')}
-        onDragOver={e => { e.preventDefault(); setDrag(true); }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={e => { e.preventDefault(); setDrag(false); enqueueFiles(e.dataTransfer.files); }}
-      >
-        <Upload size={19} />
-        <label>
-          Drag &amp; drop or select one or multiple video files
-          <input
-            type="file"
-            multiple
-            accept="video/mp4,video/webm,video/quicktime,video/x-matroska"
-            onChange={e => {
-              enqueueFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-        </label>
-      </div>
+      {mode === 'upload' ? (
+        <div
+          className={'upload-zone' + (drag ? ' dragging' : '')}
+          onDragOver={e => { e.preventDefault(); setDrag(true); }}
+          onDragLeave={() => setDrag(false)}
+          onDrop={e => { e.preventDefault(); setDrag(false); enqueueFiles(e.dataTransfer.files); }}
+        >
+          <Upload size={19} />
+          <label>
+            Drag &amp; drop or select one or multiple video files
+            <input
+              type="file"
+              multiple
+              accept="video/mp4,video/webm,video/quicktime,video/x-matroska"
+              onChange={e => {
+                enqueueFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        </div>
+      ) : (
+        <div className="inset stack" style={{ gap: 10 }}>
+          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <button
+                type="button"
+                className={driveFolderId === 'root' ? '' : 'secondary'}
+                onClick={() => { setDriveFolderId('root'); setDriveNotice(''); setDriveError(''); }}
+              >
+                <HardDrive size={14} /> My Drive
+              </button>
+              <button
+                type="button"
+                className={driveFolderId === 'nexus' ? '' : 'secondary'}
+                onClick={() => { setDriveFolderId('nexus'); setDriveNotice(''); setDriveError(''); }}
+              >
+                <Folder size={14} /> NEXUS-LMS
+              </button>
+              <button
+                type="button"
+                className={driveFolderId === 'all' ? '' : 'secondary'}
+                onClick={() => { setDriveFolderId('all'); setDriveNotice(''); setDriveError(''); }}
+              >
+                <Film size={14} /> All Drive Videos
+              </button>
+              {driveBrowseQ.data?.folder.parentId && driveFolderId !== 'root' && driveFolderId !== 'all' && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setDriveFolderId(driveBrowseQ.data!.folder.parentId || 'root')}
+                >
+                  <ArrowUp size={14} /> Up
+                </button>
+              )}
+            </div>
+            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <input
+                value={driveSearchInput}
+                onChange={e => setDriveSearchInput(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setDriveSearch(driveSearchInput.trim());
+                  }
+                }}
+                placeholder="Search Drive filename..."
+                style={{ minWidth: 190 }}
+              />
+              <button type="button" className="secondary" onClick={() => setDriveSearch(driveSearchInput.trim())}>
+                <Search size={14} /> Search
+              </button>
+              <button type="button" className="secondary" onClick={() => void driveBrowseQ.refetch()}>
+                <RefreshCw size={14} /> Refresh
+              </button>
+            </div>
+          </div>
+
+          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <small className="muted">
+              Location: <strong>{driveBrowseQ.data?.folder.name || (driveFolderId === 'all' ? 'All Accessible Drive Videos' : 'My Drive')}</strong>
+            </small>
+            <small className="muted">Need folders outside NEXUS-LMS? Use Storage Settings -&gt; Grant Drive Read Access.</small>
+          </div>
+
+          <div className="inline" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <input
+              value={driveUrlOrId}
+              onChange={e => setDriveUrlOrId(e.target.value)}
+              placeholder="Or paste Google Drive file link / ID (e.g. https://drive.google.com/file/d/...)"
+              style={{ flex: 1, minWidth: 240 }}
+            />
+            <button
+              type="button"
+              disabled={!driveUrlOrId.trim() || linkingId !== null}
+              onClick={() => void attachDriveFile(driveUrlOrId, undefined, undefined, 'manual-url')}
+            >
+              <Link2 size={14} /> {linkingId === 'manual-url' ? 'Linking...' : 'Attach Drive Link'}
+            </button>
+          </div>
+
+          {driveNotice && <div className="notice">{driveNotice}</div>}
+          {driveError && <ErrorMessage error={driveError} />}
+          {driveBrowseQ.isLoading && <Loading />}
+          {driveBrowseQ.isError && <ErrorMessage error={driveBrowseQ.error} />}
+
+          {!driveBrowseQ.isLoading && !driveBrowseQ.isError && (
+            <div className="stack" style={{ gap: 6, maxHeight: 320, overflowY: 'auto' }}>
+              {(driveBrowseQ.data?.items.length ?? 0) === 0 ? (
+                <div className="muted" style={{ padding: '8px 4px', fontSize: '.9rem' }}>
+                  No matching folders or video files found in this Drive location. Try switching to All Drive Videos, pasting a Drive file URL above, or granting Drive Read Access in Storage Settings.
+                </div>
+              ) : (
+                driveBrowseQ.data!.items.map(item => (
+                  <div key={item.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <div className="inline" style={{ gap: 8, minWidth: 0 }}>
+                      {item.isFolder ? <Folder size={16} /> : <Film size={16} />}
+                      <div>
+                        <strong>{item.name}</strong>
+                        <small className="muted" style={{ display: 'block' }}>
+                          {item.isFolder
+                            ? 'Google Drive Folder'
+                            : `${fmtBytes(item.sizeBytes)}${fmtDuration(item.durationSeconds) ? ` · ${fmtDuration(item.durationSeconds)}` : ''} · ${item.mimeType}`}
+                        </small>
+                      </div>
+                    </div>
+                    {item.isFolder ? (
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => { setDriveFolderId(item.id); setDriveSearch(''); setDriveSearchInput(''); }}
+                      >
+                        <FolderOpen size={14} /> Open Folder
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={linkingId !== null}
+                        onClick={() => void attachDriveFile(item.id, item.name.replace(/\.[a-z0-9]{2,5}$/i, ''), item.durationSeconds, item.id)}
+                      >
+                        <Link2 size={14} /> {linkingId === item.id ? 'Adding...' : 'Add to Lesson'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {queue.length > 0 && (
         <div className="stack" style={{ gap: 8 }}>
@@ -505,7 +828,9 @@ export function GoogleDriveVideoUploader({
                 <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
                   <small className="muted">
                     {pct}% · {fmtBytes(item.uploadedBytes)} / {fmtBytes(item.totalBytes)}
-                    {item.status === 'uploading' && item.speedBps > 0 ? ` · ${fmtBytes(item.speedBps)}/s · ETA ${fmtEta(item.etaSeconds)}` : ''}
+                    {item.status === 'uploading' && item.speedBps > 0
+                      ? ` · ${fmtMbps(item.speedBps)} (${fmtBytes(item.speedBps)}/s)${item.transport === 'direct' ? ' · Direct Drive' : ' · Server Relay'} · ETA ${fmtEta(item.etaSeconds)}`
+                      : ''}
                   </small>
                   <div className="inline">
                     {item.status === 'uploading' && (
@@ -548,7 +873,7 @@ export function GoogleDriveVideoUploader({
                   </Action>
                 )}
                 <Action className="secondary" run={async () => {
-                  if (!window.confirm(`Delete "${v.title}" from Google Drive?`)) return;
+                  if (!window.confirm(`Remove "${v.title}" from this course? (Uploaded copies are deleted from Drive; linked Drive files remain untouched in Google Drive.)`)) return;
                   await api(`/videos/${v.id}`, 'DELETE');
                   await videosQ.refetch();
                 }}>
@@ -708,7 +1033,7 @@ export function GoogleDriveDocumentUploader({
 }) {
   const [lessonId, setLessonId] = useState(selectedLessonId || lessons[0]?.id || '');
   const [docTitle, setDocTitle] = useState('');
-  const [busyPct, setBusyPct] = useState<number | null>(null);
+  const [docStats, setDocStats] = useState<{ pct: number; speedBps: number; transport: 'direct' | 'relay' } | null>(null);
   const [error, setError] = useState('');
   const pickerRef = useRef<HTMLInputElement | null>(null);
 
@@ -728,7 +1053,7 @@ export function GoogleDriveDocumentUploader({
       return;
     }
     setError('');
-    setBusyPct(0);
+    setDocStats({ pct: 0, speedBps: 0, transport: 'direct' });
     try {
       const fallbackTitle = lessons.find(l => l.id === lessonId)?.title
         ? `${lessons.find(l => l.id === lessonId)!.title} Notes`
@@ -752,7 +1077,13 @@ export function GoogleDriveDocumentUploader({
         proxyPath: `/documents/upload/${init.documentId}/chunk`,
         proxyChunkSize: init.chunkSize,
         proxyHeaders: { 'x-upload-token': init.uploadToken },
-        onProgress: uploaded => setBusyPct(Math.min(100, Math.round((uploaded / file.size) * 100)))
+        onProgress: (uploaded, speedBps, _eta, transport) => {
+          setDocStats({
+            pct: Math.min(100, Math.round((uploaded / file.size) * 100)),
+            speedBps,
+            transport
+          });
+        }
       });
       if (result.completedViaDirect && result.fileId) {
         await api(`/documents/upload/${init.documentId}/complete`, 'POST', {
@@ -765,7 +1096,7 @@ export function GoogleDriveDocumentUploader({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PDF upload failed');
     } finally {
-      setBusyPct(null);
+      setDocStats(null);
     }
   }
 
@@ -808,14 +1139,19 @@ export function GoogleDriveDocumentUploader({
         <button
           type="button"
           className="primary"
-          disabled={busyPct !== null}
+          disabled={docStats !== null}
           onClick={() => pickerRef.current?.click()}
         >
-          <Upload size={15} /> {busyPct !== null ? `Uploading PDF (${busyPct}%)…` : 'Upload PDF Notes'}
+          <Upload size={15} /> {docStats !== null ? `Uploading PDF (${docStats.pct}%)…` : 'Upload PDF Notes'}
         </button>
+        {docStats && docStats.speedBps > 0 && (
+          <small className="muted">
+            {fmtMbps(docStats.speedBps)} ({fmtBytes(docStats.speedBps)}/s) · {docStats.transport === 'direct' ? 'Direct Drive' : 'Server Relay'}
+          </small>
+        )}
       </div>
 
-      {busyPct !== null && <progress value={busyPct} max={100} />}
+      {docStats !== null && <progress value={docStats.pct} max={100} />}
       {error && <small style={{ color: '#dc2626' }}>{error}</small>}
 
       {(docsQ.data?.length ?? 0) > 0 && (

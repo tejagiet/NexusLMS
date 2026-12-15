@@ -317,6 +317,45 @@ export async function directPutDriveChunk(
     xhr.send(chunk);
   });
 }
+
+export async function probeDriveUploadOffset(
+  uploadUrl: string,
+  totalBytes: number,
+  signal?: AbortSignal
+): Promise<{ status: number; nextOffset?: number; fileId?: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl);
+    xhr.setRequestHeader('Content-Range', `bytes */${totalBytes}`);
+    if (signal) {
+      if (signal.aborted) {
+        reject(new Error('Upload cancelled'));
+        return;
+      }
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+    xhr.onload = () => {
+      if (xhr.status === 308) {
+        const range = xhr.getResponseHeader('Range');
+        const m = range?.match(/bytes=\d+-(\d+)/i);
+        resolve({ status: 308, nextOffset: m ? Number(m[1]) + 1 : 0 });
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let fileId: string | undefined;
+        try {
+          fileId = (JSON.parse(xhr.responseText || '{}') as { id?: string }).id;
+        } catch {}
+        resolve({ status: xhr.status, nextOffset: totalBytes, fileId });
+        return;
+      }
+      reject(new Error(`Probe failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('DIRECT_CORS_OR_NETWORK'));
+    xhr.onabort = () => reject(new Error('Upload cancelled'));
+    xhr.send();
+  });
+}
 export function restore() {
   if (!refresh) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
