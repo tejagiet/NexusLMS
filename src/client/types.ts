@@ -22,6 +22,7 @@ export type Course = {
   subjectMappings?: { subject: CourseSubjectRef }[];
   targets?: CourseTargetRef[];
   owner: { name: string };
+  sortOrder?: number | null;
   _count: { lessons: number };
   enrollments: { id: string }[];
 };

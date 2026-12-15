@@ -1,9 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BookOpen,
   CalendarDays,
+  Check,
   CheckCircle2,
   Code2,
   FileText,
@@ -13,12 +16,15 @@ import {
   LayoutGrid,
   List,
   Lock,
+  Pencil,
   Play,
   Plus,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
   Subtitles,
+  Trash2,
   Upload,
   Users
 } from 'lucide-react';
@@ -76,7 +82,15 @@ function scopeSummary(course: Pick<Course, 'collegeWide' | 'targets' | 'audience
   return 'Department scope';
 }
 
-export function CourseCard({ course, student }: { course: Course; student: boolean }) {
+export function CourseCard({
+  course,
+  student,
+  onMove
+}: {
+  course: Course;
+  student: boolean;
+  onMove?: { canUp: boolean; canDown: boolean; move: (dir: 'up' | 'down') => Promise<void> };
+}) {
   const client = useQueryClient();
   const enrolled = course.enrollments.length > 0;
   const scopeLabel = scopeSummary(course);
@@ -118,24 +132,73 @@ export function CourseCard({ course, student }: { course: Course; student: boole
             <Layers3 size={14} /> {course._count.lessons} {course._count.lessons === 1 ? 'lesson' : 'lessons'}
           </span>
         </div>
-        <div className="course-foot">
-          {student && !enrolled ? (
-            course.category === 'MANDATORY' && !course.collegeWide ? (
-              <span className="muted" style={{ fontSize: '.82rem' }}>Enrollment assigned by faculty</span>
-            ) : (
+        <div className="course-foot" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          {!student && course.status === 'DELETED' ? (
+            <div className="inline" style={{ width: '100%', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
               <Action
                 run={async () => {
-                  await api('/courses/' + course.id + '/enroll', 'POST', {});
+                  await api('/courses/' + course.id + '/lifecycle', 'POST', { action: 'restore' });
                   await client.invalidateQueries({ queryKey: ['courses'] });
                 }}
               >
-                Enroll
+                <RotateCcw size={14} /> Restore
               </Action>
-            )
+              <Action
+                className="secondary"
+                run={async () => {
+                  if (!window.confirm(`Permanently delete "${course.title}"? This removes all lessons, media records, enrollments, and submissions forever.`)) {
+                    return;
+                  }
+                  await api('/courses/' + course.id + '/lifecycle', 'POST', { action: 'permanent_delete' });
+                  await client.invalidateQueries({ queryKey: ['courses'] });
+                }}
+              >
+                <Trash2 size={14} /> Delete permanently
+              </Action>
+            </div>
           ) : (
-            <Link className="text-link" to={'/courses/' + course.id}>
-              {student ? 'Open course' : 'Manage course'} <ArrowRight size={15} />
-            </Link>
+            <>
+              {student && !enrolled ? (
+                course.category === 'MANDATORY' && !course.collegeWide ? (
+                  <span className="muted" style={{ fontSize: '.82rem' }}>Enrollment assigned by faculty</span>
+                ) : (
+                  <Action
+                    run={async () => {
+                      await api('/courses/' + course.id + '/enroll', 'POST', {});
+                      await client.invalidateQueries({ queryKey: ['courses'] });
+                    }}
+                  >
+                    Enroll
+                  </Action>
+                )
+              ) : (
+                <Link className="text-link" to={'/courses/' + course.id}>
+                  {student ? 'Open course' : 'Manage course'} <ArrowRight size={15} />
+                </Link>
+              )}
+              {!student && onMove && (
+                <div className="inline" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={!onMove.canUp}
+                    title="Move course up"
+                    onClick={() => void onMove.move('up')}
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={!onMove.canDown}
+                    title="Move course down"
+                    onClick={() => void onMove.move('down')}
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -144,6 +207,7 @@ export function CourseCard({ course, student }: { course: Course; student: boole
 }
 
 export function Catalog({ student, mine = false }: { student: boolean; mine?: boolean }) {
+  const client = useQueryClient();
   const [status, setStatus] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
@@ -197,6 +261,16 @@ export function Catalog({ student, mine = false }: { student: boolean; mine?: bo
   const draftTotal = counts.data?.DRAFT ?? 0;
   const lessonsInView = rows?.reduce((sum, c) => sum + c._count.lessons, 0) ?? 0;
   const hasFilters = Boolean(search || category || semester || status);
+  const canReorderCatalog = !student && !mine && !search && !category && !semester;
+
+  async function moveCourse(courseId: string, direction: 'up' | 'down') {
+    await api('/courses/reorder', 'POST', {
+      courseId,
+      direction,
+      ...(status ? { statusFilter: status } : {})
+    });
+    await client.invalidateQueries({ queryKey: ['courses'] });
+  }
 
   return (
     <>
@@ -339,7 +413,7 @@ export function Catalog({ student, mine = false }: { student: boolean; mine?: bo
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map(course => (
+                  {rows.map((course, idx) => (
                     <tr key={course.id}>
                       <td><span className="pin-badge">{course.subjectCode}</span></td>
                       <td>
@@ -355,9 +429,60 @@ export function Catalog({ student, mine = false }: { student: boolean; mine?: bo
                       <td>{course._count.lessons}</td>
                       <td><span className={statusClass(course.status)}>{label(course.status)}</span></td>
                       <td>
-                        <Link className="secondary" to={'/courses/' + course.id}>
-                          Manage <ArrowRight size={14} />
-                        </Link>
+                        <div className="inline" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          {course.status === 'DELETED' ? (
+                            <>
+                              <Action
+                                run={async () => {
+                                  await api('/courses/' + course.id + '/lifecycle', 'POST', { action: 'restore' });
+                                  await client.invalidateQueries({ queryKey: ['courses'] });
+                                }}
+                              >
+                                <RotateCcw size={14} /> Restore
+                              </Action>
+                              <Action
+                                className="secondary"
+                                run={async () => {
+                                  if (!window.confirm(`Permanently delete "${course.title}"? This removes all lessons, media records, enrollments, and submissions forever.`)) {
+                                    return;
+                                  }
+                                  await api('/courses/' + course.id + '/lifecycle', 'POST', { action: 'permanent_delete' });
+                                  await client.invalidateQueries({ queryKey: ['courses'] });
+                                }}
+                              >
+                                <Trash2 size={14} /> Delete permanently
+                              </Action>
+                            </>
+                          ) : (
+                            <>
+                              {canReorderCatalog && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="secondary"
+                                    disabled={idx === 0}
+                                    title="Move course up"
+                                    onClick={() => void moveCourse(course.id, 'up')}
+                                  >
+                                    <ArrowUp size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="secondary"
+                                    disabled={idx === rows.length - 1}
+                                    title="Move course down"
+                                    onClick={() => void moveCourse(course.id, 'down')}
+                                  >
+                                    <ArrowDown size={13} />
+                                  </button>
+                                </>
+                              )}
+                              <Link className="secondary" to={'/courses/' + course.id}>
+                                Manage <ArrowRight size={14} />
+                              </Link>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -367,8 +492,17 @@ export function Catalog({ student, mine = false }: { student: boolean; mine?: bo
           </section>
         ) : (
           <div className="course-grid">
-            {rows.map(course => (
-              <CourseCard key={course.id} course={course} student={student} />
+            {rows.map((course, idx) => (
+              <CourseCard
+                key={course.id}
+                course={course}
+                student={student}
+                onMove={canReorderCatalog ? {
+                  canUp: idx > 0,
+                  canDown: idx < rows.length - 1,
+                  move: dir => moveCourse(course.id, dir)
+                } : undefined}
+              />
             ))}
           </div>
         )
@@ -1004,6 +1138,7 @@ const WORKFLOW_STEPS = [
 
 export function CoursePage({ student, role }: { student: boolean; role: string }) {
   const { id } = useParams();
+  const navigate = useNavigate();
   const client = useQueryClient();
   const refresh = () => Promise.all([client.invalidateQueries({ queryKey: ['courses'] }), client.invalidateQueries({ queryKey: ['course', id] })]);
   const query = useQuery({ queryKey: ['course', id], queryFn: () => api<CourseDetail>('/courses/' + id) });
@@ -1029,6 +1164,9 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
   const [dailyLessonIds, setDailyLessonIds] = useState<string[]>([]);
   const [allocMsg, setAllocMsg] = useState('');
   const [pdfPreview, setPdfPreview] = useState<{ title: string; url: string } | null>(null);
+  const [editingUnit, setEditingUnit] = useState<string | null>(null);
+  const [unitDraft, setUnitDraft] = useState('');
+  const [editNotice, setEditNotice] = useState('');
 
   const course = query.data;
   if (!course) return query.isPending ? <Loading /> : <ErrorMessage error={query.error} />;
@@ -1148,7 +1286,53 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
         )}
       </section>
 
-      <div className="player-layout">
+      {!student && course.status === 'DELETED' ? (
+        <section className="panel stack" style={{ borderColor: 'rgba(180, 35, 24, 0.35)' }}>
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <div>
+              <h3>Course deleted</h3>
+              <small className="muted">
+                &ldquo;{course.title}&rdquo; has been moved to Deleted. Choose whether to restore it or permanently delete it.
+              </small>
+            </div>
+            <span className="status-pill status-deleted">Deleted</span>
+          </div>
+          {isReviewer ? (
+            <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <Action
+                run={async () => {
+                  await api(root + '/lifecycle', 'POST', { action: 'restore' });
+                  await refresh();
+                }}
+              >
+                <RotateCcw size={15} /> Restore course
+              </Action>
+              <Action
+                className="secondary"
+                run={async () => {
+                  if (
+                    !window.confirm(
+                      `Permanently delete "${course.title}"? This will remove all lessons, media records, enrollments, assignments, and student progress forever.`
+                    )
+                  ) {
+                    return;
+                  }
+                  await api(root + '/lifecycle', 'POST', { action: 'permanent_delete' });
+                  await client.invalidateQueries({ queryKey: ['courses'] });
+                  navigate('/courses');
+                }}
+              >
+                <Trash2 size={15} /> Delete permanently
+              </Action>
+            </div>
+          ) : (
+            <p className="muted" style={{ margin: 0 }}>
+              Only an HOD, Vice Principal, Principal, or Administrator can restore or permanently delete this course.
+            </p>
+          )}
+        </section>
+      ) : (
+        <div className="player-layout">
         <div className="player-main">
           {driveVideo ? (
             <GoogleDriveVideoPlayer key={driveVideo.id} video={driveVideo} lessonTitle={lesson?.title} onProgressSaved={() => { void refresh(); void driveVideosQ.refetch(); }} />
@@ -1460,6 +1644,156 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
               {manageTab === 'curriculum' && (
                 <div className="course-studio-grid">
                   <div className="stack">
+                    {!['DELETED', 'ARCHIVED'].includes(course.status) && (
+                      <section className="panel stack">
+                        <div className="panel-head" style={{ marginBottom: 0 }}>
+                          <div>
+                            <h3>Customize Course Structure</h3>
+                            <small className="muted">Reorder units or lessons up and down, rename modules, edit fields, or remove topics.</small>
+                          </div>
+                          <span className="pill">{unitGroups.length} units · {course.lessons.length} lessons</span>
+                        </div>
+
+                        {unitGroups.length === 0 ? (
+                          <p className="muted" style={{ margin: 0 }}>Add a topic below to start structuring this course.</p>
+                        ) : (
+                          <div className="stack" style={{ gap: 10 }}>
+                            {unitGroups.map((group, uIdx) => (
+                              <div key={`${group.unit}-${uIdx}`} className="inset stack" style={{ gap: 8 }}>
+                                <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                                  {editingUnit === group.unit ? (
+                                    <div className="inline" style={{ gap: 6, flex: 1, flexWrap: 'wrap' }}>
+                                      <input
+                                        value={unitDraft}
+                                        onChange={e => setUnitDraft(e.target.value)}
+                                        placeholder="Unit / Module name"
+                                        style={{ flex: 1, minWidth: 160 }}
+                                      />
+                                      <Action run={async () => {
+                                        const next = unitDraft.trim();
+                                        if (!next || next === group.unit) { setEditingUnit(null); return; }
+                                        await api(root + '/structure', 'PATCH', { oldUnit: group.unit, newUnit: next });
+                                        setEditingUnit(null);
+                                        await refresh();
+                                      }}>
+                                        <Check size={14} /> Rename
+                                      </Action>
+                                      <button type="button" className="secondary" onClick={() => setEditingUnit(null)}>Cancel</button>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <strong>{group.unit}</strong>
+                                      <div className="inline" style={{ gap: 4 }}>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          title="Rename unit"
+                                          onClick={() => { setEditingUnit(group.unit); setUnitDraft(group.unit); }}
+                                        >
+                                          <Pencil size={13} /> Rename Unit
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={uIdx === 0}
+                                          title="Move unit up"
+                                          onClick={async () => {
+                                            await api(root + '/lessons/reorder', 'POST', { unit: group.unit, direction: 'up' });
+                                            await refresh();
+                                          }}
+                                        >
+                                          <ArrowUp size={13} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={uIdx === unitGroups.length - 1}
+                                          title="Move unit down"
+                                          onClick={async () => {
+                                            await api(root + '/lessons/reorder', 'POST', { unit: group.unit, direction: 'down' });
+                                            await refresh();
+                                          }}
+                                        >
+                                          <ArrowDown size={13} />
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+
+                                {group.items.map(({ lesson: item, number }) => {
+                                  const lIdx = course.lessons.findIndex(l => l.id === item.id);
+                                  const hasDriveVid = driveVideos.some(v => v.lessonId === item.id && v.uploadStatus === 'COMPLETED');
+                                  const pdfCount = courseDocs.filter(d => d.lessonId === item.id).length + item.media.filter(m => m.mime === 'application/pdf').length;
+                                  return (
+                                    <div
+                                      key={item.id}
+                                      className="panel inline"
+                                      style={{
+                                        padding: '8px 10px',
+                                        justifyContent: 'space-between',
+                                        flexWrap: 'wrap',
+                                        gap: 8,
+                                        borderColor: item.id === lesson?.id ? 'var(--accent)' : undefined
+                                      }}
+                                    >
+                                      <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                                        <strong>{number}. {item.title}</strong>
+                                        <small className="muted" style={{ display: 'block' }}>
+                                          {item.chapter} · {formatDuration(item.duration)}
+                                          {hasDriveVid || item.media.some(m => m.mime === 'video/mp4') ? ' · Video' : ''}
+                                          {pdfCount > 0 ? ` · ${pdfCount} PDF` : ''}
+                                        </small>
+                                      </div>
+                                      <div className="inline" style={{ gap: 4, flexWrap: 'wrap' }}>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={lIdx <= 0}
+                                          title="Move topic up"
+                                          onClick={async () => {
+                                            await api(root + '/lessons/reorder', 'POST', { lessonId: item.id, direction: 'up' });
+                                            await refresh();
+                                          }}
+                                        >
+                                          <ArrowUp size={13} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={lIdx >= course.lessons.length - 1}
+                                          title="Move topic down"
+                                          onClick={async () => {
+                                            await api(root + '/lessons/reorder', 'POST', { lessonId: item.id, direction: 'down' });
+                                            await refresh();
+                                          }}
+                                        >
+                                          <ArrowDown size={13} />
+                                        </button>
+                                        <button type="button" className="secondary" onClick={() => choose(item.id)}>
+                                          Select
+                                        </button>
+                                        <Action
+                                          className="secondary"
+                                          run={async () => {
+                                            if (!window.confirm(`Delete topic "${item.title}"? Progress entries for this topic will be removed.`)) return;
+                                            await api(root + '/lessons/' + item.id, 'DELETE');
+                                            await Promise.all([refresh(), driveVideosQ.refetch(), documentsQ.refetch()]);
+                                          }}
+                                        >
+                                          <Trash2 size={13} />
+                                        </Action>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    )}
+
                     {['DRAFT', 'PUBLISHED', 'ACTIVE'].includes(course.status) && (
                       <section className="panel">
                         <h3>Add a course topic</h3>
@@ -1479,23 +1813,25 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                             <Field name="unit" title="Unit" />
                             <Field name="chapter" title="Chapter" />
                           </div>
-                          <small className="muted">Duration updates automatically from the uploaded video’s actual length.</small>
+                          <small className="muted">Duration updates automatically from uploaded/linked videos, or edit manually below.</small>
                         </Form>
                       </section>
                     )}
 
-                    {lesson && ['DRAFT', 'PUBLISHED', 'ACTIVE'].includes(course.status) && (
+                    {lesson && !['DELETED', 'ARCHIVED'].includes(course.status) && (
                       <section className="panel">
                         <h3>Edit selected topic</h3>
                         <Form
-                          key={lesson.id}
+                          key={`${lesson.id}-${lesson.title}-${lesson.unit}-${lesson.chapter}-${lesson.duration}`}
                           text="Save topic changes"
                           reset={false}
                           submit={async form => {
+                            const durVal = Number(form.get('duration'));
                             await api(root + '/lessons/' + lesson.id, 'PATCH', {
                               title: String(form.get('title')),
                               unit: String(form.get('unit')),
-                              chapter: String(form.get('chapter'))
+                              chapter: String(form.get('chapter')),
+                              ...(Number.isFinite(durVal) && durVal >= 1 ? { duration: Math.round(durVal) } : {})
                             });
                             await refresh();
                           }}
@@ -1504,15 +1840,16 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                           <div className="form-row">
                             <Field name="unit" title="Unit" defaultValue={lesson.unit} />
                             <Field name="chapter" title="Chapter" defaultValue={lesson.chapter} />
+                            <Field name="duration" title="Duration (seconds)" type="number" defaultValue={String(lesson.duration)} />
                           </div>
-                          <small className="muted">Auto-detected duration: <strong>{formatDuration(lesson.duration)}</strong></small>
+                          <small className="muted">Current formatted length: <strong>{formatDuration(lesson.duration)}</strong></small>
                         </Form>
                       </section>
                     )}
                   </div>
 
                   <div className="stack">
-                    {lesson && ['DRAFT', 'PUBLISHED', 'ACTIVE'].includes(course.status) ? (
+                    {lesson && !['DELETED', 'ARCHIVED'].includes(course.status) ? (
                       <section className="panel stack">
                         <h3>{video ? 'Lesson media & video replacement' : 'Upload lesson media'}</h3>
                         <label>
@@ -1727,15 +2064,28 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
 
               {manageTab === 'lifecycle' && (
                 <div className="stack">
-                  {course.status === 'DRAFT' && (
-                    <section className="panel">
-                      <h3>Edit draft details</h3>
+                  {!['DELETED', 'ARCHIVED'].includes(course.status) && (
+                    <section className="panel stack">
+                      <h3>Customize course details &amp; structure rules</h3>
+                      {editNotice && <div className="notice">{editNotice}</div>}
                       <Form
-                        text="Save draft"
+                        key={`${course.id}-${course.title}-${course.semester}-${course.category}-${course.branch}`}
+                        text="Save course details"
                         reset={false}
                         submit={async form => {
-                          await api(root, 'PATCH', Object.fromEntries(form));
+                          setEditNotice('');
+                          await api(root, 'PATCH', {
+                            title: String(form.get('title') ?? ''),
+                            description: String(form.get('description') ?? ''),
+                            subjectCode: String(form.get('subjectCode') ?? ''),
+                            branch: String(form.get('branch') ?? ''),
+                            semester: String(form.get('semester') ?? ''),
+                            category: String(form.get('category') ?? 'MANDATORY'),
+                            sequentialUnlock: form.get('sequentialUnlock') === 'on',
+                            collegeWide: form.get('collegeWide') === 'on'
+                          });
                           await refresh();
+                          setEditNotice('Saved customized course structure and settings.');
                         }}
                       >
                         <Field name="title" title="Course title" defaultValue={course.title} />
@@ -1743,6 +2093,33 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
                         <div className="form-row">
                           <Field name="subjectCode" title="Subject code" defaultValue={course.subjectCode} />
                           <Field name="branch" title="Branch" defaultValue={course.branch} />
+                        </div>
+                        <div className="form-row">
+                          <label>
+                            Semester
+                            <input name="semester" list="nexus-semester-presets" defaultValue={course.semester} required />
+                            <datalist id="nexus-semester-presets">
+                              {SEMESTERS.map(sem => <option key={sem} value={sem} />)}
+                            </datalist>
+                          </label>
+                          <label>
+                            Category
+                            <select name="category" defaultValue={course.category}>
+                              <option value="MANDATORY">Mandatory</option>
+                              <option value="ELECTIVE">Elective</option>
+                              <option value="ADDITIONAL">Additional</option>
+                            </select>
+                          </label>
+                        </div>
+                        <div className="form-row">
+                          <label className="check">
+                            <input type="checkbox" name="sequentialUnlock" defaultChecked={Boolean(course.sequentialUnlock)} />
+                            Sequential lesson unlock
+                          </label>
+                          <label className="check">
+                            <input type="checkbox" name="collegeWide" defaultChecked={Boolean(course.collegeWide)} />
+                            College-wide visibility
+                          </label>
                         </div>
                       </Form>
                     </section>
@@ -1852,7 +2229,8 @@ export function CoursePage({ student, role }: { student: boolean; role: string }
           ))}
           {!course.lessons.length && <p className="muted">Lessons will appear here.</p>}
         </aside>
-      </div>
+        </div>
+      )}
       {pdfPreview && (
         <Suspense fallback={<Loading />}>
           <InAppPdfViewer title={pdfPreview.title} url={pdfPreview.url} onClose={() => setPdfPreview(null)} />

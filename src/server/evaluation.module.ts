@@ -160,10 +160,17 @@ export class EvaluationController {
 
     const placementParams: unknown[] = [sectionId];
     const studentFilter = studentViewer ? `AND ssa."student_id" = $${placementParams.push(actor.id)}` : '';
-    const secSubParams: unknown[] = [sectionId];
-    const subFilter = subjectId ? `AND ss."subject_id" = $${secSubParams.push(input(identifier, subjectId))}` : '';
 
-    const [placements, sectionSubjectsRaw, periods] = await Promise.all([
+    const [sectionMeta, placements, assignedSectionSubjects, periods] = await Promise.all([
+      this.db.queryOne<{
+        id: string; semester: string; branchId: string; semesterId: string | null; departmentId: string;
+      }>(
+        `SELECT s."id", s."semester", s."branchId", s."semester_id" AS "semesterId", b."departmentId"
+         FROM "AcademicSection" s
+         JOIN "Branch" b ON b."id" = s."branchId"
+         WHERE s."id" = $1`,
+        [sectionId]
+      ),
       this.db.queryAll<{ id: string; name: string; pin: string | null; email: string }>(
         `SELECT u."id", u."name", u."pin", u."email"
          FROM "student_section_assignments" ssa
@@ -182,8 +189,9 @@ export class EvaluationController {
                 sub."units_summary" AS "unitsSummary", sub."max_marks" AS "maxMarks", sub."evaluation_policy" AS "evaluationPolicy"
          FROM "section_subjects" ss
          JOIN "subjects" sub ON sub."id" = ss."subject_id"
-         WHERE ss."section_id" = $1 AND ss."active" = TRUE ${subFilter}`,
-        secSubParams
+         WHERE ss."section_id" = $1 AND ss."active" = TRUE
+         ORDER BY sub."code" ASC, sub."name" ASC`,
+        [sectionId]
       ),
       this.db.queryAll<{
         id: string; academicYearId: string | null; semesterId: string | null; sectionId: string | null;
@@ -198,6 +206,24 @@ export class EvaluationController {
          ORDER BY "start_date" DESC, "name" ASC`
       )
     ]);
+
+    const sectionSubjectsRaw = assignedSectionSubjects.length || !sectionMeta
+      ? assignedSectionSubjects
+      : await this.db.queryAll<{
+          subjectId: string; id: string; code: string; name: string; subjectType: string;
+          departmentId: string; branchId: string | null; semesterId: string | null; semesterLabel: string;
+          curriculumVersion: string; unitsSummary: string; maxMarks: number; evaluationPolicy: string;
+        }>(
+          `SELECT sub."id" AS "subjectId", sub."id", sub."code", sub."name", sub."subject_type" AS "subjectType",
+                  sub."department_id" AS "departmentId", sub."branch_id" AS "branchId", sub."semester_id" AS "semesterId",
+                  sub."semester_label" AS "semesterLabel", sub."curriculum_version" AS "curriculumVersion",
+                  sub."units_summary" AS "unitsSummary", sub."max_marks" AS "maxMarks", sub."evaluation_policy" AS "evaluationPolicy"
+           FROM "subjects" sub
+           WHERE sub."department_id" = $1
+             AND (sub."branch_id" IS NULL OR sub."branch_id" = $2)
+           ORDER BY (CASE WHEN sub."branch_id" = $2 THEN 0 ELSE 1 END), sub."code" ASC, sub."name" ASC`,
+          [sectionMeta.departmentId, sectionMeta.branchId]
+        );
 
     const secSubjectIds = sectionSubjectsRaw.map(ss => ss.subjectId);
     const courseMappingsRaw = secSubjectIds.length
@@ -225,8 +251,10 @@ export class EvaluationController {
       lessonsByCourseId.set(l.courseId, list);
     }
 
-    const activeSubjectId = subjectId ? input(identifier, subjectId) : sectionSubjectsRaw[0]?.subjectId;
-    const activeSubject = sectionSubjectsRaw.find(ss => ss.subjectId === activeSubjectId) ?? null;
+    const requestedSubjectId = subjectId ? input(identifier, subjectId) : undefined;
+    const activeSubject = (requestedSubjectId
+      ? sectionSubjectsRaw.find(ss => ss.subjectId === requestedSubjectId)
+      : undefined) ?? sectionSubjectsRaw[0] ?? null;
     const activeSubjectCourses = courseMappingsRaw.filter(cm => cm.subjectId === activeSubject?.id);
     const matchedCourseRow = courseId
       ? activeSubjectCourses.find(cm => cm.courseId === courseId)
@@ -760,12 +788,84 @@ export class EvaluationController {
     return submission;
   }
 
+  private async resolvePhysicalNoteSubjectId(
+    actor: ReturnType<typeof userFrom>,
+    sectionId: string,
+    requestedSubjectId?: string | null
+  ): Promise<string> {
+    if (requestedSubjectId) {
+      await this.scopeService.assertSubjectFacultyGradingAuthority(actor, sectionId, requestedSubjectId);
+      return requestedSubjectId;
+    }
+
+    const sec = await this.db.queryOne<{
+      id: string; branchId: string; semester: string; semesterId: string | null; departmentId: string;
+    }>(
+      `SELECT s."id", s."branchId", s."semester", s."semester_id" AS "semesterId", b."departmentId"
+       FROM "AcademicSection" s
+       JOIN "Branch" b ON b."id" = s."branchId"
+       WHERE s."id" = $1`,
+      [sectionId]
+    );
+    if (!sec) throw new NotFoundException('Section not found');
+
+    const canAutoAssign =
+      has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL')
+      || (has(actor, 'HOD') && actor.departmentId === sec.departmentId);
+    if (!canAutoAssign) {
+      throw new ForbiddenException('Select an assigned subject before verifying physical notes');
+    }
+
+    const existingSectionSub = await this.db.queryOne<{ subjectId: string }>(
+      `SELECT "subject_id" AS "subjectId" FROM "section_subjects" WHERE "section_id" = $1 AND "active" = TRUE LIMIT 1`,
+      [sectionId]
+    );
+    if (existingSectionSub) return existingSectionSub.subjectId;
+
+    const deptSub = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "subjects"
+       WHERE "department_id" = $1 AND ("branch_id" IS NULL OR "branch_id" = $2)
+       ORDER BY (CASE WHEN "branch_id" = $2 THEN 0 ELSE 1 END), "code" ASC
+       LIMIT 1`,
+      [sec.departmentId, sec.branchId]
+    );
+    if (deptSub) {
+      await this.db.execute(
+        `INSERT INTO "section_subjects" ("id", "section_id", "subject_id", "notebook_required", "active")
+         VALUES ($1, $2, $3, TRUE, TRUE)
+         ON CONFLICT ("section_id", "subject_id") DO NOTHING`,
+        [randomUUID(), sectionId, deptSub.id]
+      );
+      return deptSub.id;
+    }
+
+    const existingVerifySub = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "subjects" WHERE "department_id" = $1 AND "code" = 'NB-VERIFY' LIMIT 1`,
+      [sec.departmentId]
+    );
+    const subjectId = existingVerifySub?.id ?? (await this.db.queryOne<{ id: string }>(
+      `INSERT INTO "subjects" (
+         "id", "code", "name", "subject_type", "department_id", "branch_id", "semester_id", "semester_label", "max_marks"
+       ) VALUES ($1, 'NB-VERIFY', 'Physical Notebook Verification', 'THEORY'::"SubjectType", $2, $3, $4, $5, 0)
+       RETURNING "id"`,
+      [randomUUID(), sec.departmentId, sec.branchId, sec.semesterId, sec.semester]
+    ))!.id;
+
+    await this.db.execute(
+      `INSERT INTO "section_subjects" ("id", "section_id", "subject_id", "notebook_required", "active")
+       VALUES ($1, $2, $3, TRUE, TRUE)
+       ON CONFLICT ("section_id", "subject_id") DO NOTHING`,
+      [randomUUID(), sectionId, subjectId]
+    );
+    return subjectId;
+  }
+
   @Post('physical-notes/evaluations')
   async evaluatePhysicalNote(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     const data = input(z.object({
       sectionId: identifier,
-      subjectId: identifier,
+      subjectId: z.union([identifier, z.literal('')]).optional().nullable(),
       studentId: identifier,
       courseId: identifier.optional().nullable(),
       requirementId: identifier.optional().nullable(),
@@ -788,11 +888,12 @@ export class EvaluationController {
       })).optional()
     }), body);
 
-    await this.scopeService.assertSubjectFacultyGradingAuthority(actor, data.sectionId, data.subjectId);
+    const subjectId = await this.resolvePhysicalNoteSubjectId(actor, data.sectionId, data.subjectId);
 
     return this.db.transaction(
       tx => this.upsertPhysicalEvaluationRecord(tx, actor, {
         ...data,
+        subjectId,
         academicDate: data.academicDate ?? academicDate(),
         isDraft: data.isDraft ?? true,
         publish: data.publish ?? false
@@ -806,7 +907,7 @@ export class EvaluationController {
     const actor = userFrom(req);
     const data = input(z.object({
       sectionId: identifier,
-      subjectId: identifier,
+      subjectId: z.union([identifier, z.literal('')]).optional().nullable(),
       courseId: identifier.optional().nullable(),
       requirementId: identifier.optional().nullable(),
       evaluationPeriodId: identifier.optional().nullable(),
@@ -824,14 +925,14 @@ export class EvaluationController {
       publish: z.boolean().optional().default(false)
     }), body);
 
-    await this.scopeService.assertSubjectFacultyGradingAuthority(actor, data.sectionId, data.subjectId);
+    const subjectId = await this.resolvePhysicalNoteSubjectId(actor, data.sectionId, data.subjectId);
 
     return this.db.transaction(async tx => {
       const saved: string[] = [];
       for (const item of data.items) {
         const sub = await this.upsertPhysicalEvaluationRecord(tx, actor, {
           sectionId: data.sectionId,
-          subjectId: data.subjectId,
+          subjectId,
           studentId: item.studentId,
           courseId: data.courseId,
           requirementId: data.requirementId,

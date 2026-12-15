@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { authenticateNotificationPoll, AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
 import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
@@ -40,13 +40,22 @@ type DispatchableNotice = {
   targetAudience: string;
 };
 
+const optionalSheetText = (max: number) => z.string().trim().max(max).optional();
+
 const studentRegistration = z.object({
   name: z.string().trim().min(1).max(100),
   pin: z.string().trim().min(1).max(64),
   email: z.string().trim().email().toLowerCase(),
-  departmentId: identifier,
+  password: z.string().min(8).max(256),
+  mobile: optionalSheetText(32),
+  departmentId: z.union([identifier, z.literal('')]).optional(),
+  department: optionalSheetText(120),
+  branchId: z.union([identifier, z.literal('')]).optional(),
+  branch: optionalSheetText(120),
+  semester: optionalSheetText(80),
   sectionId: z.union([identifier, z.literal('')]).optional(),
-  password: z.string().min(8).max(256)
+  section: optionalSheetText(60),
+  academicYear: optionalSheetText(40)
 }).strict();
 
 @Controller()
@@ -621,8 +630,33 @@ export class OperationsController {
   async bulkRegister(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     const restriction = this.studentScope(actor);
-    const { students } = input(z.object({ students: z.array(studentRegistration).min(1).max(50) }), body);
+    const payload = input(z.object({
+      departmentId: z.union([identifier, z.literal('')]).optional(),
+      sectionId: z.union([identifier, z.literal('')]).optional(),
+      students: z.array(studentRegistration).min(1).max(500)
+    }), body);
+    const students = payload.students.map(s => ({
+      ...s,
+      departmentId: s.departmentId || payload.departmentId || undefined,
+      sectionId: s.sectionId || (!s.branch && !s.section && !s.semester ? payload.sectionId : undefined) || undefined
+    }));
     return this.registerStudents(actor, restriction, students);
+  }
+
+  private parseSemesterNumber(raw?: string): number | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (/^first\s*year|^1st\s*year|^year\s*1$/i.test(trimmed)) return 1;
+    const digitMatch = trimmed.match(/(?:^|\b)(?:sem(?:ester)?[-\s]*)?([1-8])(?:\b|$)/i);
+    if (digitMatch) return Number(digitMatch[1]);
+    const romanMap: Record<string, number> = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8 };
+    const romanMatch = trimmed.toUpperCase().match(/\b(VIII|VII|VI|IV|V|III|II|I)\b/);
+    return romanMatch ? romanMap[romanMatch[1]] ?? null : null;
+  }
+
+  private deriveAcademicCode(raw: string, fallback: string, maxLen = 12): string {
+    const cleaned = raw.replace(/[^a-zA-Z0-9]+/g, '').toUpperCase().slice(0, maxLen);
+    return cleaned || fallback;
   }
 
   private async registerStudents(
@@ -630,66 +664,306 @@ export class OperationsController {
     restriction: { departmentId?: string },
     students: z.infer<typeof studentRegistration>[]
   ) {
-    const deptIds = [...new Set(students.map(s => s.departmentId))];
-    for (const deptId of deptIds) {
-      if (restriction.departmentId && deptId !== restriction.departmentId) throw new ForbiddenException();
-    }
-    const existingDepts = new Set(
-      (await this.db.queryAll<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = ANY($1::text[])`, [deptIds])).map(d => d.id)
-    );
-    for (const deptId of deptIds) {
-      if (!existingDepts.has(deptId)) throw new ForbiddenException();
-    }
-
-    const sectionPairs = [...new Map(students.filter(s => s.sectionId).map(s => [`${s.departmentId}:${s.sectionId}`, { departmentId: s.departmentId, sectionId: s.sectionId! }])).values()];
-    if (sectionPairs.length) {
-      const sectionIds = sectionPairs.map(p => p.sectionId);
-      const validSections = new Set(
-        (await this.db.queryAll<{ id: string; departmentId: string }>(
-          `SELECT s."id", b."departmentId"
-           FROM "AcademicSection" s
-           JOIN "Branch" b ON b."id" = s."branchId"
-           WHERE s."id" = ANY($1::text[])`,
-          [sectionIds]
-        ))
-          .filter(row => sectionPairs.some(p => p.sectionId === row.id && p.departmentId === row.departmentId))
-          .map(row => row.id)
-      );
-      for (const pair of sectionPairs) {
-        if (!validSections.has(pair.sectionId)) throw new ForbiddenException('The selected section is outside the chosen department');
+    const seenEmails = new Set<string>();
+    const seenPins = new Set<string>();
+    for (let i = 0; i < students.length; i++) {
+      const s = students[i];
+      const emailKey = s.email.toLowerCase();
+      const pinKey = s.pin.trim().toLowerCase();
+      if (seenEmails.has(emailKey)) throw new ConflictException(`Row ${i + 1}: duplicate email "${s.email}" inside sheet`);
+      if (seenPins.has(pinKey)) throw new ConflictException(`Row ${i + 1}: duplicate PIN "${s.pin}" inside sheet`);
+      seenEmails.add(emailKey);
+      seenPins.add(pinKey);
+      if (s.departmentId && restriction.departmentId && s.departmentId !== restriction.departmentId) {
+        throw new ForbiddenException();
       }
     }
 
-    const records = await Promise.all(students.map(async data => ({
-      ...data,
-      sectionId: data.sectionId || null,
-      password: await hash(data.password)
-    })));
+    const passwordHashes = await Promise.all(students.map(data => hash(data.password)));
 
     return this.db.transaction(async tx => {
-      const users: { id: string; name: string }[] = [];
-      for (const record of records) {
-        const userId = randomUUID();
-        const user = await tx.queryOne<{ id: string; name: string }>(
-          `INSERT INTO "User" ("id", "name", "pin", "email", "departmentId", "sectionId", "password", "roles")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY['STUDENT'::"Role"])
-           RETURNING "id", "name"`,
-          [userId, record.name, record.pin, record.email, record.departmentId, record.sectionId, record.password]
+      const conflicts = await tx.queryAll<{ email: string; pin: string | null }>(
+        `SELECT "email", "pin" FROM "User"
+         WHERE LOWER("email") = ANY($1::text[])
+            OR LOWER(COALESCE("pin", '')) = ANY($2::text[])`,
+        [[...seenEmails], [...seenPins]]
+      );
+      if (conflicts.length) {
+        const first = conflicts[0];
+        const reason = seenEmails.has(first.email.toLowerCase()) ? `email "${first.email}"` : `PIN "${first.pin}"`;
+        throw new ConflictException(`A user with ${reason} is already registered`);
+      }
+
+      const actorDept = restriction.departmentId
+        ? await tx.queryOne<{ id: string; code: string; name: string }>(
+            `SELECT "id", "code", "name" FROM "Department" WHERE "id" = $1`,
+            [restriction.departmentId]
+          )
+        : null;
+      if (restriction.departmentId && !actorDept) throw new ForbiddenException();
+
+      const defaultInst = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "institutions" ORDER BY "created_at" ASC LIMIT 1`);
+      const semesterCatalog = await tx.queryAll<{
+        id: string; number: number; name: string; yearOfStudyId: string;
+        academicYearId: string; academicYearLabel: string; ayActive: boolean;
+      }>(
+        `SELECT s."id", s."number", s."name", s."year_of_study_id" AS "yearOfStudyId",
+                ay."id" AS "academicYearId", ay."label" AS "academicYearLabel", ay."active" AS "ayActive"
+         FROM "semesters" s
+         JOIN "years_of_study" yos ON yos."id" = s."year_of_study_id"
+         JOIN "academic_years" ay ON ay."id" = yos."academic_year_id"
+         ORDER BY ay."active" DESC, ay."start_date" DESC, s."number" ASC`
+      );
+      const academicYearRows = await tx.queryAll<{ id: string; label: string; active: boolean }>(
+        `SELECT "id", "label", "active" FROM "academic_years" ORDER BY "active" DESC, "start_date" DESC`
+      );
+
+      const resolveAcademicYearId = (rawYear?: string): string | null => {
+        if (!academicYearRows.length) return null;
+        if (rawYear?.trim()) {
+          const needle = rawYear.trim().toLowerCase();
+          const matched = academicYearRows.find(ay => {
+            const label = ay.label.toLowerCase();
+            return label === needle || label.includes(needle) || needle.includes(label);
+          });
+          if (matched) return matched.id;
+        }
+        return academicYearRows.find(ay => ay.active)?.id ?? academicYearRows[0]?.id ?? null;
+      };
+
+      const resolveSemesterInfo = (rawSemester?: string, rawAcademicYear?: string) => {
+        const cleanSem = rawSemester?.trim();
+        const ayIdOverride = resolveAcademicYearId(rawAcademicYear);
+        const preferredAyRows = rawAcademicYear?.trim()
+          ? semesterCatalog.filter(s => {
+              const label = s.academicYearLabel.toLowerCase();
+              const needle = rawAcademicYear.trim().toLowerCase();
+              return label === needle || label.includes(needle) || needle.includes(label);
+            })
+          : [];
+        const pool = preferredAyRows.length ? preferredAyRows : semesterCatalog;
+        if (cleanSem && pool.length) {
+          const semNum = this.parseSemesterNumber(cleanSem);
+          const matched = pool.find(s => s.name.toLowerCase() === cleanSem.toLowerCase())
+            ?? (semNum ? pool.find(s => s.number === semNum) : undefined);
+          if (matched) {
+            return {
+              label: matched.name,
+              semesterId: matched.id,
+              yearOfStudyId: matched.yearOfStudyId,
+              academicYearId: matched.academicYearId
+            };
+          }
+        }
+        const semNum = this.parseSemesterNumber(cleanSem);
+        const fallbackLabel = cleanSem
+          ? (semNum && /^(?:sem(?:ester)?[-\s]*)?\d+$/i.test(cleanSem) ? `Semester ${semNum}` : cleanSem)
+          : (pool[0]?.name ?? 'Semester 1');
+        const fallbackRow = !cleanSem ? (pool[0] ?? null) : null;
+        return {
+          label: fallbackLabel,
+          semesterId: fallbackRow?.id ?? null,
+          yearOfStudyId: fallbackRow?.yearOfStudyId ?? null,
+          academicYearId: fallbackRow?.academicYearId ?? ayIdOverride
+        };
+      };
+
+      const ensureDepartment = async (rawDept: string): Promise<string> => {
+        const existing = await tx.queryOne<{ id: string }>(
+          `SELECT "id" FROM "Department" WHERE LOWER("code") = LOWER($1) OR LOWER("name") = LOWER($1) LIMIT 1`,
+          [rawDept]
         );
-        if (!user) throw new ForbiddenException('Unable to register student');
-        users.push(user);
+        if (existing) {
+          if (restriction.departmentId && existing.id !== restriction.departmentId) {
+            throw new ForbiddenException(`Department "${rawDept}" is outside your department scope`);
+          }
+          return existing.id;
+        }
+        if (restriction.departmentId) {
+          throw new ForbiddenException(`Department "${rawDept}" is outside your department scope`);
+        }
+        const base = this.deriveAcademicCode(rawDept, 'DEPT', 12);
+        let code = base;
+        for (let suffix = 2; suffix < 100; suffix++) {
+          const clash = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE UPPER("code") = $1`, [code]);
+          if (!clash) break;
+          code = `${base.slice(0, 10)}${suffix}`;
+        }
+        const created = (await tx.queryOne<{ id: string }>(
+          `INSERT INTO "Department" ("id", "code", "name", "institution_id")
+           VALUES ($1, $2, $3, $4)
+           RETURNING "id"`,
+          [randomUUID(), code, rawDept, defaultInst?.id ?? null]
+        ))!;
+        return created.id;
+      };
+
+      const ensureBranch = async (deptId: string, rawBranch: string): Promise<string> => {
+        const existing = await tx.queryOne<{ id: string }>(
+          `SELECT "id" FROM "Branch"
+           WHERE "departmentId" = $1 AND (LOWER("name") = LOWER($2) OR LOWER(COALESCE("code", '')) = LOWER($2))
+           LIMIT 1`,
+          [deptId, rawBranch]
+        );
+        if (existing) return existing.id;
+        const created = (await tx.queryOne<{ id: string }>(
+          `INSERT INTO "Branch" ("id", "departmentId", "name", "code", "parentId")
+           VALUES ($1, $2, $3, $4, NULL)
+           RETURNING "id"`,
+          [randomUUID(), deptId, rawBranch, this.deriveAcademicCode(rawBranch, 'BR', 16)]
+        ))!;
+        return created.id;
+      };
+
+      const users: { id: string; name: string; departmentId: string; sectionId: string | null }[] = [];
+
+      for (let idx = 0; idx < students.length; idx++) {
+        const record = students[idx];
+        const passwordHash = passwordHashes[idx];
+        let resolvedDepartmentId: string | null = null;
+        let resolvedSectionId: string | null = null;
+        let resolvedAcademicYearId: string | null = null;
+        let resolvedSemesterId: string | null = null;
 
         if (record.sectionId) {
+          const sec = await tx.queryOne<{
+            id: string; departmentId: string; academicYearId: string | null; semesterId: string | null;
+          }>(
+            `SELECT s."id", b."departmentId", s."academic_year_id" AS "academicYearId", s."semester_id" AS "semesterId"
+             FROM "AcademicSection" s
+             JOIN "Branch" b ON b."id" = s."branchId"
+             WHERE s."id" = $1`,
+            [record.sectionId]
+          );
+          if (!sec) throw new ForbiddenException('The selected section is outside the chosen department');
+          if (restriction.departmentId && sec.departmentId !== restriction.departmentId) throw new ForbiddenException();
+          if (record.departmentId && sec.departmentId !== record.departmentId) {
+            throw new ForbiddenException('The selected section is outside the chosen department');
+          }
+          resolvedDepartmentId = sec.departmentId;
+          resolvedSectionId = sec.id;
+          resolvedAcademicYearId = sec.academicYearId;
+          resolvedSemesterId = sec.semesterId;
+        } else {
+          if (record.departmentId) {
+            if (restriction.departmentId && record.departmentId !== restriction.departmentId) throw new ForbiddenException();
+            const dept = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [record.departmentId]);
+            if (!dept) throw new ForbiddenException();
+            resolvedDepartmentId = dept.id;
+          } else if (record.department?.trim()) {
+            const deptName = record.department.trim();
+            if (actorDept) {
+              const matchesActorDept =
+                actorDept.code.toLowerCase() === deptName.toLowerCase()
+                || actorDept.name.toLowerCase() === deptName.toLowerCase();
+              if (!matchesActorDept) {
+                throw new ForbiddenException(`Row ${idx + 1}: department "${deptName}" is outside your department scope`);
+              }
+              resolvedDepartmentId = actorDept.id;
+            } else {
+              resolvedDepartmentId = await ensureDepartment(deptName);
+            }
+          } else if (restriction.departmentId) {
+            resolvedDepartmentId = restriction.departmentId;
+          } else if (record.branchId) {
+            const branchRow = await tx.queryOne<{ departmentId: string }>(`SELECT "departmentId" FROM "Branch" WHERE "id" = $1`, [record.branchId]);
+            if (!branchRow) throw new BadRequestException(`Row ${idx + 1}: selected branch was not found`);
+            resolvedDepartmentId = branchRow.departmentId;
+          } else if (record.branch?.trim()) {
+            const branchText = record.branch.trim();
+            const existingBranch = await tx.queryOne<{ departmentId: string }>(
+              `SELECT "departmentId" FROM "Branch" WHERE LOWER("name") = LOWER($1) OR LOWER(COALESCE("code", '')) = LOWER($1) LIMIT 1`,
+              [branchText]
+            );
+            resolvedDepartmentId = existingBranch ? existingBranch.departmentId : await ensureDepartment(branchText);
+          } else {
+            throw new BadRequestException(`Row ${idx + 1}: include department or branch in the student sheet`);
+          }
+
+          let resolvedBranchId: string | null = null;
+          if (record.branchId) {
+            const br = await tx.queryOne<{ id: string; departmentId: string }>(
+              `SELECT "id", "departmentId" FROM "Branch" WHERE "id" = $1`,
+              [record.branchId]
+            );
+            if (!br || br.departmentId !== resolvedDepartmentId) {
+              throw new ForbiddenException('The selected branch is outside the chosen department');
+            }
+            resolvedBranchId = br.id;
+          } else if (record.branch?.trim()) {
+            resolvedBranchId = await ensureBranch(resolvedDepartmentId, record.branch.trim());
+          } else if (record.section?.trim() || record.semester?.trim()) {
+            const fallbackBranch = await tx.queryOne<{ id: string }>(
+              `SELECT "id" FROM "Branch" WHERE "departmentId" = $1 ORDER BY "parentId" NULLS FIRST, "name" ASC LIMIT 1`,
+              [resolvedDepartmentId]
+            );
+            if (fallbackBranch) {
+              resolvedBranchId = fallbackBranch.id;
+            } else {
+              const deptInfo = await tx.queryOne<{ name: string }>(`SELECT "name" FROM "Department" WHERE "id" = $1`, [resolvedDepartmentId]);
+              resolvedBranchId = await ensureBranch(resolvedDepartmentId, deptInfo?.name || 'General');
+            }
+          }
+
+          if (resolvedBranchId && (record.branch?.trim() || record.branchId || record.section?.trim() || record.semester?.trim())) {
+            const sectionName = record.section?.trim() || 'A';
+            let existingSection = record.semester?.trim()
+              ? null
+              : await tx.queryOne<{ id: string; academicYearId: string | null; semesterId: string | null }>(
+                  `SELECT "id", "academic_year_id" AS "academicYearId", "semester_id" AS "semesterId"
+                   FROM "AcademicSection"
+                   WHERE "branchId" = $1 AND LOWER("name") = LOWER($2)
+                   ORDER BY "active" DESC, "semester" ASC
+                   LIMIT 1`,
+                  [resolvedBranchId, sectionName]
+                );
+
+            if (!existingSection) {
+              const semInfo = resolveSemesterInfo(record.semester, record.academicYear);
+              existingSection = await tx.queryOne<{ id: string; academicYearId: string | null; semesterId: string | null }>(
+                `SELECT "id", "academic_year_id" AS "academicYearId", "semester_id" AS "semesterId"
+                 FROM "AcademicSection"
+                 WHERE "branchId" = $1 AND LOWER("semester") = LOWER($2) AND LOWER("name") = LOWER($3)
+                 LIMIT 1`,
+                [resolvedBranchId, semInfo.label, sectionName]
+              );
+              if (!existingSection) {
+                existingSection = (await tx.queryOne<{ id: string; academicYearId: string | null; semesterId: string | null }>(
+                  `INSERT INTO "AcademicSection" ("id", "branchId", "name", "semester", "academic_year_id", "year_of_study_id", "semester_id", "active")
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+                   RETURNING "id", "academic_year_id" AS "academicYearId", "semester_id" AS "semesterId"`,
+                  [randomUUID(), resolvedBranchId, sectionName, semInfo.label, semInfo.academicYearId, semInfo.yearOfStudyId, semInfo.semesterId]
+                ))!;
+              }
+            }
+            resolvedSectionId = existingSection.id;
+            resolvedAcademicYearId = existingSection.academicYearId;
+            resolvedSemesterId = existingSection.semesterId;
+          }
+        }
+
+        const userId = randomUUID();
+        const mobileVal = record.mobile?.trim() || null;
+        const user = await tx.queryOne<{ id: string; name: string }>(
+          `INSERT INTO "User" ("id", "name", "pin", "email", "mobile", "departmentId", "sectionId", "password", "roles")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY['STUDENT'::"Role"])
+           RETURNING "id", "name"`,
+          [userId, record.name, record.pin, record.email, mobileVal, resolvedDepartmentId, resolvedSectionId, passwordHash]
+        );
+        if (!user) throw new ForbiddenException('Unable to register student');
+        users.push({ ...user, departmentId: resolvedDepartmentId, sectionId: resolvedSectionId });
+
+        if (resolvedSectionId) {
           const assignmentId = randomUUID();
           await tx.execute(
-            `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "assigned_by_id", "active")
-             VALUES ($1, $2, $3, $4, TRUE)`,
-            [assignmentId, user.id, record.sectionId, actor.id]
+            `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "academic_year_id", "semester_id", "assigned_by_id", "active")
+             VALUES ($1, $2, $3, $4, $5, $6, TRUE)`,
+            [assignmentId, user.id, resolvedSectionId, resolvedAcademicYearId, resolvedSemesterId, actor.id]
           );
           await tx.execute(
             `INSERT INTO "academic_assignment_history" ("id", "entity_type", "entity_id", "user_id", "section_id", "action", "actor_id")
              VALUES ($1, 'STUDENT_SECTION', $2, $3, $4, 'REGISTERED_IN_SECTION', $5)`,
-            [randomUUID(), assignmentId, user.id, record.sectionId, actor.id]
+            [randomUUID(), assignmentId, user.id, resolvedSectionId, actor.id]
           );
         }
 

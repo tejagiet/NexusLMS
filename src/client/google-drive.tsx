@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Activity, AlertTriangle, ArrowUp, CheckCircle2, Cloud, CloudOff, FileText, Film,
-  Folder, FolderOpen, HardDrive, Link2, Play, RefreshCw, RotateCcw, Search, Trash2, Upload, X
+  Activity, AlertTriangle, ArrowDown, ArrowUp, Check, CheckCircle2, Cloud, CloudOff, FileText, Film,
+  Folder, FolderOpen, HardDrive, Link2, Pencil, Play, RefreshCw, RotateCcw, Search, Trash2, Upload, X
 } from 'lucide-react';
 import { api, apiUploadChunk, directPutDriveChunk, probeDriveUploadOffset, probeVideoDurationSeconds, resolveMediaUrl } from './api';
 import { Action, ErrorMessage, Loading } from './ui';
@@ -188,6 +188,7 @@ export type DriveVideoAsset = {
   duration: number | null;
   uploadStatus: string;
   publicationStatus: string;
+  sourceType?: 'UPLOADED' | 'LINKED' | string;
   uploadedBytes: number;
   sessionStatus: string | null;
   playbackPosition: number | null;
@@ -227,6 +228,8 @@ type DriveBrowseItem = {
   name: string;
   mimeType: string;
   isFolder: boolean;
+  isVideo?: boolean;
+  isDocument?: boolean;
   sizeBytes: number;
   durationSeconds: number | null;
   modifiedTime: string | null;
@@ -234,11 +237,178 @@ type DriveBrowseItem = {
 };
 
 type DriveBrowseResponse = {
+  kind?: 'video' | 'document' | 'all';
   rootFolderId: string | null;
   folder: { id: string; name: string; parentId: string | null };
   items: DriveBrowseItem[];
   nextPageToken: string | null;
 };
+
+function DriveLocationBrowser({
+  courseId,
+  kind,
+  actionLabel,
+  linkingId,
+  notice,
+  error,
+  onAttach
+}: {
+  courseId: string;
+  kind: 'video' | 'document';
+  actionLabel: string;
+  linkingId: string | null;
+  notice: string;
+  error: string;
+  onAttach: (fileIdOrUrl: string, suggestedTitle?: string, suggestedDuration?: number | null, trackingId?: string) => Promise<void>;
+}) {
+  const [driveFolderId, setDriveFolderId] = useState('root');
+  const [driveSearchInput, setDriveSearchInput] = useState('');
+  const [driveSearch, setDriveSearch] = useState('');
+  const [driveUrlOrId, setDriveUrlOrId] = useState('');
+
+  const driveBrowseQ = useQuery({
+    queryKey: ['google-drive-browse', courseId, kind, driveFolderId, driveSearch],
+    queryFn: () => {
+      const qs = new URLSearchParams({ folderId: driveFolderId, courseId, kind });
+      if (driveSearch.trim()) qs.set('q', driveSearch.trim());
+      return api<DriveBrowseResponse>(`/videos/drive/browse?${qs.toString()}`);
+    }
+  });
+
+  return (
+    <div className="inset stack" style={{ gap: 10 }}>
+      <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+        <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+          <button
+            type="button"
+            className={driveFolderId === 'root' ? '' : 'secondary'}
+            onClick={() => setDriveFolderId('root')}
+          >
+            <HardDrive size={14} /> My Drive
+          </button>
+          <button
+            type="button"
+            className={driveFolderId === 'nexus' ? '' : 'secondary'}
+            onClick={() => setDriveFolderId('nexus')}
+          >
+            <Folder size={14} /> NEXUS-LMS
+          </button>
+          <button
+            type="button"
+            className={driveFolderId === 'all' ? '' : 'secondary'}
+            onClick={() => setDriveFolderId('all')}
+          >
+            {kind === 'document' ? <FileText size={14} /> : <Film size={14} />}
+            {kind === 'document' ? 'All Drive PDFs' : 'All Drive Videos'}
+          </button>
+          {driveBrowseQ.data?.folder.parentId && driveFolderId !== 'root' && driveFolderId !== 'all' && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setDriveFolderId(driveBrowseQ.data!.folder.parentId || 'root')}
+            >
+              <ArrowUp size={14} /> Up
+            </button>
+          )}
+        </div>
+        <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+          <input
+            value={driveSearchInput}
+            onChange={e => setDriveSearchInput(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                setDriveSearch(driveSearchInput.trim());
+              }
+            }}
+            placeholder="Search Drive filename..."
+            style={{ minWidth: 190 }}
+          />
+          <button type="button" className="secondary" onClick={() => setDriveSearch(driveSearchInput.trim())}>
+            <Search size={14} /> Search
+          </button>
+          <button type="button" className="secondary" onClick={() => void driveBrowseQ.refetch()}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+        <small className="muted">
+          Location: <strong>{driveBrowseQ.data?.folder.name || (driveFolderId === 'all' ? (kind === 'document' ? 'All Accessible Drive PDFs' : 'All Accessible Drive Videos') : 'My Drive')}</strong>
+        </small>
+        <small className="muted">Need folders outside NEXUS-LMS? Use Storage Settings -&gt; Grant Drive Read Access.</small>
+      </div>
+
+      <div className="inline" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <input
+          value={driveUrlOrId}
+          onChange={e => setDriveUrlOrId(e.target.value)}
+          placeholder="Or paste Google Drive file link / ID (e.g. https://drive.google.com/file/d/...)"
+          style={{ flex: 1, minWidth: 240 }}
+        />
+        <button
+          type="button"
+          disabled={!driveUrlOrId.trim() || linkingId !== null}
+          onClick={async () => {
+            await onAttach(driveUrlOrId, undefined, undefined, 'manual-url');
+            setDriveUrlOrId('');
+          }}
+        >
+          <Link2 size={14} /> {linkingId === 'manual-url' ? 'Linking...' : 'Attach Drive Link'}
+        </button>
+      </div>
+
+      {notice && <div className="notice">{notice}</div>}
+      {error && <ErrorMessage error={error} />}
+      {driveBrowseQ.isLoading && <Loading />}
+      {driveBrowseQ.isError && <ErrorMessage error={driveBrowseQ.error} />}
+
+      {!driveBrowseQ.isLoading && !driveBrowseQ.isError && (
+        <div className="stack" style={{ gap: 6, maxHeight: 320, overflowY: 'auto' }}>
+          {(driveBrowseQ.data?.items.length ?? 0) === 0 ? (
+            <div className="muted" style={{ padding: '8px 4px', fontSize: '.9rem' }}>
+              No matching folders or files found in this Drive location. Try switching to All Drive files, pasting a Drive URL above, or granting Drive Read Access in Storage Settings.
+            </div>
+          ) : (
+            driveBrowseQ.data!.items.map(item => (
+              <div key={item.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div className="inline" style={{ gap: 8, minWidth: 0 }}>
+                  {item.isFolder ? <Folder size={16} /> : kind === 'document' ? <FileText size={16} /> : <Film size={16} />}
+                  <div>
+                    <strong>{item.name}</strong>
+                    <small className="muted" style={{ display: 'block' }}>
+                      {item.isFolder
+                        ? 'Google Drive Folder'
+                        : `${fmtBytes(item.sizeBytes)}${fmtDuration(item.durationSeconds) ? ` · ${fmtDuration(item.durationSeconds)}` : ''} · ${item.mimeType}`}
+                    </small>
+                  </div>
+                </div>
+                {item.isFolder ? (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => { setDriveFolderId(item.id); setDriveSearch(''); setDriveSearchInput(''); }}
+                  >
+                    <FolderOpen size={14} /> Open Folder
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={linkingId !== null}
+                    onClick={() => void onAttach(item.id, item.name.replace(/\.[a-z0-9]{2,5}$/i, ''), item.durationSeconds, item.id)}
+                  >
+                    <Link2 size={14} /> {linkingId === item.id ? 'Adding...' : actionLabel}
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function GoogleDriveStorageDashboard() {
   const client = useQueryClient();
@@ -433,13 +603,13 @@ export function GoogleDriveVideoUploader({
   const [lessonId, setLessonId] = useState(selectedLessonId || lessons[0]?.id || '');
   const [replaceVideoId, setReplaceVideoId] = useState('');
   const [queue, setQueue] = useState<UploadQueueItem[]>([]);
-  const [driveFolderId, setDriveFolderId] = useState('root');
-  const [driveSearchInput, setDriveSearchInput] = useState('');
-  const [driveSearch, setDriveSearch] = useState('');
-  const [driveUrlOrId, setDriveUrlOrId] = useState('');
   const [linkingId, setLinkingId] = useState<string | null>(null);
   const [driveNotice, setDriveNotice] = useState('');
   const [driveError, setDriveError] = useState('');
+  const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editLessonId, setEditLessonId] = useState('');
+  const [editDurationSec, setEditDurationSec] = useState('');
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const activeUploadsRef = useRef(0);
   const pendingUploadsRef = useRef<UploadQueueItem[]>([]);
@@ -452,15 +622,9 @@ export function GoogleDriveVideoUploader({
     queryKey: ['course-drive-videos', courseId],
     queryFn: () => api<DriveVideoAsset[]>(`/videos/course/${courseId}`)
   });
-
-  const driveBrowseQ = useQuery({
-    queryKey: ['google-drive-browse', courseId, driveFolderId, driveSearch],
-    enabled: mode === 'drive',
-    queryFn: () => {
-      const qs = new URLSearchParams({ folderId: driveFolderId, courseId });
-      if (driveSearch.trim()) qs.set('q', driveSearch.trim());
-      return api<DriveBrowseResponse>(`/videos/drive/browse?${qs.toString()}`);
-    }
+  const trashedVideosQ = useQuery({
+    queryKey: ['course-drive-videos-trash', courseId],
+    queryFn: () => api<(DriveVideoAsset & { deletedAt?: string })[]>(`/videos/course/${courseId}/trash`)
   });
 
   async function attachDriveFile(fileIdOrUrl: string, suggestedTitle?: string, suggestedDuration?: number | null, trackingId?: string) {
@@ -486,7 +650,6 @@ export function GoogleDriveVideoUploader({
       setTitle('');
       setDescription('');
       setReplaceVideoId('');
-      setDriveUrlOrId('');
       setDriveNotice('Added video from Google Drive location to the selected lesson.');
       await Promise.all([videosQ.refetch(), onDone()]);
     } catch (err) {
@@ -685,133 +848,15 @@ export function GoogleDriveVideoUploader({
           </label>
         </div>
       ) : (
-        <div className="inset stack" style={{ gap: 10 }}>
-          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <button
-                type="button"
-                className={driveFolderId === 'root' ? '' : 'secondary'}
-                onClick={() => { setDriveFolderId('root'); setDriveNotice(''); setDriveError(''); }}
-              >
-                <HardDrive size={14} /> My Drive
-              </button>
-              <button
-                type="button"
-                className={driveFolderId === 'nexus' ? '' : 'secondary'}
-                onClick={() => { setDriveFolderId('nexus'); setDriveNotice(''); setDriveError(''); }}
-              >
-                <Folder size={14} /> NEXUS-LMS
-              </button>
-              <button
-                type="button"
-                className={driveFolderId === 'all' ? '' : 'secondary'}
-                onClick={() => { setDriveFolderId('all'); setDriveNotice(''); setDriveError(''); }}
-              >
-                <Film size={14} /> All Drive Videos
-              </button>
-              {driveBrowseQ.data?.folder.parentId && driveFolderId !== 'root' && driveFolderId !== 'all' && (
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setDriveFolderId(driveBrowseQ.data!.folder.parentId || 'root')}
-                >
-                  <ArrowUp size={14} /> Up
-                </button>
-              )}
-            </div>
-            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <input
-                value={driveSearchInput}
-                onChange={e => setDriveSearchInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    setDriveSearch(driveSearchInput.trim());
-                  }
-                }}
-                placeholder="Search Drive filename..."
-                style={{ minWidth: 190 }}
-              />
-              <button type="button" className="secondary" onClick={() => setDriveSearch(driveSearchInput.trim())}>
-                <Search size={14} /> Search
-              </button>
-              <button type="button" className="secondary" onClick={() => void driveBrowseQ.refetch()}>
-                <RefreshCw size={14} /> Refresh
-              </button>
-            </div>
-          </div>
-
-          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <small className="muted">
-              Location: <strong>{driveBrowseQ.data?.folder.name || (driveFolderId === 'all' ? 'All Accessible Drive Videos' : 'My Drive')}</strong>
-            </small>
-            <small className="muted">Need folders outside NEXUS-LMS? Use Storage Settings -&gt; Grant Drive Read Access.</small>
-          </div>
-
-          <div className="inline" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <input
-              value={driveUrlOrId}
-              onChange={e => setDriveUrlOrId(e.target.value)}
-              placeholder="Or paste Google Drive file link / ID (e.g. https://drive.google.com/file/d/...)"
-              style={{ flex: 1, minWidth: 240 }}
-            />
-            <button
-              type="button"
-              disabled={!driveUrlOrId.trim() || linkingId !== null}
-              onClick={() => void attachDriveFile(driveUrlOrId, undefined, undefined, 'manual-url')}
-            >
-              <Link2 size={14} /> {linkingId === 'manual-url' ? 'Linking...' : 'Attach Drive Link'}
-            </button>
-          </div>
-
-          {driveNotice && <div className="notice">{driveNotice}</div>}
-          {driveError && <ErrorMessage error={driveError} />}
-          {driveBrowseQ.isLoading && <Loading />}
-          {driveBrowseQ.isError && <ErrorMessage error={driveBrowseQ.error} />}
-
-          {!driveBrowseQ.isLoading && !driveBrowseQ.isError && (
-            <div className="stack" style={{ gap: 6, maxHeight: 320, overflowY: 'auto' }}>
-              {(driveBrowseQ.data?.items.length ?? 0) === 0 ? (
-                <div className="muted" style={{ padding: '8px 4px', fontSize: '.9rem' }}>
-                  No matching folders or video files found in this Drive location. Try switching to All Drive Videos, pasting a Drive file URL above, or granting Drive Read Access in Storage Settings.
-                </div>
-              ) : (
-                driveBrowseQ.data!.items.map(item => (
-                  <div key={item.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                    <div className="inline" style={{ gap: 8, minWidth: 0 }}>
-                      {item.isFolder ? <Folder size={16} /> : <Film size={16} />}
-                      <div>
-                        <strong>{item.name}</strong>
-                        <small className="muted" style={{ display: 'block' }}>
-                          {item.isFolder
-                            ? 'Google Drive Folder'
-                            : `${fmtBytes(item.sizeBytes)}${fmtDuration(item.durationSeconds) ? ` · ${fmtDuration(item.durationSeconds)}` : ''} · ${item.mimeType}`}
-                        </small>
-                      </div>
-                    </div>
-                    {item.isFolder ? (
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() => { setDriveFolderId(item.id); setDriveSearch(''); setDriveSearchInput(''); }}
-                      >
-                        <FolderOpen size={14} /> Open Folder
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={linkingId !== null}
-                        onClick={() => void attachDriveFile(item.id, item.name.replace(/\.[a-z0-9]{2,5}$/i, ''), item.durationSeconds, item.id)}
-                      >
-                        <Link2 size={14} /> {linkingId === item.id ? 'Adding...' : 'Add to Lesson'}
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </div>
+        <DriveLocationBrowser
+          courseId={courseId}
+          kind="video"
+          actionLabel="Add to Lesson"
+          linkingId={linkingId}
+          notice={driveNotice}
+          error={driveError}
+          onAttach={attachDriveFile}
+        />
       )}
 
       {queue.length > 0 && (
@@ -855,29 +900,138 @@ export function GoogleDriveVideoUploader({
       {(videosQ.data?.length ?? 0) > 0 && (
         <div className="stack" style={{ gap: 6 }}>
           <strong style={{ fontSize: '.9rem' }}>Google Drive Course Videos</strong>
-          {videosQ.data!.map(v => (
+          {videosQ.data!.map(v => {
+            const isEditing = editingVideoId === v.id;
+            return (
+              <div key={v.id} className="inset stack" style={{ gap: 8 }}>
+                <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div>
+                    <strong>{v.title || lessons.find(l => l.id === v.lessonId)?.title || 'Lesson video'}</strong>
+                    <small className="muted" style={{ display: 'block' }}>
+                      Lesson: {lessons.find(l => l.id === v.lessonId)?.title || 'Unassigned'}
+                      {' · '}{fmtBytes(v.fileSize)}
+                      {fmtDuration(v.duration) ? ` · ${fmtDuration(v.duration)}` : ''}
+                      {' · '}{v.sourceType === 'LINKED' ? 'Linked from Drive' : 'Uploaded'}
+                      {' · '}{v.publicationStatus}
+                    </small>
+                  </div>
+                  <div className="inline" style={{ flexWrap: 'wrap' }}>
+                    {v.uploadStatus === 'COMPLETED' && (
+                      <Action
+                        className="secondary"
+                        run={async () => {
+                          if (v.publicationStatus === 'PUBLISHED') {
+                            await api(`/videos/${v.id}`, 'PATCH', { publicationStatus: 'DRAFT' });
+                          } else {
+                            await api(`/videos/${v.id}/publish`, 'POST');
+                          }
+                          await Promise.all([videosQ.refetch(), onDone()]);
+                        }}
+                      >
+                        {v.publicationStatus === 'PUBLISHED' ? 'Set Draft' : 'Publish'}
+                      </Action>
+                    )}
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        if (isEditing) {
+                          setEditingVideoId(null);
+                        } else {
+                          setEditingVideoId(v.id);
+                          setEditTitle(v.title);
+                          setEditLessonId(v.lessonId);
+                          setEditDurationSec(v.duration ? String(Math.round(v.duration)) : '');
+                        }
+                      }}
+                    >
+                      <Pencil size={14} /> {isEditing ? 'Close' : 'Edit'}
+                    </button>
+                    <Action className="secondary" run={async () => {
+                      await api(`/videos/${v.id}`, 'DELETE');
+                      await Promise.all([videosQ.refetch(), trashedVideosQ.refetch(), onDone()]);
+                    }}>
+                      <Trash2 size={14} /> Move to Trash
+                    </Action>
+                    <Action className="secondary" run={async () => {
+                      if (!window.confirm(`Permanently delete "${v.title}"? This cannot be undone.${v.sourceType === 'UPLOADED' ? ' Uploaded copy in Google Drive will also be deleted.' : ' The original file in your Google Drive will stay safe.'}`)) return;
+                      await api(`/videos/${v.id}?permanent=1`, 'DELETE');
+                      await Promise.all([videosQ.refetch(), trashedVideosQ.refetch(), onDone()]);
+                    }}>
+                      <X size={14} /> Delete Permanently
+                    </Action>
+                  </div>
+                </div>
+                {isEditing && (
+                  <div className="form-row" style={{ alignItems: 'flex-end' }}>
+                    <label>
+                      Video Title
+                      <input value={editTitle} onChange={e => setEditTitle(e.target.value)} />
+                    </label>
+                    <label>
+                      Assigned Lesson
+                      <select value={editLessonId} onChange={e => setEditLessonId(e.target.value)}>
+                        {lessons.map(l => <option key={l.id} value={l.id}>{l.title}</option>)}
+                      </select>
+                    </label>
+                    <label>
+                      Duration (seconds)
+                      <input
+                        type="number"
+                        min={1}
+                        max={86400}
+                        value={editDurationSec}
+                        onChange={e => setEditDurationSec(e.target.value)}
+                        placeholder="Auto"
+                      />
+                    </label>
+                    <Action run={async () => {
+                      const parsedDur = editDurationSec.trim() ? Number(editDurationSec) : undefined;
+                      await api(`/videos/${v.id}`, 'PATCH', {
+                        title: editTitle.trim() || v.title,
+                        lessonId: editLessonId || v.lessonId,
+                        ...(parsedDur && Number.isFinite(parsedDur) && parsedDur >= 1 ? { duration: Math.round(parsedDur) } : {})
+                      });
+                      setEditingVideoId(null);
+                      await Promise.all([videosQ.refetch(), onDone()]);
+                    }}>
+                      <Check size={14} /> Save Video
+                    </Action>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {(trashedVideosQ.data?.length ?? 0) > 0 && (
+        <div className="stack" style={{ gap: 6, marginTop: 6 }}>
+          <strong style={{ fontSize: '.9rem' }}>Deleted Videos · Trash ({trashedVideosQ.data!.length})</strong>
+          {trashedVideosQ.data!.map(v => (
             <div key={v.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div>
-                <strong>{lessons.find(l => l.id === v.lessonId)?.title || 'Lesson video'}</strong>
+                <strong>{v.title}</strong>
                 <small className="muted" style={{ display: 'block' }}>
-                  {fmtBytes(v.fileSize)} · Upload: {v.uploadStatus} · Visibility: {v.publicationStatus}
+                  Lesson: {lessons.find(l => l.id === v.lessonId)?.title || 'Lesson'}
+                  {' · '}{fmtBytes(v.fileSize)}
+                  {' · '}{v.sourceType === 'LINKED' ? 'Linked from Drive' : 'Uploaded'}
+                  {v.deletedAt ? ` · Deleted ${new Date(v.deletedAt).toLocaleDateString()}` : ''}
                 </small>
               </div>
-              <div className="inline">
-                {v.uploadStatus === 'COMPLETED' && v.publicationStatus !== 'PUBLISHED' && (
-                  <Action run={async () => {
-                    await api(`/videos/${v.id}/publish`, 'POST');
-                    await videosQ.refetch();
-                  }}>
-                    Publish
-                  </Action>
-                )}
-                <Action className="secondary" run={async () => {
-                  if (!window.confirm(`Remove "${v.title}" from this course? (Uploaded copies are deleted from Drive; linked Drive files remain untouched in Google Drive.)`)) return;
-                  await api(`/videos/${v.id}`, 'DELETE');
-                  await videosQ.refetch();
+              <div className="inline" style={{ flexWrap: 'wrap' }}>
+                <Action run={async () => {
+                  await api(`/videos/${v.id}/restore`, 'POST');
+                  await Promise.all([videosQ.refetch(), trashedVideosQ.refetch(), onDone()]);
                 }}>
-                  <Trash2 size={14} /> Delete
+                  <RotateCcw size={14} /> Restore Video
+                </Action>
+                <Action className="secondary" run={async () => {
+                  if (!window.confirm(`Permanently delete "${v.title}" from Trash?${v.sourceType === 'UPLOADED' ? ' Its uploaded file in Google Drive will be permanently deleted.' : ''}`)) return;
+                  await api(`/videos/${v.id}?permanent=1`, 'DELETE');
+                  await Promise.all([videosQ.refetch(), trashedVideosQ.refetch(), onDone()]);
+                }}>
+                  <Trash2 size={14} /> Delete Permanently
                 </Action>
               </div>
             </div>
@@ -895,6 +1049,8 @@ export type CourseDocumentAsset = {
   title: string;
   fileSize: number;
   mimeType: string;
+  sourceType?: 'UPLOADED' | 'LINKED' | string;
+  sortOrder?: number | null;
   createdAt: string;
   viewUrl?: string;
 };
@@ -1031,10 +1187,17 @@ export function GoogleDriveDocumentUploader({
   onOpenDocument: (doc: CourseDocumentAsset) => void;
   onDone: () => Promise<unknown>;
 }) {
+  const [docMode, setDocMode] = useState<'upload' | 'drive'>('upload');
   const [lessonId, setLessonId] = useState(selectedLessonId || lessons[0]?.id || '');
   const [docTitle, setDocTitle] = useState('');
   const [docStats, setDocStats] = useState<{ pct: number; speedBps: number; transport: 'direct' | 'relay' } | null>(null);
   const [error, setError] = useState('');
+  const [linkingId, setLinkingId] = useState<string | null>(null);
+  const [driveNotice, setDriveNotice] = useState('');
+  const [driveError, setDriveError] = useState('');
+  const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  const [editDocTitle, setEditDocTitle] = useState('');
+  const [editDocLessonId, setEditDocLessonId] = useState('');
   const pickerRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -1045,6 +1208,34 @@ export function GoogleDriveDocumentUploader({
     queryKey: ['course-documents', courseId],
     queryFn: () => api<CourseDocumentAsset[]>(`/documents/course/${courseId}`)
   });
+  const trashedDocsQ = useQuery({
+    queryKey: ['course-documents-trash', courseId],
+    queryFn: () => api<(CourseDocumentAsset & { deletedAt?: string })[]>(`/documents/course/${courseId}/trash`)
+  });
+
+  async function attachDriveDocument(fileIdOrUrl: string, suggestedTitle?: string, _duration?: number | null, trackingId?: string) {
+    setDriveError('');
+    setDriveNotice('');
+    setLinkingId(trackingId || fileIdOrUrl);
+    try {
+      const fallbackTitle = lessons.find(l => l.id === lessonId)?.title
+        ? `${lessons.find(l => l.id === lessonId)!.title} Notes`
+        : suggestedTitle || 'Course Notes';
+      await api('/documents/link-drive', 'POST', {
+        courseId,
+        lessonId: lessonId || null,
+        fileIdOrUrl: fileIdOrUrl.trim(),
+        title: docTitle.trim() || suggestedTitle || fallbackTitle
+      });
+      setDocTitle('');
+      setDriveNotice('Added PDF document from Google Drive location.');
+      await Promise.all([docsQ.refetch(), onDone()]);
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Unable to link PDF from Google Drive.');
+    } finally {
+      setLinkingId(null);
+    }
+  }
 
   async function uploadPdf(file?: File) {
     if (!file) return;
@@ -1102,10 +1293,26 @@ export function GoogleDriveDocumentUploader({
 
   return (
     <div className="panel stack" style={{ marginTop: 12 }}>
-      <div className="panel-head" style={{ marginBottom: 0 }}>
+      <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h4><FileText size={16} /> Course Notes Document Upload (PDF)</h4>
-          <small className="muted">Upload PDF study notes (up to 6 GB) for students to read directly inside the app.</small>
+          <h4><FileText size={16} /> Course Notes Documents (PDF)</h4>
+          <small className="muted">Upload PDF study notes (up to 6 GB) or attach an existing PDF directly from Google Drive.</small>
+        </div>
+        <div className="inline" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={docMode === 'upload' ? '' : 'secondary'}
+            onClick={() => setDocMode('upload')}
+          >
+            <Upload size={14} /> Upload PDF
+          </button>
+          <button
+            type="button"
+            className={docMode === 'drive' ? '' : 'secondary'}
+            onClick={() => setDocMode('drive')}
+          >
+            <FolderOpen size={14} /> Add PDF from Drive
+          </button>
         </div>
       </div>
 
@@ -1135,48 +1342,176 @@ export function GoogleDriveDocumentUploader({
         }}
       />
 
-      <div className="row wrap">
-        <button
-          type="button"
-          className="primary"
-          disabled={docStats !== null}
-          onClick={() => pickerRef.current?.click()}
-        >
-          <Upload size={15} /> {docStats !== null ? `Uploading PDF (${docStats.pct}%)…` : 'Upload PDF Notes'}
-        </button>
-        {docStats && docStats.speedBps > 0 && (
-          <small className="muted">
-            {fmtMbps(docStats.speedBps)} ({fmtBytes(docStats.speedBps)}/s) · {docStats.transport === 'direct' ? 'Direct Drive' : 'Server Relay'}
-          </small>
-        )}
-      </div>
+      {docMode === 'upload' ? (
+        <>
+          <div className="row wrap">
+            <button
+              type="button"
+              className="primary"
+              disabled={docStats !== null}
+              onClick={() => pickerRef.current?.click()}
+            >
+              <Upload size={15} /> {docStats !== null ? `Uploading PDF (${docStats.pct}%)…` : 'Upload PDF Notes'}
+            </button>
+            {docStats && docStats.speedBps > 0 && (
+              <small className="muted">
+                {fmtMbps(docStats.speedBps)} ({fmtBytes(docStats.speedBps)}/s) · {docStats.transport === 'direct' ? 'Direct Drive' : 'Server Relay'}
+              </small>
+            )}
+          </div>
 
-      {docStats !== null && <progress value={docStats.pct} max={100} />}
-      {error && <small style={{ color: '#dc2626' }}>{error}</small>}
+          {docStats !== null && <progress value={docStats.pct} max={100} />}
+          {error && <small style={{ color: '#dc2626' }}>{error}</small>}
+        </>
+      ) : (
+        <DriveLocationBrowser
+          courseId={courseId}
+          kind="document"
+          actionLabel="Attach PDF"
+          linkingId={linkingId}
+          notice={driveNotice}
+          error={driveError}
+          onAttach={attachDriveDocument}
+        />
+      )}
 
       {(docsQ.data?.length ?? 0) > 0 && (
         <div className="stack" style={{ gap: 6 }}>
-          <strong style={{ fontSize: '.9rem' }}>Uploaded PDF Notes</strong>
-          {docsQ.data!.map(doc => (
+          <strong style={{ fontSize: '.9rem' }}>Course PDF Notes ({docsQ.data!.length})</strong>
+          {docsQ.data!.map((doc, idx) => {
+            const isEditing = editingDocId === doc.id;
+            const assignedLesson = lessons.find(l => l.id === doc.lessonId)?.title || 'General course notes';
+            return (
+              <div key={doc.id} className="inset stack" style={{ gap: 8 }}>
+                <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div>
+                    <strong>{doc.title}</strong>
+                    <small className="muted" style={{ display: 'block' }}>
+                      {assignedLesson} · {fmtBytes(doc.fileSize)} · {doc.sourceType === 'LINKED' ? 'Linked from Drive' : 'Uploaded'}
+                    </small>
+                  </div>
+                  <div className="inline" style={{ flexWrap: 'wrap' }}>
+                    {doc.viewUrl && (
+                      <button type="button" className="secondary" onClick={() => onOpenDocument(doc)}>
+                        <FileText size={14} /> Open PDF
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={idx === 0}
+                      title="Move up"
+                      onClick={async () => {
+                        await api('/documents/reorder', 'POST', { courseId, documentId: doc.id, direction: 'up' });
+                        await Promise.all([docsQ.refetch(), onDone()]);
+                      }}
+                    >
+                      <ArrowUp size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={idx === docsQ.data!.length - 1}
+                      title="Move down"
+                      onClick={async () => {
+                        await api('/documents/reorder', 'POST', { courseId, documentId: doc.id, direction: 'down' });
+                        await Promise.all([docsQ.refetch(), onDone()]);
+                      }}
+                    >
+                      <ArrowDown size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        if (isEditing) {
+                          setEditingDocId(null);
+                        } else {
+                          setEditingDocId(doc.id);
+                          setEditDocTitle(doc.title);
+                          setEditDocLessonId(doc.lessonId ?? '');
+                        }
+                      }}
+                    >
+                      <Pencil size={14} /> {isEditing ? 'Close' : 'Edit'}
+                    </button>
+                    <Action
+                      className="secondary"
+                      run={async () => {
+                        await api(`/documents/${doc.id}`, 'DELETE');
+                        await Promise.all([docsQ.refetch(), trashedDocsQ.refetch(), onDone()]);
+                      }}
+                    >
+                      <Trash2 size={14} /> Move to Trash
+                    </Action>
+                    <Action
+                      className="secondary"
+                      run={async () => {
+                        if (!window.confirm(`Permanently delete "${doc.title}"?${doc.sourceType === 'UPLOADED' ? ' Uploaded copy in Google Drive will also be deleted.' : ''}`)) return;
+                        await api(`/documents/${doc.id}?permanent=1`, 'DELETE');
+                        await Promise.all([docsQ.refetch(), trashedDocsQ.refetch(), onDone()]);
+                      }}
+                    >
+                      <X size={14} /> Delete Permanently
+                    </Action>
+                  </div>
+                </div>
+                {isEditing && (
+                  <div className="form-row" style={{ alignItems: 'flex-end' }}>
+                    <label>
+                      Document Title
+                      <input value={editDocTitle} onChange={e => setEditDocTitle(e.target.value)} />
+                    </label>
+                    <label>
+                      Topic / Lesson
+                      <select value={editDocLessonId} onChange={e => setEditDocLessonId(e.target.value)}>
+                        <option value="">General course notes</option>
+                        {lessons.map(l => <option key={l.id} value={l.id}>{l.title}</option>)}
+                      </select>
+                    </label>
+                    <Action run={async () => {
+                      await api(`/documents/${doc.id}`, 'PATCH', {
+                        title: editDocTitle.trim() || doc.title,
+                        lessonId: editDocLessonId || null
+                      });
+                      setEditingDocId(null);
+                      await Promise.all([docsQ.refetch(), onDone()]);
+                    }}>
+                      <Check size={14} /> Save PDF
+                    </Action>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {(trashedDocsQ.data?.length ?? 0) > 0 && (
+        <div className="stack" style={{ gap: 6, marginTop: 6 }}>
+          <strong style={{ fontSize: '.9rem' }}>Deleted PDFs · Trash ({trashedDocsQ.data!.length})</strong>
+          {trashedDocsQ.data!.map(doc => (
             <div key={doc.id} className="inset inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div>
                 <strong>{doc.title}</strong>
-                <small className="muted" style={{ display: 'block' }}>{fmtBytes(doc.fileSize)} · PDF Notes</small>
+                <small className="muted" style={{ display: 'block' }}>
+                  {fmtBytes(doc.fileSize)} · {doc.sourceType === 'LINKED' ? 'Linked from Drive' : 'Uploaded'}
+                  {doc.deletedAt ? ` · Deleted ${new Date(doc.deletedAt).toLocaleDateString()}` : ''}
+                </small>
               </div>
-              <div className="inline">
-                {doc.viewUrl && (
-                  <button type="button" className="secondary" onClick={() => onOpenDocument(doc)}>
-                    <FileText size={14} /> Open PDF
-                  </button>
-                )}
-                <Action
-                  className="secondary"
-                  run={async () => {
-                    await api(`/documents/${doc.id}`, 'DELETE');
-                    await Promise.all([docsQ.refetch(), onDone()]);
-                  }}
-                >
-                  <Trash2 size={14} /> Delete
+              <div className="inline" style={{ flexWrap: 'wrap' }}>
+                <Action run={async () => {
+                  await api(`/documents/${doc.id}/restore`, 'POST');
+                  await Promise.all([docsQ.refetch(), trashedDocsQ.refetch(), onDone()]);
+                }}>
+                  <RotateCcw size={14} /> Restore PDF
+                </Action>
+                <Action className="secondary" run={async () => {
+                  if (!window.confirm(`Permanently delete "${doc.title}" from Trash?${doc.sourceType === 'UPLOADED' ? ' Its uploaded file in Google Drive will also be deleted.' : ''}`)) return;
+                  await api(`/documents/${doc.id}?permanent=1`, 'DELETE');
+                  await Promise.all([docsQ.refetch(), trashedDocsQ.refetch(), onDone()]);
+                }}>
+                  <Trash2 size={14} /> Delete Permanently
                 </Action>
               </div>
             </div>

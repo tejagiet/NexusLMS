@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { AuthGuard, AuthRequest } from './auth';
@@ -157,7 +157,7 @@ export class CoursesController {
          JOIN "User" u ON u."id" = c."ownerId"
          LEFT JOIN "subjects" s ON s."id" = c."subject_id"
          WHERE ${filter}
-         ORDER BY c."createdAt" DESC
+         ORDER BY COALESCE(c."sort_order", 1000000) ASC, c."createdAt" DESC
          LIMIT 100`,
         params
       );
@@ -186,7 +186,7 @@ export class CoursesController {
                )
              )
            )
-         ORDER BY c."createdAt" DESC
+         ORDER BY COALESCE(c."sort_order", 1000000) ASC, c."createdAt" DESC
          LIMIT 100`,
         params
       );
@@ -214,6 +214,7 @@ export class CoursesController {
 
     return courses.map(c => ({
       ...c,
+      sortOrder: (c as CourseRecord & { sort_order?: number | null }).sort_order ?? null,
       subjectId: c.subject_id,
       collegeWide: c.college_wide,
       sequentialUnlock: c.sequential_unlock,
@@ -241,11 +242,14 @@ export class CoursesController {
     const allSubjects = [...new Set([...(subjectId ? [subjectId] : []), ...(subjectIds ?? [])])];
     const courseId = randomUUID();
     return this.db.transaction(async tx => {
+      const nextSort = await tx.queryOne<{ nextOrder: number }>(
+        `SELECT (COALESCE(MIN("sort_order"), 1) - 1)::int AS "nextOrder" FROM "Course"`
+      );
       const created = await tx.queryOne<CourseRecord>(
-        `INSERT INTO "Course" ("id", "title", "description", "subjectCode", "semester", "branch", "category", "status", "ownerId", "departmentId", "subject_id", "audienceSectionId", "college_wide", "sequential_unlock")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8, $9, $10, $11, $12, $13)
+        `INSERT INTO "Course" ("id", "title", "description", "subjectCode", "semester", "branch", "category", "status", "ownerId", "departmentId", "subject_id", "audienceSectionId", "college_wide", "sequential_unlock", "sort_order")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8, $9, $10, $11, $12, $13, $14)
          RETURNING *`,
-        [courseId, base.title, base.description, base.subjectCode, base.semester, base.branch, base.category, actor.id, actor.departmentId, allSubjects[0] ?? null, sectionId ?? null, Boolean(collegeWide), Boolean(sequentialUnlock)]
+        [courseId, base.title, base.description, base.subjectCode, base.semester, base.branch, base.category, actor.id, actor.departmentId, allSubjects[0] ?? null, sectionId ?? null, Boolean(collegeWide), Boolean(sequentialUnlock), nextSort?.nextOrder ?? 0]
       );
       for (const sid of allSubjects) {
         await tx.execute(`INSERT INTO "course_subjects" ("id", "course_id", "subject_id") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [randomUUID(), courseId, sid]);
@@ -357,6 +361,68 @@ export class CoursesController {
     return { sectionId };
   }
 
+  @Post('reorder')
+  async reorderCourses(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      courseIds: z.array(identifier).min(1).max(200).optional(),
+      courseId: identifier.optional(),
+      direction: z.enum(['up', 'down', 'top', 'bottom']).optional(),
+      statusFilter: z.string().optional()
+    }), body);
+    if (!data.courseIds && !(data.courseId && data.direction)) {
+      throw new BadRequestException('Provide courseIds or courseId with direction');
+    }
+
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 1);
+      const statusClause = data.statusFilter
+        ? ` AND c."status"::text = $${sc.params.length + 1}`
+        : ` AND c."status" NOT IN ('DELETED', 'ARCHIVED')`;
+      const params = data.statusFilter ? [...sc.params, data.statusFilter] : [...sc.params];
+      const rows = await tx.queryAll<{ id: string }>(
+        `SELECT c."id" FROM "Course" c
+         WHERE ${sc.sql}${statusClause}
+         ORDER BY COALESCE(c."sort_order", 1000000) ASC, c."createdAt" DESC`,
+        params
+      );
+      const orderedIds = rows.map(r => r.id);
+      let nextOrder: string[];
+      if (data.courseIds) {
+        const requested = new Set(data.courseIds);
+        const scopedSet = new Set(orderedIds);
+        nextOrder = [
+          ...data.courseIds.filter(id => scopedSet.has(id)),
+          ...orderedIds.filter(id => !requested.has(id))
+        ];
+      } else {
+        const idx = orderedIds.indexOf(data.courseId!);
+        if (idx === -1) throw new ForbiddenException('Course not found in your scope');
+        nextOrder = [...orderedIds];
+        const [item] = nextOrder.splice(idx, 1);
+        const target =
+          data.direction === 'up' ? Math.max(0, idx - 1)
+            : data.direction === 'down' ? Math.min(nextOrder.length, idx + 1)
+              : data.direction === 'top' ? 0
+                : nextOrder.length;
+        nextOrder.splice(target, 0, item);
+      }
+
+      if (nextOrder.length > 0) {
+        const positions = nextOrder.map((_, idx) => idx + 1);
+        await tx.execute(
+          `UPDATE "Course" AS c
+           SET "sort_order" = v."pos"
+           FROM UNNEST($1::text[], $2::int[]) AS v("id", "pos")
+           WHERE c."id" = v."id"`,
+          [nextOrder, positions]
+        );
+      }
+      return { courseIds: nextOrder };
+    });
+  }
+
   @Get('counts')
   async counts(@Req() req: AuthRequest) {
     const sc = scopeSql(userFrom(req), 'c', 1);
@@ -369,24 +435,71 @@ export class CoursesController {
 
   @Patch(':id')
   async edit(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
-    const data = input(courseInput.partial().strict(), body);
+    const data = input(courseInput.extend({
+      sequentialUnlock: z.boolean(),
+      collegeWide: z.boolean(),
+      subjectId: identifier.nullable()
+    }).partial().strict(), body);
+    const colMap: Record<string, string> = {
+      title: 'title',
+      description: 'description',
+      subjectCode: 'subjectCode',
+      semester: 'semester',
+      branch: 'branch',
+      category: 'category',
+      sequentialUnlock: 'sequential_unlock',
+      collegeWide: 'college_wide',
+      subjectId: 'subject_id'
+    };
     const entries = Object.entries(data).filter(([, v]) => v !== undefined);
     const actor = userFrom(req);
     const sc = scopeSql(actor, 'c', entries.length + 2);
-    const sets = entries.map(([k], idx) => `"${k}" = $${idx + 1}`).join(', ');
+    const sets = entries.map(([k], idx) => `"${colMap[k] ?? k}" = $${idx + 1}`).join(', ');
     if (!sets) return { id };
-    const count = await this.db.execute(
-      `UPDATE "Course" c SET ${sets} WHERE c."id" = $${entries.length + 1} AND c."status" = 'DRAFT' AND (${sc.sql})`,
+    const updated = await this.db.queryOne<CourseRecord>(
+      `UPDATE "Course" c SET ${sets}
+       WHERE c."id" = $${entries.length + 1}
+         AND c."status" NOT IN ('DELETED', 'ARCHIVED')
+         AND (${sc.sql})
+       RETURNING *`,
       [...entries.map(([, v]) => v), id, ...sc.params]
     );
-    if (!count) throw new ConflictException('No editable draft in your course scope');
-    return { id };
+    if (!updated) throw new ConflictException('No editable course in your scope');
+    return updated;
+  }
+
+  private async permanentlyDeleteCourseRecords(tx: QueryClient, courseId: string) {
+    await tx.execute(
+      `DELETE FROM "Progress"
+       WHERE "lessonId" IN (SELECT "id" FROM "Lesson" WHERE "courseId" = $1)`,
+      [courseId]
+    );
+    await tx.execute(
+      `DELETE FROM "Submission"
+       WHERE "assignmentId" IN (SELECT "id" FROM "Assignment" WHERE "courseId" = $1)`,
+      [courseId]
+    );
+    await tx.execute(`DELETE FROM "Media" WHERE "courseId" = $1`, [courseId]);
+    await tx.execute(`DELETE FROM "PracticalRecord" WHERE "courseId" = $1`, [courseId]);
+    await tx.execute(`DELETE FROM "Enrollment" WHERE "courseId" = $1`, [courseId]);
+    await tx.execute(`DELETE FROM "Assignment" WHERE "courseId" = $1`, [courseId]);
+    await tx.execute(`DELETE FROM "Requirement" WHERE "courseId" = $1`, [courseId]);
+    await tx.execute(`DELETE FROM "Lesson" WHERE "courseId" = $1`, [courseId]);
+    return tx.execute(`DELETE FROM "Course" WHERE "id" = $1`, [courseId]);
+  }
+
+  @Delete(':id')
+  removePermanently(@Req() req: AuthRequest, @Param('id') id: string) {
+    return this.lifecycle(req, id, { action: 'permanent_delete' });
   }
 
   @Post(':id/lifecycle')
   async lifecycle(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
-    const { action } = input(z.object({ action: z.enum(['delete', 'restore', 'hide', 'archive', 'unpublish', 'publish']) }), body);
+    const { action } = input(
+      z.object({ action: z.enum(['delete', 'restore', 'permanent_delete', 'hide', 'archive', 'unpublish', 'publish']) }),
+      body
+    );
     return this.db.transaction(async tx => {
       const sc = scopeSql(actor, 'c', 2);
       const course = await tx.queryOne<CourseRecord & { lessonCount: string }>(
@@ -397,6 +510,20 @@ export class CoursesController {
       if (!course) throw new ForbiddenException();
       const authority = has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL', 'HOD');
       if (!authority && !(action === 'delete' && course.status === 'DRAFT')) throw new ForbiddenException();
+
+      if (action === 'permanent_delete') {
+        if (course.status !== 'DELETED') {
+          throw new ConflictException('Delete the course first before deleting it permanently');
+        }
+        await tx.execute(
+          `INSERT INTO "Audit" ("id", "actorId", "target", "action") VALUES ($1, $2, $3, 'COURSE_PERMANENT_DELETE')`,
+          [randomUUID(), actor.id, id]
+        );
+        const deleted = await this.permanentlyDeleteCourseRecords(tx, id);
+        if (!deleted) throw new ConflictException('Course changed concurrently');
+        return { id, status: 'PERMANENTLY_DELETED', deleted: true };
+      }
+
       const targets = { delete: 'DELETED', restore: course.status === 'HIDDEN' ? 'PUBLISHED' : 'DRAFT', hide: 'HIDDEN', archive: 'ARCHIVED', unpublish: 'DRAFT', publish: 'PUBLISHED' } as const;
       const sources: Record<typeof action, CourseStatus[]> = {
         delete: ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED', 'ACTIVE', 'COMPLETED', 'HIDDEN', 'ARCHIVED'],
@@ -493,6 +620,126 @@ export class CoursesController {
     }, 'SERIALIZABLE');
   }
 
+  @Post(':id/lessons/reorder')
+  async reorderLessons(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      lessonIds: z.array(identifier).min(1).max(500).optional(),
+      lessonId: identifier.optional(),
+      unit: z.string().trim().min(1).max(120).optional(),
+      direction: z.enum(['up', 'down', 'top', 'bottom']).optional()
+    }), body);
+    if (!data.lessonIds && !(data.direction && (data.lessonId || data.unit))) {
+      throw new BadRequestException('Provide lessonIds or lessonId/unit with direction');
+    }
+
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne(
+        `SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" NOT IN ('DELETED', 'ARCHIVED')`,
+        [id, ...sc.params]
+      );
+      if (!course) throw new ForbiddenException('Course outside scope or archived');
+
+      const lessons = await tx.queryAll<{ id: string; unit: string; position: number }>(
+        `SELECT "id", "unit", "position" FROM "Lesson" WHERE "courseId" = $1 ORDER BY "position" ASC`,
+        [id]
+      );
+      if (!lessons.length) return { lessonIds: [] };
+
+      let orderedIds = lessons.map(l => l.id);
+      if (data.lessonIds) {
+        const validSet = new Set(orderedIds);
+        const picked = new Set(data.lessonIds);
+        orderedIds = [
+          ...data.lessonIds.filter(lid => validSet.has(lid)),
+          ...orderedIds.filter(lid => !picked.has(lid))
+        ];
+      } else if (data.lessonId && data.direction) {
+        const idx = orderedIds.indexOf(data.lessonId);
+        if (idx === -1) throw new NotFoundException('Lesson not found in this course');
+        const [item] = orderedIds.splice(idx, 1);
+        const target =
+          data.direction === 'up' ? Math.max(0, idx - 1)
+            : data.direction === 'down' ? Math.min(orderedIds.length, idx + 1)
+              : data.direction === 'top' ? 0
+                : orderedIds.length;
+        orderedIds.splice(target, 0, item);
+      } else if (data.unit && data.direction) {
+        const groups: { unit: string; ids: string[] }[] = [];
+        for (const l of lessons) {
+          const last = groups.at(-1);
+          if (last && last.unit === l.unit) last.ids.push(l.id);
+          else groups.push({ unit: l.unit, ids: [l.id] });
+        }
+        const unitIdx = groups.findIndex(g => g.unit === data.unit);
+        if (unitIdx === -1) throw new NotFoundException('Unit not found in this course');
+        const [unitGroup] = groups.splice(unitIdx, 1);
+        const target =
+          data.direction === 'up' ? Math.max(0, unitIdx - 1)
+            : data.direction === 'down' ? Math.min(groups.length, unitIdx + 1)
+              : data.direction === 'top' ? 0
+                : groups.length;
+        groups.splice(target, 0, unitGroup);
+        orderedIds = groups.flatMap(g => g.ids);
+      }
+
+      // Shift to negative temp positions to avoid unique constraint collision on ("courseId", "position")
+      await tx.execute(`UPDATE "Lesson" SET "position" = -"position" - 100000 WHERE "courseId" = $1`, [id]);
+      const positions = orderedIds.map((_, idx) => idx + 1);
+      await tx.execute(
+        `UPDATE "Lesson" AS l
+         SET "position" = v."pos"
+         FROM UNNEST($1::text[], $2::int[]) AS v("id", "pos")
+         WHERE l."id" = v."id" AND l."courseId" = $3`,
+        [orderedIds, positions, id]
+      );
+      return { lessonIds: orderedIds };
+    }, 'SERIALIZABLE');
+  }
+
+  @Patch(':id/structure')
+  async updateStructure(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      oldUnit: z.string().trim().min(1).max(120).optional(),
+      newUnit: z.string().trim().min(1).max(120).optional(),
+      unit: z.string().trim().min(1).max(120).optional(),
+      oldChapter: z.string().trim().min(1).max(120).optional(),
+      newChapter: z.string().trim().min(1).max(120).optional()
+    }), body);
+    const sc = scopeSql(actor, 'c', 2);
+    const course = await this.db.queryOne(
+      `SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" NOT IN ('DELETED', 'ARCHIVED')`,
+      [id, ...sc.params]
+    );
+    if (!course) throw new ForbiddenException('This course is outside your scope or archived');
+
+    let updatedCount = 0;
+    if (data.oldUnit && data.newUnit) {
+      updatedCount += await this.db.execute(
+        `UPDATE "Lesson" SET "unit" = $1 WHERE "courseId" = $2 AND "unit" = $3`,
+        [data.newUnit, id, data.oldUnit]
+      );
+    }
+    if (data.oldChapter && data.newChapter) {
+      if (data.unit) {
+        updatedCount += await this.db.execute(
+          `UPDATE "Lesson" SET "chapter" = $1 WHERE "courseId" = $2 AND "unit" = $3 AND "chapter" = $4`,
+          [data.newChapter, id, data.unit, data.oldChapter]
+        );
+      } else {
+        updatedCount += await this.db.execute(
+          `UPDATE "Lesson" SET "chapter" = $1 WHERE "courseId" = $2 AND "chapter" = $3`,
+          [data.newChapter, id, data.oldChapter]
+        );
+      }
+    }
+    return { updatedCount };
+  }
+
   @Patch(':id/lessons/:lessonId')
   async updateLesson(@Req() req: AuthRequest, @Param('id') id: string, @Param('lessonId') lessonId: string, @Body() body: unknown) {
     const actor = userFrom(req);
@@ -504,7 +751,7 @@ export class CoursesController {
       duration: z.number().int().min(1).max(86400)
     }).partial().strict(), body);
     const sc = scopeSql(actor, 'c', 2);
-    const course = await this.db.queryOne(`SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" IN ('DRAFT', 'PUBLISHED', 'ACTIVE')`, [id, ...sc.params]);
+    const course = await this.db.queryOne(`SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" NOT IN ('DELETED', 'ARCHIVED')`, [id, ...sc.params]);
     if (!course) throw new ForbiddenException('This course is outside your scope or cannot be edited');
     const entries = Object.entries(data).filter(([, v]) => v !== undefined);
     if (!entries.length) return { id: lessonId };
@@ -515,6 +762,47 @@ export class CoursesController {
     );
     if (!count) throw new BadRequestException('Lesson not found in this course');
     return { id: lessonId };
+  }
+
+  @Delete(':id/lessons/:lessonId')
+  async deleteLesson(@Req() req: AuthRequest, @Param('id') id: string, @Param('lessonId') lessonId: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    return this.db.transaction(async tx => {
+      const sc = scopeSql(actor, 'c', 2);
+      const course = await tx.queryOne(
+        `SELECT c."id" FROM "Course" c WHERE c."id" = $1 AND (${sc.sql}) AND c."status" NOT IN ('DELETED', 'ARCHIVED')`,
+        [id, ...sc.params]
+      );
+      if (!course) throw new ForbiddenException('Course outside scope or archived');
+      const lesson = await tx.queryOne<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2`,
+        [lessonId, id]
+      );
+      if (!lesson) throw new NotFoundException('Lesson not found in this course');
+
+      await tx.execute(`DELETE FROM "Progress" WHERE "lessonId" = $1`, [lessonId]);
+      await tx.execute(`DELETE FROM "_LessonToRequirement" WHERE "A" = $1`, [lessonId]);
+      await tx.execute(`UPDATE "Media" SET "lessonId" = NULL WHERE "lessonId" = $1`, [lessonId]);
+      await tx.execute(`UPDATE "course_documents" SET "lesson_id" = NULL WHERE "lesson_id" = $1`, [lessonId]);
+      await tx.execute(`DELETE FROM "video_assets" WHERE "lesson_id" = $1`, [lessonId]);
+      await tx.execute(`DELETE FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2`, [lessonId, id]);
+
+      const remaining = await tx.queryAll<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "courseId" = $1 ORDER BY "position" ASC`,
+        [id]
+      );
+      if (remaining.length > 0) {
+        await tx.execute(`UPDATE "Lesson" SET "position" = -"position" - 100000 WHERE "courseId" = $1`, [id]);
+        await tx.execute(
+          `UPDATE "Lesson" AS l SET "position" = v."pos"
+           FROM UNNEST($1::text[], $2::int[]) AS v("id", "pos")
+           WHERE l."id" = v."id" AND l."courseId" = $3`,
+          [remaining.map(r => r.id), remaining.map((_, idx) => idx + 1), id]
+        );
+      }
+      return { deleted: true, id: lessonId };
+    }, 'SERIALIZABLE');
   }
 
   @Post(':id/allocate-all')

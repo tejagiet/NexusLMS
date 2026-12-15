@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Inject, Module, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, Module, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { AcademicScopeService, comparePin } from './academic-scope.service';
 import { AuthGuard, AuthRequest } from './auth';
-import { Db, has, identifier, input, institution, userFrom } from './core';
+import { type Actor, Db, has, identifier, input, institution, type QueryClient, userFrom } from './core';
 import { videoCompletionPercent } from './rules';
 import { FACULTY_RESPONSIBILITIES, type FacultyResponsibility, PHYSICAL_NOTE_SCHEDULES, type PhysicalNoteSchedule, SUBJECT_TYPES, type SubjectType } from './types';
 
@@ -696,6 +696,421 @@ export class AcademicStructureController {
       );
     }
     return section;
+  }
+
+  private async resolvePromotionTarget(
+    tx: QueryClient,
+    section: {
+      id: string; name: string; semester: string; branchId: string;
+      academicYearId: string | null; yearOfStudyId: string | null; semesterId: string | null;
+      semNum: number | null; yosNum: number | null;
+    },
+    opts: { promotionType: 'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM'; targetAcademicYearId?: string; targetSemesterId?: string }
+  ): Promise<{ id: string; number: number; name: string; yearOfStudyId: string; yosNumber: number; academicYearId: string; ayLabel: string } | { skippedReason: string }> {
+    if (opts.promotionType === 'CUSTOM') {
+      if (!opts.targetSemesterId) {
+        throw new BadRequestException('Select a target semester for custom promotion');
+      }
+      const chosen = await tx.queryOne<{
+        id: string; number: number; name: string; yearOfStudyId: string; yosNumber: number; academicYearId: string; ayLabel: string;
+      }>(
+        `SELECT s."id", s."number", s."name", yos."id" AS "yearOfStudyId", yos."number" AS "yosNumber",
+                ay."id" AS "academicYearId", ay."label" AS "ayLabel"
+         FROM "semesters" s
+         JOIN "years_of_study" yos ON yos."id" = s."year_of_study_id"
+         JOIN "academic_years" ay ON ay."id" = yos."academic_year_id"
+         WHERE s."id" = $1`,
+        [opts.targetSemesterId]
+      );
+      if (!chosen) throw new NotFoundException('Target semester not found');
+      return chosen;
+    }
+
+    const fallbackAy = await tx.queryOne<{ id: string }>(
+      `SELECT "id" FROM "academic_years" ORDER BY "active" DESC, "label" DESC LIMIT 1`
+    );
+    const targetAyId = opts.targetAcademicYearId ?? section.academicYearId ?? fallbackAy?.id;
+    if (!targetAyId) {
+      return { skippedReason: 'No academic year configured' };
+    }
+
+    const candidates = await tx.queryAll<{
+      id: string; number: number; name: string; yearOfStudyId: string; yosNumber: number; academicYearId: string; ayLabel: string;
+    }>(
+      `SELECT s."id", s."number", s."name", yos."id" AS "yearOfStudyId", yos."number" AS "yosNumber",
+              ay."id" AS "academicYearId", ay."label" AS "ayLabel"
+       FROM "semesters" s
+       JOIN "years_of_study" yos ON yos."id" = s."year_of_study_id"
+       JOIN "academic_years" ay ON ay."id" = yos."academic_year_id"
+       WHERE ay."id" = $1
+       ORDER BY yos."number" ASC, s."number" ASC`,
+      [targetAyId]
+    );
+    if (!candidates.length) {
+      return { skippedReason: 'Target academic year has no semesters configured' };
+    }
+
+    let currentSemNum = section.semNum;
+    if (currentSemNum === null) {
+      const m = section.semester.match(/(\d+)/);
+      if (m) currentSemNum = Number(m[1]);
+      else if (/first/i.test(section.semester)) currentSemNum = 1;
+      else if (/second/i.test(section.semester)) currentSemNum = 3;
+      else if (/third|final/i.test(section.semester)) currentSemNum = 5;
+      else currentSemNum = 0;
+    }
+    const currentYosNum = section.yosNum ?? (currentSemNum <= 2 ? 1 : currentSemNum <= 4 ? 2 : 3);
+
+    if (opts.promotionType === 'NEXT_YEAR') {
+      const next = candidates.find(c => c.yosNumber > currentYosNum);
+      if (!next) {
+        return { skippedReason: 'Already at the final year of study' };
+      }
+      return next;
+    }
+
+    const nextSem = candidates.find(c => c.number > currentSemNum);
+    if (!nextSem) {
+      return { skippedReason: 'Already at the final semester' };
+    }
+    return nextSem;
+  }
+
+  private async promoteSingleSectionTx(
+    tx: QueryClient,
+    actor: Actor,
+    section: {
+      id: string; name: string; semester: string; branchId: string; departmentId: string;
+      academicYearId: string | null; yearOfStudyId: string | null; semesterId: string | null;
+      semNum: number | null; yosNum: number | null;
+    },
+    opts: {
+      promotionType: 'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM';
+      targetAcademicYearId?: string;
+      targetSemesterId?: string;
+      mode: 'rollover' | 'in_place';
+      copyClassTeacher: boolean;
+      deactivateSourceSection: boolean;
+    }
+  ) {
+    const resolved = await this.resolvePromotionTarget(tx, section, opts);
+    if ('skippedReason' in resolved) {
+      return {
+        skipped: true as const,
+        sourceSectionId: section.id,
+        sectionName: section.name,
+        sourceSemester: section.semester,
+        reason: resolved.skippedReason
+      };
+    }
+    if (section.semester === resolved.name && (section.academicYearId ?? resolved.academicYearId) === resolved.academicYearId && section.semesterId === resolved.id) {
+      return {
+        skipped: true as const,
+        sourceSectionId: section.id,
+        sectionName: section.name,
+        sourceSemester: section.semester,
+        reason: `Section ${section.name} is already in ${resolved.name}`
+      };
+    }
+
+    const studentRows = await tx.queryAll<{ id: string }>(
+      `SELECT DISTINCT u."id"
+       FROM "User" u
+       WHERE 'STUDENT'::"Role" = ANY(u."roles")
+         AND (
+           u."sectionId" = $1
+           OR EXISTS (SELECT 1 FROM "student_section_assignments" ssa WHERE ssa."student_id" = u."id" AND ssa."section_id" = $1 AND ssa."active" = TRUE)
+         )`,
+      [section.id]
+    );
+    const studentIds = studentRows.map(r => r.id);
+
+    let destSectionId = section.id;
+    let createdNewSection = false;
+
+    if (opts.mode === 'in_place') {
+      const collision = await tx.queryOne<{ id: string }>(
+        `SELECT "id" FROM "AcademicSection"
+         WHERE "branchId" = $1 AND "semester" = $2 AND "name" = $3 AND "id" <> $4`,
+        [section.branchId, resolved.name, section.name, section.id]
+      );
+      if (collision) {
+        throw new ConflictException(`Section "${section.name}" already exists in ${resolved.name}. Use Rollover mode to merge students safely.`);
+      }
+      await tx.execute(
+        `UPDATE "AcademicSection"
+         SET "semester" = $2, "academic_year_id" = $3, "year_of_study_id" = $4, "semester_id" = $5, "active" = TRUE
+         WHERE "id" = $1`,
+        [section.id, resolved.name, resolved.academicYearId, resolved.yearOfStudyId, resolved.id]
+      );
+      await tx.execute(
+        `UPDATE "student_section_assignments"
+         SET "academic_year_id" = $2, "semester_id" = $3
+         WHERE "section_id" = $1 AND "active" = TRUE`,
+        [section.id, resolved.academicYearId, resolved.id]
+      );
+    } else {
+      const existing = await tx.queryOne<{ id: string }>(
+        `SELECT "id" FROM "AcademicSection" WHERE "branchId" = $1 AND "semester" = $2 AND "name" = $3 LIMIT 1`,
+        [section.branchId, resolved.name, section.name]
+      );
+      if (existing) {
+        destSectionId = existing.id;
+        await tx.execute(
+          `UPDATE "AcademicSection"
+           SET "academic_year_id" = $2, "year_of_study_id" = $3, "semester_id" = $4, "active" = TRUE
+           WHERE "id" = $1`,
+          [destSectionId, resolved.academicYearId, resolved.yearOfStudyId, resolved.id]
+        );
+      } else {
+        destSectionId = randomUUID();
+        createdNewSection = true;
+        await tx.execute(
+          `INSERT INTO "AcademicSection" ("id", "branchId", "name", "semester", "academic_year_id", "year_of_study_id", "semester_id", "active")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)`,
+          [destSectionId, section.branchId, section.name, resolved.name, resolved.academicYearId, resolved.yearOfStudyId, resolved.id]
+        );
+      }
+
+      if (destSectionId !== section.id && studentIds.length > 0) {
+        await tx.execute(
+          `UPDATE "student_section_assignments"
+           SET "active" = FALSE, "end_date" = NOW()
+           WHERE "student_id" = ANY($1::text[]) AND "active" = TRUE`,
+          [studentIds]
+        );
+        await tx.execute(
+          `INSERT INTO "student_section_assignments" ("id", "student_id", "section_id", "academic_year_id", "semester_id", "active", "assigned_by_id")
+           SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::boolean[], $7::text[])`,
+          [
+            studentIds.map(() => randomUUID()),
+            studentIds,
+            studentIds.map(() => destSectionId),
+            studentIds.map(() => resolved.academicYearId),
+            studentIds.map(() => resolved.id),
+            studentIds.map(() => true),
+            studentIds.map(() => actor.id)
+          ]
+        );
+        await tx.execute(
+          `UPDATE "User" SET "sectionId" = $1 WHERE "id" = ANY($2::text[])`,
+          [destSectionId, studentIds]
+        );
+      }
+
+      if (opts.copyClassTeacher && destSectionId !== section.id) {
+        const destTeacher = await tx.queryOne<{ id: string }>(
+          `SELECT "id" FROM "class_teacher_assignments" WHERE "section_id" = $1 AND "active" = TRUE LIMIT 1`,
+          [destSectionId]
+        );
+        if (!destTeacher) {
+          const srcTeacher = await tx.queryOne<{ lecturerId: string }>(
+            `SELECT "lecturer_id" AS "lecturerId" FROM "class_teacher_assignments" WHERE "section_id" = $1 AND "active" = TRUE LIMIT 1`,
+            [section.id]
+          );
+          if (srcTeacher) {
+            await tx.execute(
+              `INSERT INTO "class_teacher_assignments" ("id", "section_id", "lecturer_id", "academic_year_id", "active", "assigned_by_id")
+               VALUES ($1, $2, $3, $4, TRUE, $5)`,
+              [randomUUID(), destSectionId, srcTeacher.lecturerId, resolved.academicYearId, actor.id]
+            );
+          }
+        }
+      }
+
+      // Auto-link department subjects matching destination semester if destination section has no subjects yet
+      const destSubjectCount = await tx.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS "cnt" FROM "section_subjects" WHERE "section_id" = $1 AND "active" = TRUE`,
+        [destSectionId]
+      );
+      if ((destSubjectCount?.cnt ?? 0) === 0) {
+        const matchingSubjects = await tx.queryAll<{ id: string; maxMarks: number }>(
+          `SELECT "id", "max_marks" AS "maxMarks"
+           FROM "subjects"
+           WHERE "department_id" = $1
+             AND ("branch_id" IS NULL OR "branch_id" = $2)
+             AND "semester_id" = $3`,
+          [section.departmentId, section.branchId, resolved.id]
+        );
+        if (matchingSubjects.length > 0) {
+          await tx.execute(
+            `INSERT INTO "section_subjects" ("id", "section_id", "subject_id", "max_marks", "active")
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int[], $5::boolean[])
+             ON CONFLICT ("section_id", "subject_id") DO NOTHING`,
+            [
+              matchingSubjects.map(() => randomUUID()),
+              matchingSubjects.map(() => destSectionId),
+              matchingSubjects.map(s => s.id),
+              matchingSubjects.map(s => s.maxMarks),
+              matchingSubjects.map(() => true)
+            ]
+          );
+        }
+      }
+
+      if (opts.deactivateSourceSection && destSectionId !== section.id) {
+        await tx.execute(`UPDATE "AcademicSection" SET "active" = FALSE WHERE "id" = $1`, [section.id]);
+      }
+    }
+
+    await tx.execute(
+      `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, $3, $4)`,
+      [randomUUID(), actor.id, `PROMOTE_SECTION_${opts.promotionType}_TO_${resolved.name.toUpperCase()}`, destSectionId]
+    );
+
+    return {
+      skipped: false as const,
+      sourceSectionId: section.id,
+      destinationSectionId: destSectionId,
+      sectionName: section.name,
+      fromSemester: section.semester,
+      toSemester: resolved.name,
+      toAcademicYear: resolved.ayLabel,
+      promotedStudentsCount: studentIds.length,
+      createdNewSection,
+      mode: opts.mode
+    };
+  }
+
+  @Post('academics/sections/:id/promote')
+  async promoteSection(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const sectionId = input(identifier, id);
+    const data = input(z.object({
+      promotionType: z.enum(['NEXT_SEMESTER', 'NEXT_YEAR', 'CUSTOM']).default('NEXT_SEMESTER'),
+      targetAcademicYearId: identifier.optional(),
+      targetSemesterId: identifier.optional(),
+      mode: z.enum(['rollover', 'in_place']).default('rollover'),
+      copyClassTeacher: z.boolean().default(true),
+      deactivateSourceSection: z.boolean().default(false)
+    }), body ?? {});
+
+    return this.db.transaction(async tx => {
+      const sec = await tx.queryOne<{
+        id: string; name: string; semester: string; branchId: string; departmentId: string;
+        academicYearId: string | null; yearOfStudyId: string | null; semesterId: string | null;
+        semNum: number | null; yosNum: number | null;
+      }>(
+        `SELECT s."id", s."name", s."semester", s."branchId", b."departmentId",
+                s."academic_year_id" AS "academicYearId", s."year_of_study_id" AS "yearOfStudyId", s."semester_id" AS "semesterId",
+                sem."number" AS "semNum", yos."number" AS "yosNum"
+         FROM "AcademicSection" s
+         JOIN "Branch" b ON b."id" = s."branchId"
+         LEFT JOIN "semesters" sem ON sem."id" = s."semester_id"
+         LEFT JOIN "years_of_study" yos ON yos."id" = COALESCE(sem."year_of_study_id", s."year_of_study_id")
+         WHERE s."id" = $1`,
+        [sectionId]
+      );
+      if (!sec) throw new NotFoundException('Section not found');
+      await this.scopeService.assertDepartmentAuthority(actor, sec.departmentId);
+
+      const res = await this.promoteSingleSectionTx(tx, actor, sec, {
+        promotionType: data.promotionType ?? 'NEXT_SEMESTER',
+        targetAcademicYearId: data.targetAcademicYearId,
+        targetSemesterId: data.targetSemesterId,
+        mode: data.mode ?? 'rollover',
+        copyClassTeacher: data.copyClassTeacher ?? true,
+        deactivateSourceSection: data.deactivateSourceSection ?? false
+      });
+      if (res.skipped) {
+        throw new BadRequestException(res.reason);
+      }
+      return res;
+    });
+  }
+
+  @Post('academics/branches/:id/promote')
+  async promoteBranch(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const branchId = input(identifier, id);
+    const data = input(z.object({
+      promotionType: z.enum(['NEXT_SEMESTER', 'NEXT_YEAR', 'CUSTOM']).default('NEXT_SEMESTER'),
+      targetAcademicYearId: identifier.optional(),
+      targetSemesterId: identifier.optional(),
+      sourceSemesterId: identifier.optional(),
+      includeSubBranches: z.boolean().default(true),
+      mode: z.enum(['rollover', 'in_place']).default('rollover'),
+      copyClassTeacher: z.boolean().default(true),
+      deactivateSourceSection: z.boolean().default(false)
+    }), body ?? {});
+
+    return this.db.transaction(async tx => {
+      const branch = await tx.queryOne<{ id: string; name: string; departmentId: string }>(
+        `SELECT "id", "name", "departmentId" FROM "Branch" WHERE "id" = $1`,
+        [branchId]
+      );
+      if (!branch) throw new NotFoundException('Branch not found');
+      await this.scopeService.assertDepartmentAuthority(actor, branch.departmentId);
+
+      const params: unknown[] = [branchId];
+      const branchClause = data.includeSubBranches
+        ? `(s."branchId" = $1 OR b."parentId" = $1)`
+        : `s."branchId" = $1`;
+      const semClause = data.sourceSemesterId
+        ? ` AND s."semester_id" = $${params.push(data.sourceSemesterId)}`
+        : '';
+
+      const sections = await tx.queryAll<{
+        id: string; name: string; semester: string; branchId: string; departmentId: string;
+        academicYearId: string | null; yearOfStudyId: string | null; semesterId: string | null;
+        semNum: number | null; yosNum: number | null;
+      }>(
+        `SELECT s."id", s."name", s."semester", s."branchId", b."departmentId",
+                s."academic_year_id" AS "academicYearId", s."year_of_study_id" AS "yearOfStudyId", s."semester_id" AS "semesterId",
+                sem."number" AS "semNum", yos."number" AS "yosNum"
+         FROM "AcademicSection" s
+         JOIN "Branch" b ON b."id" = s."branchId"
+         LEFT JOIN "semesters" sem ON sem."id" = s."semester_id"
+         LEFT JOIN "years_of_study" yos ON yos."id" = COALESCE(sem."year_of_study_id", s."year_of_study_id")
+         WHERE ${branchClause} AND s."active" = TRUE${semClause}
+         ORDER BY COALESCE(sem."number", 0) DESC, s."name" ASC`,
+        params
+      );
+      if (!sections.length) {
+        throw new NotFoundException('No active sections found in this branch matching the filter');
+      }
+
+      const promoted: Array<{
+        sourceSectionId: string; destinationSectionId: string; sectionName: string;
+        fromSemester: string; toSemester: string; toAcademicYear: string; promotedStudentsCount: number;
+      }> = [];
+      const skipped: Array<{ sourceSectionId: string; sectionName: string; sourceSemester: string; reason: string }> = [];
+
+      for (const sec of sections) {
+        const res = await this.promoteSingleSectionTx(tx, actor, sec, {
+          promotionType: data.promotionType ?? 'NEXT_SEMESTER',
+          targetAcademicYearId: data.targetAcademicYearId,
+          targetSemesterId: data.targetSemesterId,
+          mode: data.mode ?? 'rollover',
+          copyClassTeacher: data.copyClassTeacher ?? true,
+          deactivateSourceSection: data.deactivateSourceSection ?? false
+        });
+        if (res.skipped) {
+          skipped.push({
+            sourceSectionId: res.sourceSectionId,
+            sectionName: res.sectionName,
+            sourceSemester: res.sourceSemester,
+            reason: res.reason
+          });
+        } else {
+          promoted.push(res);
+        }
+      }
+
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, $3, $4)`,
+        [randomUUID(), actor.id, `PROMOTE_BRANCH_${data.promotionType}`, branchId]
+      );
+
+      return {
+        branchId,
+        branchName: branch.name,
+        promotedCount: promoted.length,
+        totalStudentsMoved: promoted.reduce((acc, p) => acc + p.promotedStudentsCount, 0),
+        promoted,
+        skipped
+      };
+    });
   }
 
   @Get('academics/subjects')

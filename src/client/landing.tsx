@@ -8,7 +8,6 @@ import {
   ClipboardCheck,
   Download,
   FileText,
-  GraduationCap,
   Layers,
   Lock,
   Moon,
@@ -234,7 +233,7 @@ export function Landing() {
         <div className="landing-container landing-nav-inner">
           <Link to="/" className="brand">
             <span className="brand-mark">
-              <GraduationCap size={22} />
+              <img src="/nexus-logo.png" alt="NEXUS LMS" />
             </span>
             <div>
               <strong>

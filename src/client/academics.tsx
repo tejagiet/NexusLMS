@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Award, BookOpen, Building2, CalendarDays, CheckCircle2, ClipboardList, Download, FileText, GraduationCap, Layers, RefreshCw, Users } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, Award, BookOpen, Building2, CalendarDays, CheckCircle2, ClipboardList, Download, FileText, GraduationCap, Layers, RefreshCw, Users } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useAcademicContext } from './academic-context';
@@ -13,7 +13,7 @@ export type HierarchyTree = {
     branches: {
       id: string; name: string; parentId: string | null;
       sections: {
-        id: string; name: string; semester: string;
+        id: string; name: string; semester: string; active?: boolean;
         academicYear: { id: string; label: string } | null;
         yearOfStudy: { id: string; number: number; name: string } | null;
         semesterRef: { id: string; number: number; name: string } | null;
@@ -92,6 +92,36 @@ export function AcademicExplorer({ role }: { role: string }) {
   const years = tree.data?.academicYears ?? [];
   const activeYear = years.find(y => y.id === ctx.academicYearId) ?? years[0];
   const semesters = activeYear?.yearsOfStudy.flatMap(y => y.semesters.map(s => ({ ...s, yearName: y.name }))) ?? [];
+  const allYearSemesters = years.flatMap(y =>
+    y.yearsOfStudy.flatMap(yos => yos.semesters.map(s => ({ ...s, yearLabel: y.label, yearName: yos.name })))
+  );
+
+  const [promotingSectionId, setPromotingSectionId] = useState<string | null>(null);
+  const [secPromoType, setSecPromoType] = useState<'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM'>('NEXT_SEMESTER');
+  const [secTargetYearId, setSecTargetYearId] = useState('');
+  const [secTargetSemId, setSecTargetSemId] = useState('');
+  const [secPromoMode, setSecPromoMode] = useState<'rollover' | 'in_place'>('rollover');
+  const [secKeepTeacher, setSecKeepTeacher] = useState(true);
+  const [secArchiveOld, setSecArchiveOld] = useState(false);
+  const [promoNotice, setPromoNotice] = useState('');
+  const [promoError, setPromoError] = useState('');
+
+  const [branchPromoId, setBranchPromoId] = useState('');
+  const [branchPromoType, setBranchPromoType] = useState<'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM'>('NEXT_SEMESTER');
+  const [branchSourceSemId, setBranchSourceSemId] = useState('');
+  const [branchTargetYearId, setBranchTargetYearId] = useState('');
+  const [branchTargetSemId, setBranchTargetSemId] = useState('');
+  const [branchIncludeSubs, setBranchIncludeSubs] = useState(true);
+  const [branchPromoMode, setBranchPromoMode] = useState<'rollover' | 'in_place'>('rollover');
+  const [branchKeepTeacher, setBranchKeepTeacher] = useState(true);
+  const [branchArchiveOld, setBranchArchiveOld] = useState(false);
+  const [branchPromoResult, setBranchPromoResult] = useState<{
+    branchName: string;
+    promotedCount: number;
+    totalStudentsMoved: number;
+    promoted: { sectionName: string; fromSemester: string; toSemester: string; toAcademicYear: string; promotedStudentsCount: number }[];
+    skipped: { sectionName: string; sourceSemester: string; reason: string }[];
+  } | null>(null);
 
   return (
     <>
@@ -146,38 +176,256 @@ export function AcademicExplorer({ role }: { role: string }) {
             </div>
           </section>
 
-          <section className="panel">
-            <h3>Sections in {activeBranch?.name ?? activeDept?.name ?? 'Department'}</h3>
+          <section className="panel stack">
+            <div className="panel-head" style={{ marginBottom: 0 }}>
+              <h3>Sections in {activeBranch?.name ?? activeDept?.name ?? 'Department'}</h3>
+              <span className="pill">{sections.length} sections</span>
+            </div>
+            {promoNotice && <div className="notice">{promoNotice}</div>}
+            {promoError && <ErrorMessage error={promoError} />}
             {!sections.length ? (
               <Empty title="No sections configured in this branch yet" />
             ) : (
               <div className="course-grid">
-                {sections.map(sec => (
-                  <article className="panel" key={sec.id}>
-                    <span className="pill">{sec.academicYear?.label ?? '2026-2027'}</span>
-                    <h4>{sec.name}</h4>
-                    <p className="muted">{sec.yearOfStudy?.name ? `${sec.yearOfStudy.name} · ` : ''}{sec.semesterRef?.name ?? sec.semester}</p>
-                    <p className="muted">Class Teacher: {sec.classTeacherAssignments[0]?.lecturer.name ?? 'Unassigned'}</p>
-                    <div className="course-meta">
-                      <span><Users size={14} /> {sec._count.studentAssignments} students</span>
-                      <span><BookOpen size={14} /> {sec._count.sectionSubjects} subjects</span>
-                    </div>
-                    <button
-                      className="primary"
-                      onClick={() => {
-                        if (activeDept) ctx.setField('departmentId', activeDept.id);
-                        if (activeBranch) ctx.setField('branchId', activeBranch.id);
-                        ctx.setField('sectionId', sec.id);
-                        navigate(`/sections/${sec.id}/overview`);
-                      }}
-                    >
-                      Open Section Workspace <ArrowRight size={15} />
-                    </button>
-                  </article>
-                ))}
+                {sections.map(sec => {
+                  const isPromoting = promotingSectionId === sec.id;
+                  return (
+                    <article className="panel stack" key={sec.id} style={{ gap: 10 }}>
+                      <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                        <span className="pill">{sec.academicYear?.label ?? '2026-2027'}</span>
+                        {sec.active === false && <span className="badge-muted">Archived</span>}
+                      </div>
+                      <div>
+                        <h4>{sec.name}</h4>
+                        <p className="muted" style={{ margin: '4px 0' }}>{sec.yearOfStudy?.name ? `${sec.yearOfStudy.name} · ` : ''}{sec.semesterRef?.name ?? sec.semester}</p>
+                        <p className="muted" style={{ margin: 0 }}>Class Teacher: {sec.classTeacherAssignments[0]?.lecturer.name ?? 'Unassigned'}</p>
+                      </div>
+                      <div className="course-meta">
+                        <span><Users size={14} /> {sec._count.studentAssignments} students</span>
+                        <span><BookOpen size={14} /> {sec._count.sectionSubjects} subjects</span>
+                      </div>
+                      <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => {
+                            if (activeDept) ctx.setField('departmentId', activeDept.id);
+                            if (activeBranch) ctx.setField('branchId', activeBranch.id);
+                            ctx.setField('sectionId', sec.id);
+                            navigate(`/sections/${sec.id}/overview`);
+                          }}
+                        >
+                          Open Section Workspace <ArrowRight size={15} />
+                        </button>
+                        {canManage && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => {
+                              setPromoNotice('');
+                              setPromoError('');
+                              if (isPromoting) {
+                                setPromotingSectionId(null);
+                              } else {
+                                setPromotingSectionId(sec.id);
+                                setSecPromoType('NEXT_SEMESTER');
+                                setSecTargetYearId(sec.academicYear?.id ?? activeYear?.id ?? '');
+                                setSecTargetSemId(semesters[0]?.id ?? '');
+                              }
+                            }}
+                          >
+                            <ArrowUpRight size={14} /> {isPromoting ? 'Close' : 'Promote'}
+                          </button>
+                        )}
+                      </div>
+
+                      {canManage && isPromoting && (
+                        <div className="inset stack" style={{ gap: 8 }}>
+                          <strong style={{ fontSize: '.88rem' }}>Promote {sec.name}</strong>
+                          <label>
+                            Promotion Target
+                            <select value={secPromoType} onChange={e => setSecPromoType(e.target.value as 'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM')}>
+                              <option value="NEXT_SEMESTER">Next Semester</option>
+                              <option value="NEXT_YEAR">Next Year (First sem of next year)</option>
+                              <option value="CUSTOM">Custom Target Semester</option>
+                            </select>
+                          </label>
+                          <label>
+                            Target Academic Year
+                            <select value={secTargetYearId} onChange={e => setSecTargetYearId(e.target.value)}>
+                              {years.map(y => <option key={y.id} value={y.id}>{y.label}</option>)}
+                            </select>
+                          </label>
+                          {secPromoType === 'CUSTOM' && (
+                            <label>
+                              Destination Semester
+                              <select value={secTargetSemId} onChange={e => setSecTargetSemId(e.target.value)}>
+                                {allYearSemesters.map(s => (
+                                  <option key={s.id} value={s.id}>{s.yearLabel} · {s.yearName} · {s.name}</option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
+                          <label>
+                            Promotion Mode
+                            <select value={secPromoMode} onChange={e => setSecPromoMode(e.target.value as 'rollover' | 'in_place')}>
+                              <option value="rollover">Rollover (create/use next section & keep history)</option>
+                              <option value="in_place">In-Place (update existing section semester)</option>
+                            </select>
+                          </label>
+                          <label className="check">
+                            <input type="checkbox" checked={secKeepTeacher} onChange={e => setSecKeepTeacher(e.target.checked)} />
+                            Keep class teacher assignment
+                          </label>
+                          <label className="check">
+                            <input type="checkbox" checked={secArchiveOld} onChange={e => setSecArchiveOld(e.target.checked)} />
+                            Archive previous semester section after moving students
+                          </label>
+                          <Action run={async () => {
+                            setPromoNotice('');
+                            setPromoError('');
+                            try {
+                              const res = await api<{
+                                sectionName: string; fromSemester: string; toSemester: string; toAcademicYear: string; promotedStudentsCount: number;
+                              }>(`/academics/sections/${sec.id}/promote`, 'POST', {
+                                promotionType: secPromoType,
+                                ...(secTargetYearId ? { targetAcademicYearId: secTargetYearId } : {}),
+                                ...(secPromoType === 'CUSTOM' && secTargetSemId ? { targetSemesterId: secTargetSemId } : {}),
+                                mode: secPromoMode,
+                                copyClassTeacher: secKeepTeacher,
+                                deactivateSourceSection: secArchiveOld
+                              });
+                              setPromotingSectionId(null);
+                              await tree.refetch();
+                              setPromoNotice(`Promoted ${res.sectionName} (${res.fromSemester} -> ${res.toSemester}, ${res.toAcademicYear}) · ${res.promotedStudentsCount} students moved.`);
+                            } catch (err) {
+                              setPromoError(err instanceof Error ? err.message : 'Section promotion failed');
+                            }
+                          }}>
+                            <ArrowUpRight size={14} /> Confirm Section Promotion
+                          </Action>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             )}
           </section>
+
+          {canManage && branches.length > 0 && (
+            <section className="panel stack">
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <div>
+                  <h3>Promote Entire Branch to Next Semester / Year</h3>
+                  <small className="muted">Advance all active sections and their students inside a branch cleanly to the next semester, next year, or a custom academic year/semester.</small>
+                </div>
+              </div>
+              <div className="form-row">
+                <label>
+                  Branch
+                  <select value={branchPromoId || activeBranch?.id || branches[0]?.id || ''} onChange={e => setBranchPromoId(e.target.value)}>
+                    {branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+                  </select>
+                </label>
+                <label>
+                  Promote Target
+                  <select value={branchPromoType} onChange={e => setBranchPromoType(e.target.value as 'NEXT_SEMESTER' | 'NEXT_YEAR' | 'CUSTOM')}>
+                    <option value="NEXT_SEMESTER">Next Semester (each section +1 sem)</option>
+                    <option value="NEXT_YEAR">Next Year (each section +1 year)</option>
+                    <option value="CUSTOM">Custom Target Semester</option>
+                  </select>
+                </label>
+                <label>
+                  Filter Source Semester (optional)
+                  <select value={branchSourceSemId} onChange={e => setBranchSourceSemId(e.target.value)}>
+                    <option value="">All active semesters in branch</option>
+                    {allYearSemesters.map(s => (
+                      <option key={s.id} value={s.id}>{s.yearLabel} · {s.yearName} · {s.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Target Academic Year
+                  <select value={branchTargetYearId || activeYear?.id || ''} onChange={e => setBranchTargetYearId(e.target.value)}>
+                    {years.map(y => <option key={y.id} value={y.id}>{y.label}</option>)}
+                  </select>
+                </label>
+              </div>
+              <div className="form-row">
+                {branchPromoType === 'CUSTOM' && (
+                  <label>
+                    Destination Semester
+                    <select value={branchTargetSemId || semesters[0]?.id || ''} onChange={e => setBranchTargetSemId(e.target.value)}>
+                      {allYearSemesters.map(s => (
+                        <option key={s.id} value={s.id}>{s.yearLabel} · {s.yearName} · {s.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label>
+                  Promotion Mode
+                  <select value={branchPromoMode} onChange={e => setBranchPromoMode(e.target.value as 'rollover' | 'in_place')}>
+                    <option value="rollover">Rollover (create/use next section & preserve history)</option>
+                    <option value="in_place">In-Place (update existing section rows directly)</option>
+                  </select>
+                </label>
+              </div>
+              <div className="inline" style={{ flexWrap: 'wrap', gap: 16 }}>
+                <label className="check">
+                  <input type="checkbox" checked={branchIncludeSubs} onChange={e => setBranchIncludeSubs(e.target.checked)} />
+                  Include sub-branches
+                </label>
+                <label className="check">
+                  <input type="checkbox" checked={branchKeepTeacher} onChange={e => setBranchKeepTeacher(e.target.checked)} />
+                  Keep class teachers
+                </label>
+                <label className="check">
+                  <input type="checkbox" checked={branchArchiveOld} onChange={e => setBranchArchiveOld(e.target.checked)} />
+                  Archive previous semester sections
+                </label>
+              </div>
+              <div className="inline">
+                <Action run={async () => {
+                  const targetBranchId = branchPromoId || activeBranch?.id || branches[0]?.id;
+                  if (!targetBranchId) return;
+                  if (!window.confirm('Promote matching active sections and move enrolled students in this branch?')) return;
+                  setBranchPromoResult(null);
+                  const res = await api<typeof branchPromoResult>(`/academics/branches/${targetBranchId}/promote`, 'POST', {
+                    promotionType: branchPromoType,
+                    ...(branchTargetYearId || activeYear?.id ? { targetAcademicYearId: branchTargetYearId || activeYear?.id } : {}),
+                    ...(branchPromoType === 'CUSTOM' && (branchTargetSemId || semesters[0]?.id) ? { targetSemesterId: branchTargetSemId || semesters[0]?.id } : {}),
+                    ...(branchSourceSemId ? { sourceSemesterId: branchSourceSemId } : {}),
+                    includeSubBranches: branchIncludeSubs,
+                    mode: branchPromoMode,
+                    copyClassTeacher: branchKeepTeacher,
+                    deactivateSourceSection: branchArchiveOld
+                  });
+                  setBranchPromoResult(res);
+                  await tree.refetch();
+                }}>
+                  <ArrowUpRight size={15} /> Promote Branch Sections
+                </Action>
+              </div>
+              {branchPromoResult && (
+                <div className="inset stack" style={{ gap: 6 }}>
+                  <strong>
+                    {branchPromoResult.branchName}: Promoted {branchPromoResult.promotedCount} section(s) · Moved {branchPromoResult.totalStudentsMoved} student(s)
+                  </strong>
+                  {branchPromoResult.promoted.map((p, idx) => (
+                    <small key={idx} className="muted">
+                      {p.sectionName}: {p.fromSemester} -&gt; {p.toSemester} ({p.toAcademicYear}) · {p.promotedStudentsCount} students
+                    </small>
+                  ))}
+                  {branchPromoResult.skipped.map((s, idx) => (
+                    <small key={`skip-${idx}`} className="muted">
+                      Skipped {s.sectionName} ({s.sourceSemester}): {s.reason}
+                    </small>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {incomplete.data && (incomplete.data.studentsWithoutSection.length > 0 || incomplete.data.sectionsWithoutClassTeacher.length > 0 || incomplete.data.coursesWithoutSubject.length > 0) && (
             <section className="panel alert-stack">
@@ -196,6 +444,22 @@ export function AcademicExplorer({ role }: { role: string }) {
 
           {canManage && (
             <div className="academic-create-grid">
+              {['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL'].includes(role) && (
+                <article className="panel">
+                  <h3>Create Academic Year</h3>
+                  <Form text="Add academic year" submit={async f => {
+                    const obj = Object.fromEntries(f);
+                    const startIso = new Date(`${obj.startDate}T00:00:00+05:30`).toISOString();
+                    const endIso = new Date(`${obj.endDate}T23:59:59+05:30`).toISOString();
+                    await api('/academics/years', 'POST', { label: String(obj.label), startDate: startIso, endDate: endIso });
+                    await tree.refetch();
+                  }}>
+                    <Field name="label" title="Year label (e.g. 2027-2028)" />
+                    <Field name="startDate" title="Start date" type="date" defaultValue="2027-06-01" />
+                    <Field name="endDate" title="End date" type="date" defaultValue="2028-04-30" />
+                  </Form>
+                </article>
+              )}
               {['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL'].includes(role) && (
                 <article className="panel">
                   <h3>Create Department</h3>
@@ -261,6 +525,8 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
   const [selectedSubject, setSelectedSubject] = useState(ctx.subjectId);
   const [selectedPeriod, setSelectedPeriod] = useState(ctx.evaluationPeriodId);
   const [evalDrafts, setEvalDrafts] = useState<Record<string, { status: string; remarks: string; corrections: string }>>({});
+  const [evalRowBusy, setEvalRowBusy] = useState<string | null>(null);
+  const [evalRowErrors, setEvalRowErrors] = useState<Record<string, string>>({});
   const [selectedStudents, setSelectedStudents] = useState<string[]>([]);
   const [bulkStatus, setBulkStatus] = useState('RECEIVED');
   const [bulkRemarks, setBulkRemarks] = useState('');
@@ -284,8 +550,12 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
 
   const sec = overview.data?.section;
   const metrics = overview.data?.metrics;
+  const evalSubjectOptions: any[] = evalRegQ.data?.subjects ?? subjectsQ.data?.map((s: any) => s.subject) ?? [];
+  const validSelectedSubject = !selectedSubject || !evalSubjectOptions.length || evalSubjectOptions.some((s: any) => s.id === selectedSubject)
+    ? selectedSubject
+    : '';
   const activePeriodId = selectedPeriod || evalRegQ.data?.evaluationPeriod?.id || marksRegQ.data?.evaluationPeriodId || overview.data?.defaultEvaluationPeriodId || '';
-  const activeSubjectId = selectedSubject || evalRegQ.data?.subject?.id || marksRegQ.data?.subjects?.[0]?.id || subjectsQ.data?.[0]?.subjectId || sec?.subjects?.[0]?.id || '';
+  const activeSubjectId = validSelectedSubject || evalRegQ.data?.subject?.id || evalSubjectOptions[0]?.id || marksRegQ.data?.subjects?.[0]?.id || sec?.subjects?.[0]?.id || '';
   const classScopeId = sec ? `${sec.branch.id}:${sec.semester}` : '';
   const rankTargetId = rankScope === 'SECTION' ? id : rankScope === 'CLASS' ? classScopeId : rankScope === 'BRANCH' ? sec?.branch.id : sec?.department.id;
 
@@ -372,6 +642,51 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
               ) : <p className="muted">No subject faculty allocated yet.</p>}
             </section>
           </div>
+
+          {canAssignFaculty && (
+            <section className="panel stack">
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <div>
+                  <h3>Promote Section {sec.name}</h3>
+                  <small className="muted">Advance all active students in this section to the next semester or next year while preserving current records.</small>
+                </div>
+              </div>
+              <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <Action run={async () => {
+                  if (!window.confirm(`Promote Section ${sec.name} and its ${metrics.activeStudents} active students to the next semester?`)) return;
+                  const res = await api<{ destinationSectionId: string }>(`/academics/sections/${sec.id}/promote`, 'POST', {
+                    promotionType: 'NEXT_SEMESTER',
+                    mode: 'rollover',
+                    copyClassTeacher: true
+                  });
+                  await client.invalidateQueries({ queryKey: ['academics-tree'] });
+                  await overview.refetch();
+                  if (res.destinationSectionId !== sec.id) {
+                    ctx.setField('sectionId', res.destinationSectionId);
+                    navigate(`/sections/${res.destinationSectionId}/overview`);
+                  }
+                }}>
+                  <ArrowUpRight size={15} /> Promote to Next Semester
+                </Action>
+                <Action className="secondary" run={async () => {
+                  if (!window.confirm(`Promote Section ${sec.name} and its ${metrics.activeStudents} active students to the next year?`)) return;
+                  const res = await api<{ destinationSectionId: string }>(`/academics/sections/${sec.id}/promote`, 'POST', {
+                    promotionType: 'NEXT_YEAR',
+                    mode: 'rollover',
+                    copyClassTeacher: true
+                  });
+                  await client.invalidateQueries({ queryKey: ['academics-tree'] });
+                  await overview.refetch();
+                  if (res.destinationSectionId !== sec.id) {
+                    ctx.setField('sectionId', res.destinationSectionId);
+                    navigate(`/sections/${res.destinationSectionId}/overview`);
+                  }
+                }}>
+                  <ArrowUpRight size={15} /> Promote to Next Year
+                </Action>
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -593,7 +908,12 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
               <label>
                 Subject
                 <select value={activeSubjectId} onChange={e => { setSelectedSubject(e.target.value); ctx.setField('subjectId', e.target.value); }}>
-                  {(evalRegQ.data?.subjects ?? subjectsQ.data?.map((s: any) => s.subject) ?? []).map((s: any) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
+                  {evalSubjectOptions.length === 0 && (
+                    <option value="">
+                      {canAssignFaculty ? 'General Physical Notebook Verification (Auto-assigned)' : 'No subject assigned'}
+                    </option>
+                  )}
+                  {evalSubjectOptions.map((s: any) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
                 </select>
               </label>
               <label>
@@ -644,8 +964,8 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
                       const isFinal = bulkStatus === 'VERIFIED' || bulkStatus === 'EXEMPTED';
                       const res = await api<any>('/physical-notes/evaluations/bulk', 'POST', {
                         sectionId: id,
-                        subjectId: activeSubjectId,
-                        evaluationPeriodId: activePeriodId,
+                        subjectId: activeSubjectId || undefined,
+                        evaluationPeriodId: activePeriodId || undefined,
                         confirm: true,
                         items: selectedStudents.map(studentId => ({
                           studentId,
@@ -684,29 +1004,51 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
                         corrections: r.correctionsRequired ?? ''
                       };
                       const verifyStudent = async (submissionStatus: string, finalize: boolean) => {
-                        const isRejection = submissionStatus === 'CORRECTIONS_REQUIRED' || submissionStatus === 'RESUBMISSION_PENDING';
-                        if (isRejection && !draft.corrections.trim() && !draft.remarks.trim()) {
-                          throw new Error('Enter rewrite or correction instructions before rejecting physical notes.');
-                        }
-                        await api('/physical-notes/evaluations', 'POST', {
-                          sectionId: id,
-                          subjectId: activeSubjectId,
-                          studentId: r.studentId,
-                          evaluationPeriodId: activePeriodId,
-                          academicDate: r.academicDate,
-                          submissionStatus,
-                          remarks: draft.remarks,
-                          correctionsRequired: isRejection ? draft.corrections : '',
-                          isDraft: !finalize,
-                          publish: finalize
-                        });
-                        setEvalDrafts(prev => {
+                        setEvalRowErrors(prev => {
+                          if (!prev[r.studentId]) return prev;
                           const next = { ...prev };
                           delete next[r.studentId];
                           return next;
                         });
-                        await evalRegQ.refetch();
+                        const isRejection = submissionStatus === 'CORRECTIONS_REQUIRED' || submissionStatus === 'RESUBMISSION_PENDING';
+                        if (isRejection && !draft.corrections.trim() && !draft.remarks.trim()) {
+                          setEvalRowErrors(prev => ({
+                            ...prev,
+                            [r.studentId]: 'Enter rewrite or correction instructions before rejecting physical notes.'
+                          }));
+                          return;
+                        }
+                        setEvalRowBusy(r.studentId);
+                        try {
+                          await api('/physical-notes/evaluations', 'POST', {
+                            sectionId: id,
+                            subjectId: activeSubjectId || undefined,
+                            studentId: r.studentId,
+                            evaluationPeriodId: activePeriodId || undefined,
+                            academicDate: r.academicDate,
+                            submissionStatus,
+                            remarks: draft.remarks,
+                            correctionsRequired: isRejection ? draft.corrections : '',
+                            isDraft: !finalize,
+                            publish: finalize
+                          });
+                          setEvalDrafts(prev => {
+                            const next = { ...prev };
+                            delete next[r.studentId];
+                            return next;
+                          });
+                          await evalRegQ.refetch();
+                        } catch (err) {
+                          setEvalRowErrors(prev => ({
+                            ...prev,
+                            [r.studentId]: err instanceof Error ? err.message : 'Unable to save verification status'
+                          }));
+                        } finally {
+                          setEvalRowBusy(curr => (curr === r.studentId ? null : curr));
+                        }
                       };
+                      const rowError = evalRowErrors[r.studentId];
+                      const rowBusy = evalRowBusy === r.studentId;
                       return (
                         <tr key={r.studentId}>
                           {canGradeSubject && (
@@ -736,10 +1078,19 @@ export function SectionWorkspace({ role, userId }: { role: string; userId: strin
                             {isRowLocked ? (
                               <span className="pill verified-pill">{r.submissionStatus === 'EXEMPTED' ? 'Exempted' : 'Approved · Verified'}</span>
                             ) : canGradeSubject ? (
-                              <div className="inline" style={{ flexWrap: 'wrap' }}>
-                                <Action run={() => verifyStudent('VERIFIED', true)}>Approve</Action>
-                                <Action className="secondary" run={() => verifyStudent('RESUBMISSION_PENDING', false)}>Reject (Rewrite)</Action>
-                                <Action className="ghost" run={() => verifyStudent(draft.status, draft.status === 'VERIFIED' || draft.status === 'EXEMPTED')}>Save Status</Action>
+                              <div className="stack" style={{ gap: 6 }}>
+                                <div className="inline" style={{ flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                                  <button type="button" className="primary" disabled={rowBusy} onClick={() => void verifyStudent('VERIFIED', true)}>
+                                    {rowBusy ? 'Working…' : 'Approve'}
+                                  </button>
+                                  <button type="button" className="secondary" disabled={rowBusy} onClick={() => void verifyStudent('RESUBMISSION_PENDING', false)}>
+                                    Reject (Rewrite)
+                                  </button>
+                                  <button type="button" className="ghost" disabled={rowBusy} onClick={() => void verifyStudent(draft.status, draft.status === 'VERIFIED' || draft.status === 'EXEMPTED')}>
+                                    Save Status
+                                  </button>
+                                </div>
+                                {rowError && <ErrorMessage error={rowError} />}
                               </div>
                             ) : null}
                           </td>

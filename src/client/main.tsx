@@ -67,7 +67,19 @@ const client = new QueryClient({
 });
 const portal: Record<string, string> = { STUDENT: 'Student', LECTURER: 'Lecturer', LAB_TECHNICIAN: 'Lab Technician', HOD: 'Head of Department', VICE_PRINCIPAL: 'Vice Principal', PRINCIPAL: 'Principal', ADMIN: 'System Administration' };
 
-function Brand() { return <div className="brand"><span className="brand-mark"><GraduationCap size={24}/></span><div><strong>NEXUS<span> LMS</span></strong><small>Academic workspace</small></div></div>; }
+function Brand() {
+  return (
+    <div className="brand">
+      <span className="brand-mark">
+        <img src="/nexus-logo.png" alt="NEXUS LMS" />
+      </span>
+      <div>
+        <strong>NEXUS<span> LMS</span></strong>
+        <small>Academic workspace</small>
+      </div>
+    </div>
+  );
+}
 
 function DownloadApkPage() {
   useEffect(() => { syncNativeStatusBar('LIGHT'); }, []);
@@ -86,7 +98,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.5.0 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,

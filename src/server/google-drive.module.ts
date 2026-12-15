@@ -672,8 +672,9 @@ export class GoogleDriveService {
 
   async browseDriveFiles(
     account: StorageAccountRow,
-    opts: { folderId?: string; q?: string; pageToken?: string }
+    opts: { folderId?: string; q?: string; pageToken?: string; kind?: 'video' | 'document' | 'all' }
   ) {
+    const kind = opts.kind ?? 'video';
     const rawFolder = opts.folderId?.trim() || 'root';
     const isAllMode = rawFolder === 'all';
     const effectiveFolderId = rawFolder === 'nexus'
@@ -683,7 +684,11 @@ export class GoogleDriveService {
         : rawFolder;
 
     let folder: { id: string; name: string; parentId: string | null } = isAllMode
-      ? { id: 'all', name: 'All Accessible Drive Videos', parentId: null }
+      ? {
+          id: 'all',
+          name: kind === 'document' ? 'All Accessible Drive PDFs' : kind === 'all' ? 'All Accessible Drive Files' : 'All Accessible Drive Videos',
+          parentId: null
+        }
       : effectiveFolderId === 'root'
         ? { id: 'root', name: 'My Drive', parentId: null }
         : { id: effectiveFolderId, name: effectiveFolderId === account.rootFolderId ? 'NEXUS-LMS' : 'Folder', parentId: 'root' };
@@ -707,11 +712,17 @@ export class GoogleDriveService {
 
     const qParts: string[] = ['trashed = false'];
     const videoFilter = `(mimeType contains 'video/' or name contains '.mp4' or name contains '.webm' or name contains '.mov' or name contains '.mkv' or name contains '.m4v')`;
+    const docFilter = `(mimeType = 'application/pdf' or name contains '.pdf')`;
+    const itemFilter = kind === 'document'
+      ? docFilter
+      : kind === 'all'
+        ? `(${videoFilter} or ${docFilter})`
+        : videoFilter;
     if (isAllMode) {
-      qParts.push(videoFilter);
+      qParts.push(itemFilter);
     } else {
       qParts.push(`'${escapeDriveQuery(effectiveFolderId)}' in parents`);
-      qParts.push(`(mimeType = 'application/vnd.google-apps.folder' or ${videoFilter})`);
+      qParts.push(`(mimeType = 'application/vnd.google-apps.folder' or ${itemFilter})`);
     }
     const search = opts.q?.trim();
     if (search) {
@@ -748,14 +759,19 @@ export class GoogleDriveService {
     };
 
     const items = (payload.files ?? []).map(file => {
+      const name = file.name || 'Untitled';
       const mimeType = file.mimeType || 'application/octet-stream';
       const isFolder = mimeType === 'application/vnd.google-apps.folder';
+      const isDocument = !isFolder && (mimeType === 'application/pdf' || /\.pdf$/i.test(name));
+      const isVideo = !isFolder && !isDocument;
       const durationMs = Number(file.videoMediaMetadata?.durationMillis || 0);
       return {
         id: file.id,
-        name: file.name || 'Untitled',
+        name,
         mimeType,
         isFolder,
+        isVideo,
+        isDocument,
         sizeBytes: file.size ? Number(file.size) : 0,
         durationSeconds: Number.isFinite(durationMs) && durationMs > 0 ? Math.max(1, Math.round(durationMs / 1000)) : null,
         modifiedTime: file.modifiedTime ?? null,
@@ -764,6 +780,7 @@ export class GoogleDriveService {
     });
 
     return {
+      kind,
       rootFolderId: account.rootFolderId,
       folder,
       items,
@@ -929,7 +946,8 @@ export class StorageManagementController {
          COUNT(*) FILTER (WHERE "upload_status" IN ('INITIATED', 'UPLOADING'))::int AS "activeUploads",
          COUNT(*) FILTER (WHERE "upload_status" = 'FAILED')::int AS "failedUploads",
          COUNT(*) FILTER (WHERE "publication_status" = 'PUBLISHED')::int AS "publishedVideos"
-       FROM "video_assets"`
+       FROM "video_assets"
+       WHERE "deleted_at" IS NULL`
     );
     const runtime = this.drive.getRuntimeMetrics();
     const total = Number(account?.totalStorage ?? DEFAULT_QUOTA_BYTES);
@@ -1001,13 +1019,20 @@ export class VideosController {
     await courseAccess(this.db, actor, video.courseId);
   }
 
-  private async deleteDriveFileIfOwned(account: StorageAccountRow, videoId: string, googleDriveFileId: string | null) {
+  private async deleteDriveFileIfOwned(
+    account: StorageAccountRow,
+    videoId: string,
+    googleDriveFileId: string | null,
+    forceDeleteFromDrive = false
+  ) {
     if (!googleDriveFileId) return false;
-    const uploadSession = await this.db.queryOne<{ id: string }>(
-      `SELECT "id" FROM "video_upload_sessions" WHERE "video_id" = $1 LIMIT 1`,
-      [videoId]
-    );
-    if (!uploadSession) return false;
+    if (!forceDeleteFromDrive) {
+      const uploadSession = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "video_upload_sessions" WHERE "video_id" = $1 LIMIT 1`,
+        [videoId]
+      );
+      if (!uploadSession) return false;
+    }
     const otherRef = await this.db.queryOne<{ id: string }>(
       `SELECT "id" FROM "video_assets" WHERE "google_drive_file_id" = $1 AND "id" <> $2 LIMIT 1`,
       [googleDriveFileId, videoId]
@@ -1025,13 +1050,15 @@ export class VideosController {
     @Query('folderId') folderId?: string,
     @Query('q') q?: string,
     @Query('pageToken') pageToken?: string,
-    @Query('courseId') courseId?: string
+    @Query('courseId') courseId?: string,
+    @Query('kind') kind?: string
   ) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     if (courseId) await courseAccess(this.db, actor, input(identifier, courseId));
+    const parsedKind = kind === 'document' || kind === 'all' ? kind : 'video';
     const account = await this.drive.getActiveAccount(true);
-    return this.drive.browseDriveFiles(account, { folderId, q, pageToken });
+    return this.drive.browseDriveFiles(account, { folderId, q, pageToken, kind: parsedKind });
   }
 
   @UseGuards(AuthGuard)
@@ -1103,7 +1130,7 @@ export class VideosController {
            SET "storage_account_id" = $2, "subject_id" = $3, "lesson_id" = $4, "google_drive_file_id" = $5,
                "google_drive_folder_id" = $6, "title" = $7, "description" = $8, "file_name" = $9,
                "file_size" = $10, "mime_type" = $11, "duration" = $12, "upload_status" = 'COMPLETED',
-               "publication_status" = $13, "uploaded_by" = $14, "updated_at" = NOW()
+               "publication_status" = $13, "source_type" = 'LINKED', "uploaded_by" = $14, "updated_at" = NOW()
            WHERE "id" = $1`,
           [
             videoId, account.id, courseMeta?.subjectId ?? null, data.lessonId, fileId, folderId,
@@ -1120,8 +1147,8 @@ export class VideosController {
         `INSERT INTO "video_assets" (
            "id", "storage_account_id", "course_id", "subject_id", "lesson_id", "google_drive_file_id", "google_drive_folder_id",
            "title", "description", "file_name", "file_size", "mime_type", "duration",
-           "upload_status", "publication_status", "uploaded_by"
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'COMPLETED', $14, $15)`,
+           "upload_status", "publication_status", "source_type", "uploaded_by"
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'COMPLETED', $14, 'LINKED', $15)`,
         [
           videoId, account.id, data.courseId, courseMeta?.subjectId ?? null, data.lessonId, fileId, folderId,
           resolvedTitle, data.description ?? null, fileName, String(Math.max(0, Math.round(fileSize))),
@@ -1175,7 +1202,7 @@ export class VideosController {
               v."lesson_id" AS "lessonId", v."google_drive_file_id" AS "googleDriveFileId", v."google_drive_folder_id" AS "googleDriveFolderId",
               v."title", v."description", v."file_name" AS "fileName", v."file_size"::text AS "fileSize", v."mime_type" AS "mimeType",
               v."duration", v."upload_status" AS "uploadStatus", v."publication_status" AS "publicationStatus",
-              v."uploaded_by" AS "uploadedBy", v."created_at" AS "createdAt", v."updated_at" AS "updatedAt",
+              v."source_type" AS "sourceType", v."uploaded_by" AS "uploadedBy", v."created_at" AS "createdAt", v."updated_at" AS "updatedAt",
               vp."playback_position" AS "playbackPosition", vp."completion_percentage" AS "completionPercentage", vp."is_completed" AS "isCompleted",
               vus."uploaded_bytes"::text AS "uploadedBytes", vus."status" AS "sessionStatus"
        FROM "video_assets" v
@@ -1183,7 +1210,7 @@ export class VideosController {
        LEFT JOIN LATERAL (
          SELECT "uploaded_bytes", "status" FROM "video_upload_sessions" WHERE "video_id" = v."id" ORDER BY "created_at" DESC LIMIT 1
        ) vus ON TRUE
-       WHERE v."course_id" = $1 ${isStudent ? `AND v."publication_status" = 'PUBLISHED' AND v."upload_status" = 'COMPLETED'` : ''}
+       WHERE v."course_id" = $1 AND v."deleted_at" IS NULL ${isStudent ? `AND v."publication_status" = 'PUBLISHED' AND v."upload_status" = 'COMPLETED'` : ''}
        ORDER BY v."created_at" DESC`,
       [cid, actor.id]
     );
@@ -1201,6 +1228,31 @@ export class VideosController {
         } : {})
       };
     });
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('course/:courseId/trash')
+  async listTrashedByCourse(@Req() req: AuthRequest, @Param('courseId') courseId: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const cid = input(identifier, courseId);
+    await courseAccess(this.db, actor, cid);
+    const rows = await this.db.queryAll<VideoAssetRow & { deletedAt: Date | null }>(
+      `SELECT v."id", v."storage_account_id" AS "storageAccountId", v."course_id" AS "courseId", v."subject_id" AS "subjectId",
+              v."lesson_id" AS "lessonId", v."google_drive_file_id" AS "googleDriveFileId", v."google_drive_folder_id" AS "googleDriveFolderId",
+              v."title", v."description", v."file_name" AS "fileName", v."file_size"::text AS "fileSize", v."mime_type" AS "mimeType",
+              v."duration", v."upload_status" AS "uploadStatus", v."publication_status" AS "publicationStatus",
+              v."source_type" AS "sourceType", v."deleted_at" AS "deletedAt",
+              v."uploaded_by" AS "uploadedBy", v."created_at" AS "createdAt", v."updated_at" AS "updatedAt"
+       FROM "video_assets" v
+       WHERE v."course_id" = $1 AND v."deleted_at" IS NOT NULL
+       ORDER BY v."deleted_at" DESC`,
+      [cid]
+    );
+    return rows.map(r => ({
+      ...r,
+      fileSize: Number(r.fileSize)
+    }));
   }
 
   @UseGuards(AuthGuard)
@@ -1594,7 +1646,7 @@ export class VideosController {
               "title", "description", "file_name" AS "fileName", "file_size"::text AS "fileSize", "mime_type" AS "mimeType",
               "duration", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus",
               "uploaded_by" AS "uploadedBy", "created_at" AS "createdAt", "updated_at" AS "updatedAt"
-       FROM "video_assets" WHERE "id" = $1`,
+       FROM "video_assets" WHERE "id" = $1 AND "deleted_at" IS NULL`,
       [videoId]
     );
     if (!video) throw new NotFoundException('Video not found');
@@ -1618,7 +1670,7 @@ export class VideosController {
     const video = await this.db.queryOne<VideoAssetRow>(
       `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "lesson_id" AS "lessonId",
               "google_drive_file_id" AS "googleDriveFileId", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus"
-       FROM "video_assets" WHERE "id" = $1`,
+       FROM "video_assets" WHERE "id" = $1 AND "deleted_at" IS NULL`,
       [videoId]
     );
     if (!video || !video.googleDriveFileId) throw new NotFoundException('Video stream unavailable');
@@ -1641,7 +1693,7 @@ export class VideosController {
         `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "lesson_id" AS "lessonId",
                 "google_drive_file_id" AS "googleDriveFileId", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus",
                 "mime_type" AS "mimeType"
-         FROM "video_assets" WHERE "id" = $1`,
+         FROM "video_assets" WHERE "id" = $1 AND "deleted_at" IS NULL`,
         [videoId]
       )
     ]);
@@ -1665,13 +1717,18 @@ export class VideosController {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const videoId = input(identifier, id);
-    const video = await this.db.queryOne<VideoAssetRow>(`SELECT "id", "course_id" AS "courseId" FROM "video_assets" WHERE "id" = $1`, [videoId]);
+    const video = await this.db.queryOne<VideoAssetRow>(
+      `SELECT "id", "course_id" AS "courseId", "lesson_id" AS "lessonId", "duration" FROM "video_assets" WHERE "id" = $1`,
+      [videoId]
+    );
     if (!video) throw new NotFoundException('Video not found');
     await courseAccess(this.db, actor, video.courseId);
     const data = input(z.object({
-      title: z.string().min(1).max(200).optional(),
+      title: z.string().trim().min(1).max(200).optional(),
       description: z.string().max(2000).nullable().optional(),
       lessonId: identifier.optional(),
+      duration: z.number().int().min(1).max(86400).optional(),
+      publicationStatus: z.enum(['DRAFT', 'PUBLISHED']).optional(),
       uploadStatus: z.enum(['FAILED', 'CANCELLED']).optional()
     }), body);
     if (data.lessonId) {
@@ -1683,12 +1740,19 @@ export class VideosController {
        SET "title" = COALESCE($2, "title"),
            "description" = CASE WHEN $3::boolean THEN $4 ELSE "description" END,
            "lesson_id" = COALESCE($5, "lesson_id"),
-           "upload_status" = COALESCE($6, "upload_status"),
+           "duration" = COALESCE($6, "duration"),
+           "publication_status" = COALESCE($7, "publication_status"),
+           "upload_status" = COALESCE($8, "upload_status"),
            "updated_at" = NOW()
        WHERE "id" = $1
-       RETURNING "id", "title", "description", "lesson_id" AS "lessonId", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus"`,
-      [videoId, data.title ?? null, data.description !== undefined, data.description ?? null, data.lessonId ?? null, data.uploadStatus ?? null]
+       RETURNING "id", "title", "description", "lesson_id" AS "lessonId", "duration", "upload_status" AS "uploadStatus", "publication_status" AS "publicationStatus"`,
+      [videoId, data.title ?? null, data.description !== undefined, data.description ?? null, data.lessonId ?? null, data.duration ?? null, data.publicationStatus ?? null, data.uploadStatus ?? null]
     );
+    const targetLessonId = data.lessonId ?? video.lessonId;
+    const effectiveDuration = data.duration ?? video.duration;
+    if (targetLessonId && effectiveDuration && (data.duration || data.lessonId)) {
+      await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [targetLessonId, Math.round(effectiveDuration)]);
+    }
     if (data.uploadStatus) {
       await this.db.execute(`UPDATE "video_upload_sessions" SET "status" = $2, "updated_at" = NOW() WHERE "video_id" = $1 AND "status" = 'IN_PROGRESS'`, [videoId, data.uploadStatus]);
     }
@@ -1696,8 +1760,45 @@ export class VideosController {
   }
 
   @UseGuards(AuthGuard)
+  @Post(':id/restore')
+  async restore(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const videoId = input(identifier, id);
+    const video = await this.db.queryOne<VideoAssetRow>(
+      `SELECT "id", "course_id" AS "courseId", "lesson_id" AS "lessonId", "duration"
+       FROM "video_assets" WHERE "id" = $1`,
+      [videoId]
+    );
+    if (!video) throw new NotFoundException('Video not found');
+    await courseAccess(this.db, actor, video.courseId);
+
+    const lessonExists = await this.db.queryOne<{ id: string }>(
+      `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2`,
+      [video.lessonId, video.courseId]
+    );
+    if (!lessonExists) {
+      throw new ConflictException('The lesson linked to this video was removed. Recreate the lesson or upload to another lesson.');
+    }
+
+    await this.db.execute(
+      `UPDATE "video_assets" SET "deleted_at" = NULL, "deleted_by" = NULL, "updated_at" = NOW() WHERE "id" = $1`,
+      [videoId]
+    );
+    if (video.duration && video.duration >= 1) {
+      await this.db.execute(`UPDATE "Lesson" SET "duration" = $2 WHERE "id" = $1`, [video.lessonId, Math.round(video.duration)]);
+    }
+    return { restored: true, id: videoId, lessonId: video.lessonId };
+  }
+
+  @UseGuards(AuthGuard)
   @Delete(':id')
-  async remove(@Req() req: AuthRequest, @Param('id') id: string) {
+  async remove(
+    @Req() req: AuthRequest,
+    @Param('id') id: string,
+    @Query('permanent') permanent?: string,
+    @Query('deleteFromDrive') deleteFromDrive?: string
+  ) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const videoId = input(identifier, id);
@@ -1708,15 +1809,25 @@ export class VideosController {
     if (!video) throw new NotFoundException('Video not found');
     await courseAccess(this.db, actor, video.courseId);
 
+    const isPermanent = permanent === '1' || permanent === 'true';
+    const forceDrive = deleteFromDrive === '1' || deleteFromDrive === 'true';
+    if (!isPermanent) {
+      await this.db.execute(
+        `UPDATE "video_assets" SET "deleted_at" = NOW(), "deleted_by" = $2, "updated_at" = NOW() WHERE "id" = $1`,
+        [videoId, actor.id]
+      );
+      return { deleted: true, trashed: true, permanent: false, id: videoId, removedFromDrive: false };
+    }
+
     let removedFromDrive = false;
     if (video.googleDriveFileId) {
       try {
         const account = await this.drive.getActiveAccount(true);
-        removedFromDrive = await this.deleteDriveFileIfOwned(account, videoId, video.googleDriveFileId);
+        removedFromDrive = await this.deleteDriveFileIfOwned(account, videoId, video.googleDriveFileId, forceDrive);
       } catch {}
     }
     await this.db.execute(`DELETE FROM "video_assets" WHERE "id" = $1`, [videoId]);
-    return { deleted: true, id: videoId, removedFromDrive };
+    return { deleted: true, trashed: false, permanent: true, id: videoId, removedFromDrive };
   }
 
   @UseGuards(AuthGuard)
@@ -1843,6 +1954,8 @@ type CourseDocumentRow = {
   fileName: string;
   fileSize: string;
   mimeType: string;
+  sourceType?: string;
+  sortOrder?: number | null;
   uploadedBy: string;
   createdAt: Date;
 };
@@ -1894,10 +2007,11 @@ export class DocumentsController {
               "lesson_id" AS "lessonId", "google_drive_file_id" AS "googleDriveFileId",
               "google_drive_folder_id" AS "googleDriveFolderId", "title", "file_name" AS "fileName",
               "file_size"::text AS "fileSize", "mime_type" AS "mimeType",
+              "source_type" AS "sourceType", "sort_order" AS "sortOrder",
               "uploaded_by" AS "uploadedBy", "created_at" AS "createdAt"
        FROM "course_documents"
-       WHERE "course_id" = $1
-       ORDER BY "created_at" DESC`,
+       WHERE "course_id" = $1 AND "deleted_at" IS NULL
+       ORDER BY COALESCE("sort_order", 1000000) ASC, "created_at" DESC`,
       [cid]
     );
     if (rows.length > 0) this.drive.warmActiveToken();
@@ -1907,13 +2021,159 @@ export class DocumentsController {
       courseId: r.courseId,
       lessonId: r.lessonId,
       title: r.title,
+      fileName: r.fileName,
       fileSize: Number(r.fileSize),
       mimeType: r.mimeType,
+      sourceType: r.sourceType ?? 'UPLOADED',
+      sortOrder: r.sortOrder ?? null,
       createdAt: r.createdAt,
       ...(req.sessionId ? {
         viewUrl: `/api/documents/${r.id}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId, r.id, expiresIn))}`
       } : {})
     }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('course/:courseId/trash')
+  async listTrashedByCourse(@Req() req: AuthRequest, @Param('courseId') courseId: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const cid = input(identifier, courseId);
+    await courseAccess(this.db, actor, cid);
+    const rows = await this.db.queryAll<CourseDocumentRow & { deletedAt: Date | null }>(
+      `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId",
+              "lesson_id" AS "lessonId", "google_drive_file_id" AS "googleDriveFileId",
+              "google_drive_folder_id" AS "googleDriveFolderId", "title", "file_name" AS "fileName",
+              "file_size"::text AS "fileSize", "mime_type" AS "mimeType",
+              "source_type" AS "sourceType", "sort_order" AS "sortOrder", "deleted_at" AS "deletedAt",
+              "uploaded_by" AS "uploadedBy", "created_at" AS "createdAt"
+       FROM "course_documents"
+       WHERE "course_id" = $1 AND "deleted_at" IS NOT NULL
+       ORDER BY "deleted_at" DESC`,
+      [cid]
+    );
+    return rows.map(r => ({
+      id: r.id,
+      courseId: r.courseId,
+      lessonId: r.lessonId,
+      title: r.title,
+      fileName: r.fileName,
+      fileSize: Number(r.fileSize),
+      mimeType: r.mimeType,
+      sourceType: r.sourceType ?? 'UPLOADED',
+      deletedAt: r.deletedAt,
+      createdAt: r.createdAt
+    }));
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('link-drive')
+  async linkDriveDocument(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      courseId: identifier,
+      lessonId: identifier.optional().nullable(),
+      fileIdOrUrl: z.string().min(3).max(600),
+      title: z.string().trim().min(1).max(200).optional()
+    }), body);
+    await courseAccess(this.db, actor, data.courseId);
+    if (data.lessonId) {
+      const lesson = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2 LIMIT 1`,
+        [data.lessonId, data.courseId]
+      );
+      if (!lesson) throw new NotFoundException('Lesson not found in this course');
+    }
+
+    const fileId = extractDriveFileId(data.fileIdOrUrl);
+    if (!fileId) {
+      throw new BadRequestException('Provide a valid Google Drive file URL or file ID.');
+    }
+
+    const account = await this.drive.getActiveAccount(true);
+    const meta = await this.drive.getFileMetadata(account, fileId);
+    const mimeType = meta.mimeType || 'application/pdf';
+    if (mimeType === 'application/vnd.google-apps.folder') {
+      throw new BadRequestException('Selected Google Drive item is a folder. Open the folder and select a PDF file.');
+    }
+    const fileName = meta.name || `drive-notes-${fileId}.pdf`;
+    if (mimeType !== 'application/pdf' && !/\.pdf$/i.test(fileName)) {
+      throw new BadRequestException(`Unsupported Drive document format (${mimeType}). Select a PDF file.`);
+    }
+
+    const fileSize = Math.max(0, Math.round(Number(meta.size || 0)));
+    const resolvedTitle = (data.title?.trim() || fileName.replace(/\.pdf$/i, '') || 'Course Notes').slice(0, 200);
+    const folderId = meta.parents?.[0] ?? null;
+    const docId = randomUUID();
+    const nextOrder = await this.db.queryOne<{ nextSort: number }>(
+      `SELECT (COALESCE(MIN("sort_order"), 1) - 1)::int AS "nextSort" FROM "course_documents" WHERE "course_id" = $1`,
+      [data.courseId]
+    );
+
+    await this.db.execute(
+      `INSERT INTO "course_documents" (
+         "id", "storage_account_id", "course_id", "lesson_id", "google_drive_file_id",
+         "google_drive_folder_id", "title", "file_name", "file_size", "mime_type", "source_type", "sort_order", "uploaded_by"
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'application/pdf', 'LINKED', $10, $11)`,
+      [docId, account.id, data.courseId, data.lessonId ?? null, fileId, folderId, resolvedTitle, fileName, String(fileSize), nextOrder?.nextSort ?? 0, actor.id]
+    );
+
+    return {
+      id: docId,
+      courseId: data.courseId,
+      lessonId: data.lessonId ?? null,
+      title: resolvedTitle,
+      fileName,
+      fileSize,
+      mimeType: 'application/pdf',
+      sourceType: 'LINKED',
+      viewUrl: req.sessionId ? `/api/documents/${docId}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId, docId, 3600))}` : undefined
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('reorder')
+  async reorderDocuments(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const data = input(z.object({
+      courseId: identifier,
+      documentIds: z.array(identifier).min(1).max(300).optional(),
+      documentId: identifier.optional(),
+      direction: z.enum(['up', 'down']).optional()
+    }), body);
+    if (!data.documentIds && !(data.documentId && data.direction)) {
+      throw new BadRequestException('Provide documentIds or documentId with direction');
+    }
+    await courseAccess(this.db, actor, data.courseId);
+
+    const rows = await this.db.queryAll<{ id: string }>(
+      `SELECT "id" FROM "course_documents" WHERE "course_id" = $1 ORDER BY COALESCE("sort_order", 1000000) ASC, "created_at" DESC`,
+      [data.courseId]
+    );
+    let orderedIds = rows.map(r => r.id);
+    if (data.documentIds) {
+      const valid = new Set(orderedIds);
+      const picked = new Set(data.documentIds);
+      orderedIds = [...data.documentIds.filter(id => valid.has(id)), ...orderedIds.filter(id => !picked.has(id))];
+    } else if (data.documentId && data.direction) {
+      const idx = orderedIds.indexOf(data.documentId);
+      if (idx === -1) throw new NotFoundException('Document not found in this course');
+      const [item] = orderedIds.splice(idx, 1);
+      const target = data.direction === 'up' ? Math.max(0, idx - 1) : Math.min(orderedIds.length, idx + 1);
+      orderedIds.splice(target, 0, item);
+    }
+
+    if (orderedIds.length > 0) {
+      await this.db.execute(
+        `UPDATE "course_documents" AS d SET "sort_order" = v."pos"
+         FROM UNNEST($1::text[], $2::int[]) AS v("id", "pos")
+         WHERE d."id" = v."id" AND d."course_id" = $3`,
+        [orderedIds, orderedIds.map((_, i) => i + 1), data.courseId]
+      );
+    }
+    return { documentIds: orderedIds };
   }
 
   @UseGuards(AuthGuard)
@@ -2102,7 +2362,7 @@ export class DocumentsController {
       this.db.queryOne<CourseDocumentRow>(
         `SELECT "id", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId",
                 "title", "mime_type" AS "mimeType"
-         FROM "course_documents" WHERE "id" = $1`,
+         FROM "course_documents" WHERE "id" = $1 AND "deleted_at" IS NULL`,
         [docId]
       )
     ]);
@@ -2128,25 +2388,110 @@ export class DocumentsController {
   }
 
   @UseGuards(AuthGuard)
-  @Delete(':id')
-  async remove(@Req() req: AuthRequest, @Param('id') id: string) {
+  @Patch(':id')
+  async updateDocument(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const docId = input(identifier, id);
     const doc = await this.db.queryOne<CourseDocumentRow>(
-      `SELECT "id", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId" FROM "course_documents" WHERE "id" = $1`,
+      `SELECT "id", "course_id" AS "courseId" FROM "course_documents" WHERE "id" = $1`,
       [docId]
     );
     if (!doc) throw new NotFoundException('Document not found');
     await courseAccess(this.db, actor, doc.courseId);
-    if (doc.googleDriveFileId) {
-      try {
-        const account = await this.drive.getActiveAccount(true);
-        await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(doc.googleDriveFileId)}`, { method: 'DELETE' });
-      } catch {}
+    const data = input(z.object({
+      title: z.string().trim().min(1).max(200).optional(),
+      lessonId: identifier.nullable().optional()
+    }), body);
+    if (data.lessonId) {
+      const lesson = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2`,
+        [data.lessonId, doc.courseId]
+      );
+      if (!lesson) throw new BadRequestException('Lesson does not belong to this course');
+    }
+    return this.db.queryOne(
+      `UPDATE "course_documents"
+       SET "title" = COALESCE($2, "title"),
+           "lesson_id" = CASE WHEN $3::boolean THEN $4 ELSE "lesson_id" END
+       WHERE "id" = $1
+       RETURNING "id", "course_id" AS "courseId", "lesson_id" AS "lessonId", "title"`,
+      [docId, data.title ?? null, data.lessonId !== undefined, data.lessonId ?? null]
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Post(':id/restore')
+  async restoreDocument(@Req() req: AuthRequest, @Param('id') id: string) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const docId = input(identifier, id);
+    const doc = await this.db.queryOne<CourseDocumentRow>(
+      `SELECT "id", "course_id" AS "courseId", "lesson_id" AS "lessonId" FROM "course_documents" WHERE "id" = $1`,
+      [docId]
+    );
+    if (!doc) throw new NotFoundException('Document not found');
+    await courseAccess(this.db, actor, doc.courseId);
+    let resolvedLessonId = doc.lessonId;
+    if (resolvedLessonId) {
+      const exists = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "Lesson" WHERE "id" = $1 AND "courseId" = $2`,
+        [resolvedLessonId, doc.courseId]
+      );
+      if (!exists) resolvedLessonId = null;
+    }
+    await this.db.execute(
+      `UPDATE "course_documents" SET "deleted_at" = NULL, "deleted_by" = NULL, "lesson_id" = $2 WHERE "id" = $1`,
+      [docId, resolvedLessonId]
+    );
+    return { restored: true, id: docId, lessonId: resolvedLessonId };
+  }
+
+  @UseGuards(AuthGuard)
+  @Delete(':id')
+  async remove(
+    @Req() req: AuthRequest,
+    @Param('id') id: string,
+    @Query('permanent') permanent?: string,
+    @Query('deleteFromDrive') deleteFromDrive?: string
+  ) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const docId = input(identifier, id);
+    const doc = await this.db.queryOne<CourseDocumentRow>(
+      `SELECT "id", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId", "source_type" AS "sourceType"
+       FROM "course_documents" WHERE "id" = $1`,
+      [docId]
+    );
+    if (!doc) throw new NotFoundException('Document not found');
+    await courseAccess(this.db, actor, doc.courseId);
+
+    const isPermanent = permanent === '1' || permanent === 'true';
+    const forceDrive = deleteFromDrive === '1' || deleteFromDrive === 'true';
+    if (!isPermanent) {
+      await this.db.execute(
+        `UPDATE "course_documents" SET "deleted_at" = NOW(), "deleted_by" = $2 WHERE "id" = $1`,
+        [docId, actor.id]
+      );
+      return { deleted: true, trashed: true, permanent: false, id: docId, removedFromDrive: false };
+    }
+
+    let removedFromDrive = false;
+    if (doc.googleDriveFileId && ((doc.sourceType ?? 'UPLOADED') === 'UPLOADED' || forceDrive)) {
+      const otherRef = await this.db.queryOne<{ id: string }>(
+        `SELECT "id" FROM "course_documents" WHERE "google_drive_file_id" = $1 AND "id" <> $2 LIMIT 1`,
+        [doc.googleDriveFileId, docId]
+      );
+      if (!otherRef) {
+        try {
+          const account = await this.drive.getActiveAccount(true);
+          await this.drive.driveFetch(account, `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(doc.googleDriveFileId)}`, { method: 'DELETE' });
+          removedFromDrive = true;
+        } catch {}
+      }
     }
     await this.db.execute(`DELETE FROM "course_documents" WHERE "id" = $1`, [docId]);
-    return { deleted: true, id: docId };
+    return { deleted: true, trashed: false, permanent: true, id: docId, removedFromDrive };
   }
 }
 

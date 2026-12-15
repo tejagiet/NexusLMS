@@ -108,6 +108,14 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
     }
     if (u.startsWith('https://www.googleapis.com/drive/v3/files?q=')) {
       if (u.includes('videoMediaMetadata')) {
+        if (u.includes('application%2Fpdf')) {
+          return new Response(JSON.stringify({
+            files: [
+              { id: 'drive-folder-9', name: 'Recorded Classes', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+              { id: 'drive-linked-pdf-1', name: 'syllabus-notes.pdf', mimeType: 'application/pdf', size: String(pdfBytes.length), parents: ['drive-folder-9'] }
+            ]
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
         return new Response(JSON.stringify({
           files: [
             { id: 'drive-folder-9', name: 'Recorded Classes', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
@@ -146,7 +154,19 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
         status: 200, headers: { 'Content-Type': 'application/json' }
       });
     }
-    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-pdf-1?alt=media')) {
+    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-linked-pdf-1?fields=')) {
+      return new Response(JSON.stringify({
+        id: 'drive-linked-pdf-1',
+        name: 'syllabus-notes.pdf',
+        size: String(pdfBytes.length),
+        mimeType: 'application/pdf',
+        trashed: false,
+        parents: ['drive-folder-9']
+      }), {
+        status: 200, headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    if (u.startsWith('https://www.googleapis.com/drive/v3/files/drive-pdf-1?alt=media') || u.startsWith('https://www.googleapis.com/drive/v3/files/drive-linked-pdf-1?alt=media')) {
       return new Response(pdfBytes, {
         status: 200,
         headers: { 'Content-Type': 'application/pdf', 'Content-Length': String(pdfBytes.length) }
@@ -348,11 +368,89 @@ test('Google Drive OAuth, folder hierarchy, resumable upload, 206 streaming, and
       .expect(206);
     assert.equal(Buffer.from(linkedStream.body).toString(), '0123456789');
 
-    // Deleting a linked Drive video unlinks it from the course without deleting the original Drive file
-    const unlinkRes = await auth(api.delete(`/api/videos/${linkRes.body.videoId}`), lecturer).expect(200);
-    assert.equal(unlinkRes.body.deleted, true);
-    assert.equal(unlinkRes.body.removedFromDrive, false);
+    // Move linked Drive video to Trash, verify hidden from playback, Restore it, then Permanently Delete safely
+    const trashRes = await auth(api.delete(`/api/videos/${linkRes.body.videoId}`), lecturer).expect(200);
+    assert.equal(trashRes.body.deleted, true);
+    assert.equal(trashRes.body.trashed, true);
+    assert.equal(trashRes.body.permanent, false);
+    assert.equal(trashRes.body.removedFromDrive, false);
+    const trashList = await auth(api.get(`/api/videos/course/${courseId}/trash`), lecturer).expect(200);
+    assert.ok((trashList.body as { id: string }[]).some(v => v.id === linkRes.body.videoId));
+    await auth(api.get(`/api/videos/${linkRes.body.videoId}/stream`), student).expect(404);
+
+    const restoreRes = await auth(api.post(`/api/videos/${linkRes.body.videoId}/restore`), lecturer).expect(201);
+    assert.equal(restoreRes.body.restored, true);
+    await auth(api.get(`/api/videos/${linkRes.body.videoId}/stream`), student).set('Range', 'bytes=0-4').expect(206);
+
+    const permDelRes = await auth(api.delete(`/api/videos/${linkRes.body.videoId}?permanent=1`), lecturer).expect(200);
+    assert.equal(permDelRes.body.permanent, true);
+    assert.equal(permDelRes.body.removedFromDrive, false);
     assert.ok(!deletedDriveFileIds.includes('drive-linked-1'));
+
+    // Browse and attach PDF document from Drive, rename/assign, reorder, Trash/Restore, and Permanently Delete safely
+    const browsePdfRes = await auth(api.get(`/api/videos/drive/browse?folderId=root&courseId=${courseId}&kind=document`), lecturer).expect(200);
+    assert.equal(browsePdfRes.body.items[1].id, 'drive-linked-pdf-1');
+    const linkPdfRes = await auth(api.post('/api/documents/link-drive'), lecturer).send({
+      courseId,
+      lessonId: lesson2Id,
+      fileIdOrUrl: 'https://drive.google.com/file/d/drive-linked-pdf-1/view'
+    }).expect(201);
+    assert.equal(linkPdfRes.body.sourceType, 'LINKED');
+    await auth(api.patch(`/api/documents/${linkPdfRes.body.id}`), lecturer).send({
+      title: 'Updated Syllabus PDF',
+      lessonId
+    }).expect(200);
+    await auth(api.post('/api/documents/reorder'), lecturer).send({
+      courseId,
+      documentId: linkPdfRes.body.id,
+      direction: 'down'
+    }).expect(201);
+    const trashPdf = await auth(api.delete(`/api/documents/${linkPdfRes.body.id}`), lecturer).expect(200);
+    assert.equal(trashPdf.body.trashed, true);
+    const trashedDocs = await auth(api.get(`/api/documents/course/${courseId}/trash`), lecturer).expect(200);
+    assert.ok((trashedDocs.body as { id: string }[]).some(d => d.id === linkPdfRes.body.id));
+    await auth(api.post(`/api/documents/${linkPdfRes.body.id}/restore`), lecturer).expect(201);
+    const unlinkPdf = await auth(api.delete(`/api/documents/${linkPdfRes.body.id}?permanent=1`), lecturer).expect(200);
+    assert.equal(unlinkPdf.body.permanent, true);
+    assert.equal(unlinkPdf.body.removedFromDrive, false);
+    assert.ok(!deletedDriveFileIds.includes('drive-linked-pdf-1'));
+
+    // Customize course details, rename units, move lessons up/down, delete lesson, and reorder courses
+    await auth(api.patch(`/api/courses/${courseId}`), lecturer).send({
+      title: 'Drive Video Course Updated',
+      sequentialUnlock: true,
+      collegeWide: true
+    }).expect(200);
+    await auth(api.patch(`/api/courses/${courseId}/structure`), lecturer).send({
+      oldUnit: 'Unit 1',
+      newUnit: 'Module 1: Drive Mastery'
+    }).expect(200);
+    await auth(api.post(`/api/courses/${courseId}/lessons/reorder`), lecturer).send({
+      lessonId: lesson2Id,
+      direction: 'up'
+    }).expect(201);
+    const courseDetail = await auth(api.get(`/api/courses/${courseId}`), lecturer).expect(200);
+    assert.equal(courseDetail.body.title, 'Drive Video Course Updated');
+    assert.equal(courseDetail.body.sequentialUnlock, true);
+    assert.equal(courseDetail.body.lessons[0].id, lesson2Id);
+    assert.equal(courseDetail.body.lessons[0].unit, 'Module 1: Drive Mastery');
+
+    await auth(api.delete(`/api/courses/${courseId}/lessons/${lesson2Id}`), lecturer).expect(200);
+
+    const course2Res = await auth(api.post('/api/courses'), lecturer).send({
+      title: 'Second Ordering Course',
+      description: 'Order test',
+      category: 'ELECTIVE',
+      branch: 'Computer Science',
+      semester: 'Semester 4',
+      subjectCode: 'CS401'
+    }).expect(201);
+    const course2Id = course2Res.body.id as string;
+    await auth(api.post('/api/courses/reorder'), lecturer).send({ courseId: course2Id, direction: 'down' }).expect(201);
+    const listAfterReorder = await auth(api.get('/api/courses'), lecturer).expect(200);
+    const idx1 = (listAfterReorder.body as { id: string }[]).findIndex(c => c.id === courseId);
+    const idx2 = (listAfterReorder.body as { id: string }[]).findIndex(c => c.id === course2Id);
+    assert.ok(idx1 >= 0 && idx2 > idx1);
   } finally {
     globalThis.fetch = origFetch;
     await app.close();

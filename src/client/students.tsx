@@ -108,27 +108,109 @@ function downloadStudentCsv(name: string, rows: string[][]) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function parseStudentCsv(text: string) {
-  const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/).filter(line => line.trim());
-  const header = ['name', 'pin', 'email', 'password'];
-  const parse = (line: string) => {
-    if (!/^(?:"(?:[^"]|"")*"|[^",]*)(?:,(?:"(?:[^"]|"")*"|[^",]*))*$/.test(line)) {
-      throw new Error('Check the CSV quotes and commas');
-    }
-    return (line.match(/(?:^|,)(?:"(?:[^"]|"")*"|[^",]*)/g) ?? []).map((cell, i) => {
-      const value = i ? cell.slice(1) : cell;
-      return value.startsWith('"') ? value.slice(1, -1).replaceAll('""', '"') : value;
-    });
-  };
-  if (parse(lines.shift() ?? '').map(value => value.trim().toLowerCase()).join(',') !== header.join(',')) {
-    throw new Error('Use the downloadable CSV template');
+type ParsedStudentSheetRow = {
+  name: string;
+  pin: string;
+  email: string;
+  password: string;
+  department?: string;
+  branch?: string;
+  semester?: string;
+  section?: string;
+  mobile?: string;
+  academicYear?: string;
+};
+
+const STUDENT_CSV_HEADER_ALIASES: Record<string, keyof ParsedStudentSheetRow> = {
+  name: 'name',
+  studentname: 'name',
+  fullname: 'name',
+  pin: 'pin',
+  studentpin: 'pin',
+  rollno: 'pin',
+  rollnumber: 'pin',
+  regno: 'pin',
+  email: 'email',
+  emailid: 'email',
+  mail: 'email',
+  password: 'password',
+  pass: 'password',
+  initialpassword: 'password',
+  department: 'department',
+  dept: 'department',
+  departmentcode: 'department',
+  departmentname: 'department',
+  branch: 'branch',
+  branchname: 'branch',
+  branchcode: 'branch',
+  program: 'branch',
+  coursebranch: 'branch',
+  semester: 'semester',
+  sem: 'semester',
+  section: 'section',
+  sec: 'section',
+  mobile: 'mobile',
+  mobilenumber: 'mobile',
+  phone: 'mobile',
+  phonenumber: 'mobile',
+  contact: 'mobile',
+  academicyear: 'academicYear',
+  year: 'academicYear',
+  batch: 'academicYear'
+};
+
+function parseCsvRow(line: string): string[] {
+  if (!/^(?:"(?:[^"]|"")*"|[^",]*)(?:,(?:"(?:[^"]|"")*"|[^",]*))*$/.test(line)) {
+    throw new Error('Check the CSV quotes and commas');
   }
+  return (line.match(/(?:^|,)(?:"(?:[^"]|"")*"|[^",]*)/g) ?? []).map((cell, i) => {
+    const value = i ? cell.slice(1) : cell;
+    return value.startsWith('"') ? value.slice(1, -1).replaceAll('""', '"').trim() : value.trim();
+  });
+}
+
+function parseStudentCsv(text: string): ParsedStudentSheetRow[] {
+  const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) {
+    throw new Error('Include the header row and at least one student row');
+  }
+  if (lines.length - 1 > 500) {
+    throw new Error('Upload up to 500 students per CSV sheet');
+  }
+
+  const rawHeaders = parseCsvRow(lines.shift() ?? '');
+  const mappedHeaders = rawHeaders.map(col => STUDENT_CSV_HEADER_ALIASES[col.toLowerCase().replace(/[^a-z0-9]/g, '')] ?? null);
+  const required: (keyof ParsedStudentSheetRow)[] = ['name', 'pin', 'email', 'password'];
+  const missing = required.filter(key => !mappedHeaders.includes(key));
+  if (missing.length) {
+    throw new Error(`Missing required CSV columns: ${missing.join(', ')}. Use the downloadable CSV template.`);
+  }
+  if (!mappedHeaders.includes('branch') && !mappedHeaders.includes('department')) {
+    throw new Error('Include a branch or department column in the CSV sheet');
+  }
+
   return lines.map((line, index) => {
-    const fields = parse(line);
-    if (fields.length !== header.length || fields.some(field => !field.trim())) {
-      throw new Error('Fill all four columns on row ' + (index + 2));
+    const rowNumber = index + 2;
+    const fields = parseCsvRow(line);
+    if (fields.length !== rawHeaders.length) {
+      throw new Error(`Column count mismatch on row ${rowNumber}`);
     }
-    return Object.fromEntries(header.map((key, idx) => [key, fields[idx]]));
+    const row: Partial<ParsedStudentSheetRow> = {};
+    mappedHeaders.forEach((key, idx) => {
+      if (!key) return;
+      const value = fields[idx]?.trim();
+      if (value) row[key] = value;
+    });
+    if (!row.name || !row.pin || !row.email || !row.password) {
+      throw new Error(`Fill name, pin, email, and password on row ${rowNumber}`);
+    }
+    if (row.password.length < 8) {
+      throw new Error(`Password must be at least 8 characters on row ${rowNumber}`);
+    }
+    if (!row.department && !row.branch) {
+      throw new Error(`Fill department or branch on row ${rowNumber}`);
+    }
+    return row as ParsedStudentSheetRow;
   });
 }
 
@@ -547,6 +629,8 @@ export function Students({ administrator }: { administrator: boolean }) {
   const [departmentId, setDepartmentId] = useState('');
   const [branchId, setBranchId] = useState('');
   const [bulk, setBulk] = useState(false);
+  const [sheetPreview, setSheetPreview] = useState<{ fileName: string; rows: ParsedStudentSheetRow[] } | null>(null);
+  const [sheetError, setSheetError] = useState<string | null>(null);
   const [filterSection, setFilterSection] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive' | 'unassigned'>('all');
   const [search, setSearch] = useState('');
@@ -638,16 +722,33 @@ export function Students({ administrator }: { administrator: boolean }) {
               <h3>
                 <UserPlus size={18} /> Register students
               </h3>
-              <small className="muted">New registrations bind directly to their Department and Section placement.</small>
+              <small className="muted">
+                {bulk
+                  ? 'Department, branch, semester, section, mobile, and academic year are read directly per row from your student sheet.'
+                  : 'New registrations bind directly to their Department and Section placement.'}
+              </small>
             </div>
             <div className="row wrap">
-              <button className="secondary" onClick={() => setBulk(!bulk)}>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setBulk(!bulk);
+                  setSheetPreview(null);
+                  setSheetError(null);
+                }}
+              >
                 <FileSpreadsheet size={15} /> {bulk ? 'Single student' : 'Bulk CSV registration'}
               </button>
               {bulk && (
                 <button
+                  type="button"
                   className="secondary"
-                  onClick={() => downloadStudentCsv('student-registration-template.csv', [['name', 'pin', 'email', 'password']])}
+                  onClick={() =>
+                    downloadStudentCsv('student-registration-template.csv', [
+                      ['name', 'pin', 'email', 'password', 'department', 'branch', 'semester', 'section', 'mobile', 'academicYear']
+                    ])
+                  }
                 >
                   <Download size={15} /> Download CSV template
                 </button>
@@ -657,83 +758,138 @@ export function Students({ administrator }: { administrator: boolean }) {
 
           <Form
             key={String(bulk)}
-            text={bulk ? 'Register students from CSV' : 'Register student'}
+            text={bulk ? 'Register students from sheet' : 'Register student'}
             submit={async form => {
               if (bulk) {
                 const file = form.get('csv');
-                if (!(file instanceof File) || !file.size || file.size > 65536) {
-                  throw new Error('Choose a CSV file up to 64 KB');
+                if (!(file instanceof File) || !file.size || file.size > 1024 * 1024) {
+                  throw new Error('Choose a CSV sheet file up to 1 MB');
                 }
                 const rows = parseStudentCsv(await file.text());
-                await api('/students/bulk', 'POST', {
-                  students: rows.map(row => ({
-                    ...row,
-                    departmentId: form.get('departmentId'),
-                    sectionId: form.get('sectionId')
-                  }))
-                });
-              } else {
-                await api('/students', 'POST', Object.fromEntries(form));
+                await api('/students/bulk', 'POST', { students: rows });
+                setSheetPreview(null);
+                setSheetError(null);
+                await Promise.all([students.refetch(), departments.refetch()]);
+                return;
               }
+              await api('/students', 'POST', Object.fromEntries(form));
               await students.refetch();
             }}
           >
             {bulk ? (
-              <label>
-                CSV for one department and section (up to 50 students)
-                <input name="csv" type="file" accept=".csv,text/csv" required />
-              </label>
-            ) : (
-              <div className="academic-create-grid">
-                <Field name="name" title="Student name" />
-                <Field name="pin" title="College PIN (e.g. 0024-CS-001)" />
-                <Field name="email" title="Registered email" type="email" />
-                <Field name="password" title="Initial password (8 characters minimum)" type="password" />
+              <div className="stack">
+                <label>
+                  Student CSV sheet (up to 500 students — department, branch, semester & section taken from sheet)
+                  <input
+                    name="csv"
+                    type="file"
+                    accept=".csv,text/csv"
+                    required
+                    onChange={async event => {
+                      const file = event.target.files?.[0];
+                      if (!file) {
+                        setSheetPreview(null);
+                        setSheetError(null);
+                        return;
+                      }
+                      try {
+                        if (file.size > 1024 * 1024) {
+                          throw new Error('Choose a CSV sheet file up to 1 MB');
+                        }
+                        const parsed = parseStudentCsv(await file.text());
+                        setSheetPreview({ fileName: file.name, rows: parsed });
+                        setSheetError(null);
+                      } catch (err) {
+                        setSheetPreview(null);
+                        setSheetError(err instanceof Error ? err.message : 'Unable to read CSV sheet');
+                      }
+                    }}
+                  />
+                </label>
+                <small className="muted">
+                  Columns: <code>name</code>, <code>pin</code>, <code>email</code>, <code>password</code>, <code>department</code>, <code>branch</code>, <code>semester</code>, <code>section</code>, <code>mobile</code>, <code>academicYear</code>. Missing branches or sections inside an authorized department are created automatically.
+                </small>
+                {sheetError && <small style={{ color: 'var(--danger, #c62828)' }}>{sheetError}</small>}
+                {sheetPreview && (
+                  <div className="inset stack" style={{ gap: 6 }}>
+                    <strong>
+                      {sheetPreview.rows.length} student{sheetPreview.rows.length === 1 ? '' : 's'} ready from {sheetPreview.fileName}
+                    </strong>
+                    <small className="muted">
+                      {[
+                        sheetPreview.rows.some(r => r.department)
+                          ? `Departments: ${[...new Set(sheetPreview.rows.map(r => r.department).filter(Boolean))].join(', ')}`
+                          : null,
+                        sheetPreview.rows.some(r => r.branch)
+                          ? `Branches: ${[...new Set(sheetPreview.rows.map(r => r.branch).filter(Boolean))].join(', ')}`
+                          : null,
+                        sheetPreview.rows.some(r => r.semester)
+                          ? `Semesters: ${[...new Set(sheetPreview.rows.map(r => r.semester).filter(Boolean))].join(', ')}`
+                          : null,
+                        sheetPreview.rows.some(r => r.section)
+                          ? `Sections: ${[...new Set(sheetPreview.rows.map(r => r.section).filter(Boolean))].join(', ')}`
+                          : null
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </small>
+                  </div>
+                )}
               </div>
+            ) : (
+              <>
+                <div className="academic-create-grid">
+                  <Field name="name" title="Student name" />
+                  <Field name="pin" title="College PIN (e.g. 0024-CS-001)" />
+                  <Field name="email" title="Registered email" type="email" />
+                  <Field name="password" title="Initial password (8 characters minimum)" type="password" />
+                  <Field name="mobile" title="Mobile number (optional)" required={false} />
+                </div>
+                <div className="academic-create-grid">
+                  <label>
+                    Department
+                    <select
+                      required
+                      name="departmentId"
+                      value={departmentId}
+                      onChange={event => {
+                        setDepartmentId(event.target.value);
+                        setBranchId('');
+                      }}
+                    >
+                      <option value="">Select department</option>
+                      {departments.data?.map(d => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Branch
+                    <select value={branchId} onChange={event => setBranchId(event.target.value)}>
+                      <option value="">Select branch</option>
+                      {branches.map(branch => (
+                        <option key={branch.id} value={branch.id}>
+                          {branch.parentId ? branches.find(parent => parent.id === branch.parentId)?.name + ' / ' + branch.name : branch.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Section
+                    <select key={branchId} name="sectionId" required={Boolean(branchId)}>
+                      <option value="">Select section</option>
+                      {sections.map(section => (
+                        <option key={section.id} value={section.id}>
+                          {section.semester} / {section.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </>
             )}
-            <div className="academic-create-grid">
-              <label>
-                Department
-                <select
-                  required
-                  name="departmentId"
-                  value={departmentId}
-                  onChange={event => {
-                    setDepartmentId(event.target.value);
-                    setBranchId('');
-                  }}
-                >
-                  <option value="">Select department</option>
-                  {departments.data?.map(d => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Branch
-                <select value={branchId} onChange={event => setBranchId(event.target.value)}>
-                  <option value="">Select branch</option>
-                  {branches.map(branch => (
-                    <option key={branch.id} value={branch.id}>
-                      {branch.parentId ? branches.find(parent => parent.id === branch.parentId)?.name + ' / ' + branch.name : branch.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Section
-                <select key={branchId} name="sectionId" required={Boolean(branchId)}>
-                  <option value="">Select section</option>
-                  {sections.map(section => (
-                    <option key={section.id} value={section.id}>
-                      {section.semester} / {section.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
           </Form>
           <ErrorMessage error={departments.error} />
         </section>
@@ -753,13 +909,16 @@ export function Students({ administrator }: { administrator: boolean }) {
                 disabled={!shown.length}
                 onClick={() =>
                   downloadStudentCsv('students.csv', [
-                    ['Name', 'PIN', 'Email', 'Department', 'Section', 'Status'],
+                    ['Name', 'PIN', 'Email', 'Mobile', 'Department', 'Branch', 'Semester', 'Section', 'Status'],
                     ...shown.map(student => [
                       student.name,
                       student.pin ?? '',
                       student.email,
+                      student.mobile ?? '',
                       student.department?.name ?? '',
-                      allSections.find(section => section.id === student.sectionId)?.label ?? '',
+                      student.section?.branch.name ?? '',
+                      student.section?.semester ?? '',
+                      student.section?.name ?? '',
                       student.active ? 'Active' : 'Inactive'
                     ])
                   ])

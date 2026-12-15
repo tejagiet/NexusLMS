@@ -268,6 +268,12 @@ test('course publication, private media, enrollment, physical notes verification
     assert.ok(deleted.body.some((item: { id: string }) => item.id === course.id));
     await auth(api.post(path + '/lifecycle'), hod).send({ action: 'restore' }).expect(201);
     assert.equal((await db.queryOne<{ count: number }>('SELECT COUNT(*)::int AS "count" FROM "Enrollment" WHERE "courseId" = $1', [course.id]))?.count, enrollmentCount);
+    await auth(api.post(path + '/lifecycle'), hod).send({ action: 'permanent_delete' }).expect(409);
+    await auth(api.post(path + '/lifecycle'), hod).send({ action: 'delete' }).expect(201);
+    await auth(api.post(path + '/lifecycle'), student).send({ action: 'permanent_delete' }).expect(403);
+    const permDeleted = await auth(api.post(path + '/lifecycle'), hod).send({ action: 'permanent_delete' }).expect(201);
+    assert.equal(permDeleted.body.deleted, true);
+    assert.equal(await db.queryOne(`SELECT "id" FROM "Course" WHERE "id" = $1`, [course.id]), null);
     await auth(api.post('/api/auth/password'), student).send({ currentPassword: password, newPassword: '1234567' }).expect(400);
     await auth(api.post('/api/auth/password'), student).send({ currentPassword: password, newPassword: '12345678' }).expect(201);
     await auth(api.get('/api/auth/me'), student).expect(401);
@@ -550,6 +556,135 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
       name: 'CME-TEMP'
     }).expect(201);
     await auth(api.delete(`/api/admin/academic-structure/section/${tempSec.body.id}`), principal).expect(200);
+
+    // Promote section to next semester, next year, and promote entire branch cleanly
+    const treeNow = await auth(api.get('/api/academics/tree'), principal).expect(200);
+    const sem3 = treeNow.body.academicYears[0].yearsOfStudy
+      .flatMap((y: { semesters: { id: string; number: number; name: string }[] }) => y.semesters)
+      .find((s: { number: number }) => s.number === 3);
+    assert.ok(sem3);
+    const promoSec = await auth(api.post('/api/academics/sections'), hod).send({
+      branchId: branchRes.body.id,
+      semesterId: sem3.id,
+      name: 'CME-PROMO'
+    }).expect(201);
+    const promoStud = await auth(api.post(`/api/sections/${promoSec.body.id}/students`), hod).send({
+      name: 'Promo Student',
+      pin: '0024-CS-PROMO',
+      email: 'promo-stud@giet.invalid',
+      password: 'password123'
+    }).expect(201);
+
+    await auth(api.post(`/api/academics/sections/${promoSec.body.id}/promote`), subjectFaculty).send({ promotionType: 'NEXT_SEMESTER' }).expect(403);
+    const semPromo = await auth(api.post(`/api/academics/sections/${promoSec.body.id}/promote`), hod).send({
+      promotionType: 'NEXT_SEMESTER',
+      mode: 'rollover'
+    }).expect(201);
+    assert.equal(semPromo.body.fromSemester, 'Semester 3');
+    assert.equal(semPromo.body.toSemester, 'Semester 4');
+    assert.equal(semPromo.body.promotedStudentsCount, 1);
+
+    const studRowAfterSem = await db.queryOne<{ sectionId: string }>(`SELECT "sectionId" FROM "User" WHERE "id" = $1`, [promoStud.body.id]);
+    assert.equal(studRowAfterSem?.sectionId, semPromo.body.destinationSectionId);
+
+    const yearPromo = await auth(api.post(`/api/academics/sections/${semPromo.body.destinationSectionId}/promote`), hod).send({
+      promotionType: 'NEXT_YEAR',
+      mode: 'rollover'
+    }).expect(201);
+    assert.equal(yearPromo.body.toSemester, 'Semester 5');
+    assert.equal(yearPromo.body.promotedStudentsCount, 1);
+
+    const branchPromo = await auth(api.post(`/api/academics/branches/${branchRes.body.id}/promote`), hod).send({
+      promotionType: 'NEXT_SEMESTER',
+      sourceSemesterId: treeNow.body.academicYears[0].yearsOfStudy
+        .flatMap((y: { semesters: { id: string; number: number }[] }) => y.semesters)
+        .find((s: { number: number }) => s.number === 5).id
+    }).expect(201);
+    assert.ok(branchPromo.body.promotedCount >= 1);
+    assert.ok(branchPromo.body.totalStudentsMoved >= 1);
+    assert.ok(branchPromo.body.promoted.some((p: { sectionName: string; toSemester: string }) => p.sectionName === 'CME-PROMO' && p.toSemester === 'Semester 6'));
+
+    // Sheet-only bulk registration reads department, branch, semester, section, mobile per row without manual selectors
+    await auth(api.post('/api/students/bulk'), hod).send({
+      students: [{
+        name: 'Out Dept Sheet Student',
+        pin: '24-ECE-999',
+        email: 'out-sheet@giet.invalid',
+        password: 'password123',
+        department: 'ECE-EXTERNAL',
+        branch: 'Electronics',
+        semester: 'Semester 3',
+        section: 'A'
+      }]
+    }).expect(403);
+
+    const sheetBatch = await auth(api.post('/api/students/bulk'), principal).send({
+      students: [
+        {
+          name: 'Sheet AI Student',
+          pin: '24-AI-001',
+          email: 'sheet-ai@giet.invalid',
+          password: 'password123',
+          department: 'CS',
+          branch: 'AI and Machine Learning',
+          semester: 'Sem 3',
+          section: 'A',
+          mobile: '+919000011111',
+          academicYear: treeNow.body.academicYears[0].label
+        },
+        {
+          name: 'Sheet ECE Student',
+          pin: '24-EC-001',
+          email: 'sheet-ec@giet.invalid',
+          password: 'password123',
+          department: 'Electronics',
+          branch: 'ECE Core',
+          semester: 'Semester 5',
+          section: 'B',
+          mobile: '+919000022222'
+        }
+      ]
+    }).expect(201);
+    assert.equal(sheetBatch.body.length, 2);
+
+    const directoryAfterSheet = await auth(api.get('/api/students'), principal).expect(200);
+    const aiStud = directoryAfterSheet.body.find((s: { pin: string }) => s.pin === '24-AI-001');
+    const ecStud = directoryAfterSheet.body.find((s: { pin: string }) => s.pin === '24-EC-001');
+    assert.ok(aiStud);
+    assert.equal(aiStud.mobile, '+919000011111');
+    assert.equal(aiStud.section?.branch?.name, 'AI and Machine Learning');
+    assert.equal(aiStud.section?.semester, 'Semester 3');
+    assert.equal(aiStud.section?.name, 'A');
+    assert.ok(ecStud);
+    assert.equal(ecStud.mobile, '+919000022222');
+    assert.equal(ecStud.department?.name, 'Electronics');
+    assert.equal(ecStud.section?.branch?.name, 'ECE Core');
+    assert.equal(ecStud.section?.semester, 'Semester 5');
+    assert.equal(ecStud.section?.name, 'B');
+
+    // Physical notebook verification works even in a newly created section with no mapped subjects yet (for Admin/Principal/HOD)
+    const noSubSecRes = await auth(api.get(`/api/sections/${aiStud.section.id}/physical-notes`), principal).expect(200);
+    assert.ok(noSubSecRes.body.rows.some((r: { studentId: string }) => r.studentId === aiStud.id));
+    await auth(api.post('/api/physical-notes/evaluations'), subjectFaculty).send({
+      sectionId: aiStud.section.id,
+      subjectId: '',
+      studentId: aiStud.id,
+      submissionStatus: 'VERIFIED',
+      isDraft: false,
+      publish: true
+    }).expect(403);
+    const autoSubApprove = await auth(api.post('/api/physical-notes/evaluations'), principal).send({
+      sectionId: aiStud.section.id,
+      subjectId: '',
+      studentId: aiStud.id,
+      submissionStatus: 'VERIFIED',
+      isDraft: false,
+      publish: true
+    }).expect(201);
+    assert.equal(autoSubApprove.body.submissionStatus, 'VERIFIED');
+    const afterAutoApprove = await auth(api.get(`/api/sections/${aiStud.section.id}/physical-notes`), principal).expect(200);
+    const approvedRow = afterAutoApprove.body.rows.find((r: { studentId: string }) => r.studentId === aiStud.id);
+    assert.equal(approvedRow?.submissionStatus, 'VERIFIED');
   } finally {
     await app.close();
     await server.stop();
