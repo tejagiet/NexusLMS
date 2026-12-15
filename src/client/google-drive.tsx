@@ -4,8 +4,87 @@ import {
   Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, FileText, Film,
   HardDrive, Play, RefreshCw, RotateCcw, Trash2, Upload, X
 } from 'lucide-react';
-import { api, apiUploadChunk, probeVideoDurationSeconds, resolveMediaUrl } from './api';
+import { api, apiUploadChunk, directPutDriveChunk, probeVideoDurationSeconds, resolveMediaUrl } from './api';
 import { Action, ErrorMessage, Loading } from './ui';
+
+async function uploadResumableFile(opts: {
+  file: File;
+  mimeType: string;
+  initialOffset?: number;
+  directUploadUrl?: string;
+  directChunkSize?: number;
+  proxyPath: string;
+  proxyChunkSize?: number;
+  proxyHeaders?: Record<string, string>;
+  signal?: AbortSignal;
+  onProgress: (uploadedBytes: number, speedBps: number, etaSeconds: number | null) => void;
+}): Promise<{ fileId?: string; completedViaDirect: boolean }> {
+  let offset = opts.initialOffset ?? 0;
+  let useDirect = Boolean(opts.directUploadUrl);
+  let directFileId: string | undefined;
+  let completedViaDirect = false;
+  const startedAt = Date.now();
+  const baseOffset = offset;
+
+  const report = (currentTotalBytes: number) => {
+    const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
+    const sessionBytes = Math.max(0, currentTotalBytes - baseOffset);
+    const speedBps = sessionBytes / elapsedSec;
+    const remaining = Math.max(0, opts.file.size - currentTotalBytes);
+    const eta = speedBps > 0 ? remaining / speedBps : null;
+    opts.onProgress(currentTotalBytes, speedBps, eta);
+  };
+
+  while (offset < opts.file.size) {
+    if (opts.signal?.aborted) throw new Error('Upload cancelled');
+    const stepSize = useDirect ? (opts.directChunkSize || 32 * 1024 * 1024) : (opts.proxyChunkSize || 32 * 1024 * 1024);
+    const end = Math.min(offset + stepSize, opts.file.size);
+    const blob = opts.file.slice(offset, end);
+    const contentRange = `bytes ${offset}-${end - 1}/${opts.file.size}`;
+
+    if (useDirect && opts.directUploadUrl) {
+      try {
+        const res = await directPutDriveChunk(
+          opts.directUploadUrl,
+          blob,
+          contentRange,
+          opts.mimeType,
+          opts.signal,
+          loadedInChunk => report(Math.min(opts.file.size, offset + loadedInChunk))
+        );
+        if (res.status >= 200 && res.status < 300) {
+          directFileId = res.fileId;
+          completedViaDirect = true;
+          offset = opts.file.size;
+        } else {
+          offset = res.nextOffset ?? end;
+        }
+        report(offset);
+        continue;
+      } catch (err) {
+        if (err instanceof Error && err.message === 'DIRECT_CORS_OR_NETWORK' && offset === 0) {
+          useDirect = false;
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const res = await apiUploadChunk<{ uploadedBytes?: number; googleDriveFileId?: string }>(
+      opts.proxyPath,
+      blob,
+      contentRange,
+      opts.signal,
+      opts.proxyHeaders,
+      loadedInChunk => report(Math.min(opts.file.size, offset + loadedInChunk))
+    );
+    if (res.googleDriveFileId) directFileId = res.googleDriveFileId;
+    offset = res.uploadedBytes ?? end;
+    report(offset);
+  }
+
+  return { fileId: directFileId, completedViaDirect };
+}
 
 type StorageStatusResponse = {
   connected: boolean;
@@ -274,50 +353,51 @@ export function GoogleDriveVideoUploader({
     try {
       let videoId = item.videoId;
       let offset = 0;
-      let chunkSize = 4 * 1024 * 1024;
+      let proxyChunkSize = 32 * 1024 * 1024;
+      let directUploadUrl: string | undefined;
+      let directChunkSize: number | undefined;
+      const mimeType = item.file.type || 'video/mp4';
 
       if (resumeExisting && videoId) {
         const st = await api<{ uploadedBytes: number }>(`/videos/upload/${videoId}/status`);
         offset = st.uploadedBytes || 0;
       } else {
         const detectedDuration = await probeVideoDurationSeconds(item.file);
-        const init = await api<{ videoId: string; chunkSize: number }>('/videos/upload/init', 'POST', {
+        const init = await api<{
+          videoId: string; chunkSize: number; directUploadUrl?: string; directChunkSize?: number;
+        }>('/videos/upload/init', 'POST', {
           courseId,
           lessonId: item.lessonId,
           title: item.title,
           description: item.description || undefined,
           fileName: item.file.name,
           fileSize: item.file.size,
-          mimeType: item.file.type || 'video/mp4',
+          mimeType,
           duration: detectedDuration,
           replaceVideoId: replaceVideoId || undefined
         });
         videoId = init.videoId;
-        chunkSize = init.chunkSize || chunkSize;
+        proxyChunkSize = init.chunkSize || proxyChunkSize;
+        directUploadUrl = init.directUploadUrl;
+        directChunkSize = init.directChunkSize;
         updateItem(item.localId, { videoId });
       }
 
-      const startedAt = Date.now();
-      while (offset < item.file.size) {
-        if (ac.signal.aborted) throw new Error('Upload cancelled');
-        const end = Math.min(offset + chunkSize, item.file.size);
-        const blob = item.file.slice(offset, end);
-        const contentRange = `bytes ${offset}-${end - 1}/${item.file.size}`;
-        const res = await apiUploadChunk<{ uploadedBytes: number; status: string }>(
-          `/videos/upload/${videoId}/chunk`,
-          blob,
-          contentRange,
-          ac.signal
-        );
-        offset = res.uploadedBytes ?? end;
-        const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
-        const speedBps = offset / elapsedSec;
-        const remainingBytes = Math.max(0, item.file.size - offset);
-        const etaSeconds = speedBps > 0 ? remainingBytes / speedBps : null;
-        updateItem(item.localId, { uploadedBytes: offset, speedBps, etaSeconds });
-      }
+      const result = await uploadResumableFile({
+        file: item.file,
+        mimeType,
+        initialOffset: offset,
+        directUploadUrl,
+        directChunkSize,
+        proxyPath: `/videos/upload/${videoId}/chunk`,
+        proxyChunkSize,
+        signal: ac.signal,
+        onProgress: (uploadedBytes, speedBps, etaSeconds) => {
+          updateItem(item.localId, { uploadedBytes, speedBps, etaSeconds });
+        }
+      });
 
-      await api(`/videos/upload/${videoId}/complete`, 'POST');
+      await api(`/videos/upload/${videoId}/complete`, 'POST', result.fileId ? { googleDriveFileId: result.fileId } : {});
       updateItem(item.localId, { status: 'completed', uploadedBytes: item.file.size, etaSeconds: 0 });
       await Promise.all([videosQ.refetch(), onDone()]);
     } catch (err) {
@@ -654,7 +734,9 @@ export function GoogleDriveDocumentUploader({
         ? `${lessons.find(l => l.id === lessonId)!.title} Notes`
         : 'Course Notes';
       const chosenTitle = docTitle.trim() || fallbackTitle;
-      const init = await api<{ documentId: string; uploadToken: string; chunkSize: number }>('/documents/upload/init', 'POST', {
+      const init = await api<{
+        documentId: string; uploadToken: string; chunkSize: number; directUploadUrl?: string; directChunkSize?: number;
+      }>('/documents/upload/init', 'POST', {
         courseId,
         lessonId: lessonId || undefined,
         title: chosenTitle,
@@ -662,19 +744,21 @@ export function GoogleDriveDocumentUploader({
         fileSize: file.size,
         mimeType: 'application/pdf'
       });
-      const chunkSize = init.chunkSize || 3 * 1024 * 1024;
-      let offset = 0;
-      while (offset < file.size) {
-        const end = Math.min(offset + chunkSize, file.size);
-        const res = await apiUploadChunk<{ uploadedBytes?: number }>(
-          `/documents/upload/${init.documentId}/chunk`,
-          file.slice(offset, end),
-          `bytes ${offset}-${end - 1}/${file.size}`,
-          undefined,
-          { 'x-upload-token': init.uploadToken }
-        );
-        offset = res.uploadedBytes ?? end;
-        setBusyPct(Math.min(100, Math.round((offset / file.size) * 100)));
+      const result = await uploadResumableFile({
+        file,
+        mimeType: 'application/pdf',
+        directUploadUrl: init.directUploadUrl,
+        directChunkSize: init.directChunkSize,
+        proxyPath: `/documents/upload/${init.documentId}/chunk`,
+        proxyChunkSize: init.chunkSize,
+        proxyHeaders: { 'x-upload-token': init.uploadToken },
+        onProgress: uploaded => setBusyPct(Math.min(100, Math.round((uploaded / file.size) * 100)))
+      });
+      if (result.completedViaDirect && result.fileId) {
+        await api(`/documents/upload/${init.documentId}/complete`, 'POST', {
+          uploadToken: init.uploadToken,
+          googleDriveFileId: result.fileId
+        });
       }
       setDocTitle('');
       await Promise.all([docsQ.refetch(), onDone()]);

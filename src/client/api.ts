@@ -221,28 +221,101 @@ export async function apiUploadChunk<T>(
   chunk: Blob,
   contentRange: string,
   signal?: AbortSignal,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  onLoaded?: (loadedBytesInChunk: number) => void
 ): Promise<T> {
-  const send = () =>
-    fetch(getApiOrigin() + path, {
-      method: 'PATCH',
-      credentials: 'include',
-      signal,
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Range': contentRange,
-        ...(token ? { Authorization: 'Bearer ' + token } : {}),
-        ...(activeRole ? { 'X-Nexus-Role': activeRole } : {}),
-        ...(extraHeaders ?? {})
-      },
-      body: chunk
+  const sendXhr = () =>
+    new Promise<{ status: number; bodyText: string }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PATCH', getApiOrigin() + path);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('Content-Range', contentRange);
+      if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+      if (activeRole) xhr.setRequestHeader('X-Nexus-Role', activeRole);
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) xhr.setRequestHeader(k, v);
+      }
+      if (signal) {
+        if (signal.aborted) {
+          reject(new Error('Upload cancelled'));
+          return;
+        }
+        signal.addEventListener('abort', () => xhr.abort(), { once: true });
+      }
+      if (onLoaded) {
+        xhr.upload.onprogress = evt => {
+          if (evt.lengthComputable) onLoaded(evt.loaded);
+        };
+      }
+      xhr.onload = () => resolve({ status: xhr.status, bodyText: xhr.responseText || '' });
+      xhr.onerror = () => reject(new Error('Chunk upload network error'));
+      xhr.onabort = () => reject(new Error('Upload cancelled'));
+      xhr.send(chunk);
     });
-  let response = await send();
-  if (response.status === 401) {
+
+  let res = await sendXhr();
+  if (res.status === 401) {
     await restore();
-    response = await send();
+    res = await sendXhr();
   }
-  return (await checked(response)).json();
+  if (res.status < 200 || res.status >= 300) {
+    let errMsg = `Request failed (${res.status})`;
+    try {
+      const parsed = JSON.parse(res.bodyText);
+      errMsg = Array.isArray(parsed.message) ? parsed.message.join(', ') : parsed.message || errMsg;
+    } catch {}
+    throw new Error(errMsg);
+  }
+  return JSON.parse(res.bodyText) as T;
+}
+
+export async function directPutDriveChunk(
+  uploadUrl: string,
+  chunk: Blob,
+  contentRange: string,
+  contentType: string,
+  signal?: AbortSignal,
+  onLoaded?: (loadedBytesInChunk: number) => void
+): Promise<{ status: number; nextOffset?: number; fileId?: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl);
+    xhr.setRequestHeader('Content-Range', contentRange);
+    xhr.setRequestHeader('Content-Type', contentType);
+    if (signal) {
+      if (signal.aborted) {
+        reject(new Error('Upload cancelled'));
+        return;
+      }
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+    if (onLoaded) {
+      xhr.upload.onprogress = evt => {
+        if (evt.lengthComputable) onLoaded(evt.loaded);
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status === 308) {
+        const range = xhr.getResponseHeader('Range');
+        const m = range?.match(/bytes=\d+-(\d+)/i);
+        resolve({ status: 308, nextOffset: m ? Number(m[1]) + 1 : undefined });
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let fileId: string | undefined;
+        try {
+          fileId = (JSON.parse(xhr.responseText || '{}') as { id?: string }).id;
+        } catch {}
+        resolve({ status: xhr.status, fileId });
+        return;
+      }
+      reject(new Error(`Google Drive upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('DIRECT_CORS_OR_NETWORK'));
+    xhr.onabort = () => reject(new Error('Upload cancelled'));
+    xhr.send(chunk);
+  });
 }
 export function restore() {
   if (!refresh) {

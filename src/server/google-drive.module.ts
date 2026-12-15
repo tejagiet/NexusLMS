@@ -22,7 +22,8 @@ const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
 const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid email profile';
 const DEFAULT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024; // 15 GB
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska']);
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB aligned to 256 KB
+const CHUNK_SIZE_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 32 * 1024 * 1024; // 32 MB direct/Node chunks, 3 MB Vercel serverless cap
+const DIRECT_CHUNK_SIZE_BYTES = 32 * 1024 * 1024; // 32 MB aligned to 256 KB
 const METADATA_CACHE_TTL_MS = 60_000;
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 10));
 const DEFAULT_MAX_UPLOAD_MB = 6144; // 6 GiB
@@ -933,6 +934,7 @@ export class VideosController {
       throw new ConflictException(`Insufficient Google Drive storage. Available: ${Math.round(quota.availableStorage / (1024 * 1024))} MB.`);
     }
 
+    const originHeader = typeof req.headers.origin === 'string' && isPermittedOrigin(req.headers.origin) ? req.headers.origin : undefined;
     const { folderId, subjectId } = await this.drive.ensureLessonVideoFolder(account, data.courseId);
     const initRes = await this.drive.driveFetch(
       account,
@@ -942,7 +944,8 @@ export class VideosController {
         headers: {
           'Content-Type': 'application/json; charset=UTF-8',
           'X-Upload-Content-Type': data.mimeType,
-          'X-Upload-Content-Length': String(data.fileSize)
+          'X-Upload-Content-Length': String(data.fileSize),
+          ...(originHeader ? { Origin: originHeader } : {})
         },
         body: JSON.stringify({
           name: data.fileName,
@@ -1007,8 +1010,25 @@ export class VideosController {
       [sessionId, videoId, String(data.fileSize), encryptSecret(sessionUri)]
     );
 
-    return { videoId, sessionId, chunkSize: CHUNK_SIZE_BYTES, folderId };
+    this.chunkSessionCache.set(`${actor.id}:${videoId}`, {
+      sessionId,
+      mimeType: data.mimeType,
+      sessionUri,
+      totalBytes: String(data.fileSize),
+      expiresAt: Date.now() + 30 * 60_000
+    });
+
+    return {
+      videoId,
+      sessionId,
+      chunkSize: CHUNK_SIZE_BYTES,
+      directUploadUrl: sessionUri,
+      directChunkSize: DIRECT_CHUNK_SIZE_BYTES,
+      folderId
+    };
   }
+
+  private readonly chunkSessionCache = new Map<string, { sessionId: string; mimeType: string; sessionUri: string; totalBytes: string; expiresAt: number }>();
 
   @UseGuards(AuthGuard)
   @Patch('upload/:id/chunk')
@@ -1016,22 +1036,49 @@ export class VideosController {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const videoId = input(identifier, id);
-    const video = await this.db.queryOne<{ id: string; courseId: string; mimeType: string }>(
-      `SELECT "id", "course_id" AS "courseId", "mime_type" AS "mimeType" FROM "video_assets" WHERE "id" = $1`,
-      [videoId]
-    );
-    if (!video) throw new NotFoundException('Video asset not found');
-    await courseAccess(this.db, actor, video.courseId);
+    const cacheKey = `${actor.id}:${videoId}`;
+    let cached = this.chunkSessionCache.get(cacheKey);
+    if (cached && cached.expiresAt <= Date.now()) {
+      this.chunkSessionCache.delete(cacheKey);
+      cached = undefined;
+    }
 
-    const session = await this.db.queryOne<UploadSessionRow>(
-      `SELECT "id", "video_id" AS "videoId", "uploaded_bytes"::text AS "uploadedBytes", "total_bytes"::text AS "totalBytes",
-              "encrypted_session_reference" AS "encryptedSessionReference", "status", "retry_count" AS "retryCount", "last_error" AS "lastError"
-       FROM "video_upload_sessions" WHERE "video_id" = $1 ORDER BY "created_at" DESC LIMIT 1`,
-      [videoId]
-    );
-    if (!session) throw new NotFoundException('Upload session not found');
-    if (session.status === 'COMPLETED') {
-      return { videoId, status: 'COMPLETED', uploadedBytes: Number(session.totalBytes), totalBytes: Number(session.totalBytes) };
+    let sessionId: string;
+    let mimeType: string;
+    let sessionUri: string;
+
+    if (cached) {
+      sessionId = cached.sessionId;
+      mimeType = cached.mimeType;
+      sessionUri = cached.sessionUri;
+    } else {
+      const video = await this.db.queryOne<{ id: string; courseId: string; mimeType: string }>(
+        `SELECT "id", "course_id" AS "courseId", "mime_type" AS "mimeType" FROM "video_assets" WHERE "id" = $1`,
+        [videoId]
+      );
+      if (!video) throw new NotFoundException('Video asset not found');
+      await courseAccess(this.db, actor, video.courseId);
+
+      const session = await this.db.queryOne<UploadSessionRow>(
+        `SELECT "id", "video_id" AS "videoId", "uploaded_bytes"::text AS "uploadedBytes", "total_bytes"::text AS "totalBytes",
+                "encrypted_session_reference" AS "encryptedSessionReference", "status", "retry_count" AS "retryCount", "last_error" AS "lastError"
+         FROM "video_upload_sessions" WHERE "video_id" = $1 ORDER BY "created_at" DESC LIMIT 1`,
+        [videoId]
+      );
+      if (!session) throw new NotFoundException('Upload session not found');
+      if (session.status === 'COMPLETED') {
+        return { videoId, status: 'COMPLETED', uploadedBytes: Number(session.totalBytes), totalBytes: Number(session.totalBytes) };
+      }
+      sessionId = session.id;
+      mimeType = video.mimeType;
+      sessionUri = decryptSecret(session.encryptedSessionReference);
+      this.chunkSessionCache.set(cacheKey, {
+        sessionId,
+        mimeType,
+        sessionUri,
+        totalBytes: session.totalBytes,
+        expiresAt: Date.now() + 30 * 60_000
+      });
     }
 
     const contentRange = req.headers['content-range'];
@@ -1041,12 +1088,9 @@ export class VideosController {
     }
     const [, rangeSpec] = contentRange.split(' ');
     const [bounds, totalStr] = rangeSpec.split('/');
-    const [startStr, endStr] = bounds.split('-');
+    const [, endStr] = bounds.split('-');
     const endByte = Number(endStr);
     const totalBytes = Number(totalStr);
-
-    const account = await this.drive.getActiveAccount(true);
-    const sessionUri = decryptSecret(session.encryptedSessionReference);
 
     const ac = new AbortController();
     req.on('close', () => {
@@ -1059,7 +1103,7 @@ export class VideosController {
         headers: {
           'Content-Range': contentRange,
           ...(contentLength ? { 'Content-Length': String(contentLength) } : {}),
-          'Content-Type': video.mimeType
+          'Content-Type': mimeType
         },
         body: req as unknown as BodyInit,
         // @ts-expect-error Node 22 fetch requires duplex: 'half' for streaming bodies
@@ -1071,22 +1115,23 @@ export class VideosController {
         const uploadedBytes = endByte + 1;
         await this.db.execute(
           `UPDATE "video_upload_sessions" SET "uploaded_bytes" = $2, "last_error" = NULL, "updated_at" = NOW() WHERE "id" = $1`,
-          [session.id, String(uploadedBytes)]
+          [sessionId, String(uploadedBytes)]
         );
         return { videoId, status: 'IN_PROGRESS', uploadedBytes, totalBytes };
       }
 
       if (putRes.ok) {
         const fileJson = (await putRes.json().catch(() => ({}))) as { id?: string };
+        this.chunkSessionCache.delete(cacheKey);
         await this.db.execute(
           `UPDATE "video_upload_sessions" SET "uploaded_bytes" = $2, "status" = 'COMPLETED', "last_error" = NULL, "updated_at" = NOW() WHERE "id" = $1`,
-          [session.id, String(totalBytes)]
+          [sessionId, String(totalBytes)]
         );
         await this.db.execute(
           `UPDATE "video_assets" SET "google_drive_file_id" = COALESCE($2, "google_drive_file_id"), "upload_status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
           [videoId, fileJson.id ?? null]
         );
-        await this.drive.refreshQuota(account).catch(() => {});
+        void this.drive.getActiveAccount(true).then(acc => this.drive.refreshQuota(acc)).catch(() => {});
         return { videoId, status: 'COMPLETED', googleDriveFileId: fileJson.id ?? null, uploadedBytes: totalBytes, totalBytes };
       }
 
@@ -1099,7 +1144,7 @@ export class VideosController {
       const msg = err instanceof Error ? err.message : 'Chunk upload failed';
       await this.db.execute(
         `UPDATE "video_upload_sessions" SET "retry_count" = "retry_count" + 1, "last_error" = $2, "updated_at" = NOW() WHERE "id" = $1`,
-        [session.id, msg.slice(0, 400)]
+        [sessionId, msg.slice(0, 400)]
       );
       throw err;
     }
@@ -1107,10 +1152,11 @@ export class VideosController {
 
   @UseGuards(AuthGuard)
   @Post('upload/:id/complete')
-  async completeUpload(@Req() req: AuthRequest, @Param('id') id: string) {
+  async completeUpload(@Req() req: AuthRequest, @Param('id') id: string, @Body() body?: unknown) {
     const actor = userFrom(req);
     if (!canCreate(actor)) throw new ForbiddenException();
     const videoId = input(identifier, id);
+    const data = input(z.object({ googleDriveFileId: z.string().trim().min(1).max(255).optional() }), body ?? {});
     const video = await this.db.queryOne<VideoAssetRow>(
       `SELECT "id", "storage_account_id" AS "storageAccountId", "course_id" AS "courseId", "google_drive_file_id" AS "googleDriveFileId",
               "upload_status" AS "uploadStatus", "file_size"::text AS "fileSize"
@@ -1129,6 +1175,23 @@ export class VideosController {
       [videoId]
     );
     if (!session) throw new NotFoundException('Upload session not found');
+
+    this.chunkSessionCache.delete(`${actor.id}:${videoId}`);
+
+    if (data.googleDriveFileId) {
+      const account = await this.drive.getActiveAccount(true);
+      await this.drive.getFileMetadata(account, data.googleDriveFileId);
+      await this.db.execute(
+        `UPDATE "video_upload_sessions" SET "uploaded_bytes" = $2, "status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
+        [session.id, session.totalBytes]
+      );
+      await this.db.execute(
+        `UPDATE "video_assets" SET "google_drive_file_id" = $2, "upload_status" = 'COMPLETED', "updated_at" = NOW() WHERE "id" = $1`,
+        [videoId, data.googleDriveFileId]
+      );
+      void this.drive.refreshQuota(account).catch(() => {});
+      return { videoId, uploadStatus: 'COMPLETED', googleDriveFileId: data.googleDriveFileId };
+    }
 
     const check = await fetch(decryptSecret(session.encryptedSessionReference), {
       method: 'PUT',
@@ -1551,6 +1614,7 @@ export class DocumentsController {
       if (!lesson) throw new NotFoundException('Lesson not found in this course');
     }
 
+    const originHeader = typeof req.headers.origin === 'string' && isPermittedOrigin(req.headers.origin) ? req.headers.origin : undefined;
     const account = await this.drive.getActiveAccount(true);
     const { folderId } = await this.drive.ensureCourseFolderPath(account, data.courseId, 'Notes');
     const initRes = await this.drive.driveFetch(
@@ -1561,7 +1625,8 @@ export class DocumentsController {
         headers: {
           'Content-Type': 'application/json; charset=UTF-8',
           'X-Upload-Content-Type': data.mimeType,
-          'X-Upload-Content-Length': String(data.fileSize)
+          'X-Upload-Content-Length': String(data.fileSize),
+          ...(originHeader ? { Origin: originHeader } : {})
         },
         body: JSON.stringify({
           name: data.fileName,
@@ -1593,7 +1658,9 @@ export class DocumentsController {
     return {
       documentId: docId,
       uploadToken: encryptSecret(JSON.stringify(tokenPayload)),
-      chunkSize: 3 * 1024 * 1024
+      chunkSize: CHUNK_SIZE_BYTES,
+      directUploadUrl: sessionUri,
+      directChunkSize: DIRECT_CHUNK_SIZE_BYTES
     };
   }
 
@@ -1658,6 +1725,42 @@ export class DocumentsController {
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT ("id") DO UPDATE SET "google_drive_file_id" = EXCLUDED."google_drive_file_id"`,
       [docId, payload.aid, payload.cid, payload.lid, fileJson.id, payload.fid, payload.title, payload.fileName, String(payload.fileSize), payload.mimeType, actor.id]
+    );
+    return {
+      documentId: docId,
+      status: 'COMPLETED',
+      title: payload.title,
+      viewUrl: req.sessionId ? `/api/documents/${docId}/stream?ticket=${encodeURIComponent(createStreamTicket(actor.id, req.sessionId, docId, 3600))}` : undefined
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('upload/:id/complete')
+  async completeUpload(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const docId = input(identifier, id);
+    const data = input(z.object({
+      uploadToken: z.string().min(10),
+      googleDriveFileId: z.string().trim().min(1).max(255)
+    }), body);
+    let payload: DocumentUploadToken;
+    try {
+      payload = JSON.parse(decryptSecret(data.uploadToken)) as DocumentUploadToken;
+    } catch {
+      throw new BadRequestException('Invalid document upload token');
+    }
+    if (payload.uid !== actor.id || payload.docId !== docId) throw new ForbiddenException();
+    await courseAccess(this.db, actor, payload.cid);
+    const account = await this.drive.getActiveAccount(true);
+    await this.drive.getFileMetadata(account, data.googleDriveFileId);
+    await this.db.execute(
+      `INSERT INTO "course_documents" (
+         "id", "storage_account_id", "course_id", "lesson_id", "google_drive_file_id",
+         "google_drive_folder_id", "title", "file_name", "file_size", "mime_type", "uploaded_by"
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT ("id") DO UPDATE SET "google_drive_file_id" = EXCLUDED."google_drive_file_id"`,
+      [docId, payload.aid, payload.cid, payload.lid, data.googleDriveFileId, payload.fid, payload.title, payload.fileName, String(payload.fileSize), payload.mimeType, actor.id]
     );
     return {
       documentId: docId,
