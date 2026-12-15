@@ -332,7 +332,7 @@ function StudentContact() {
 }
 
 function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (user: Viewer) => void; onLogout: () => void }) {
-  const [role, setRole] = useState(() => { setActiveRole(user.roles[0]); return user.roles[0]; });
+  const [role] = useState(() => { setActiveRole(user.roles[0]); return user.roles[0]; });
   const [drawer, setDrawer] = useState(false);
   const [dark, setDark] = useState(() => localStorage.getItem('nexus-theme') === 'dark');
   const ctx = useAcademicContext();
@@ -485,7 +485,6 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
         { to: '/profile', name: 'Profile', icon: UserCircle }
       ];
   return <div className="workspace"><aside className={'sidebar' + (drawer ? ' open' : '')}><div className="side-brand"><Brand/><button aria-label="Close navigation" className="icon mobile" onClick={() => setDrawer(false)}><X size={20}/></button></div>
-    <div className="role-box"><span className="role-icon"><GraduationCap size={18}/></span><div><small>Active portal</small>{user.roles.length > 1 ? <select aria-label="Active portal" value={role} onChange={event => { setActiveRole(event.target.value); client.clear(); setRole(event.target.value); }}>{user.roles.map(value => <option key={value} value={value}>{portal[value]}</option>)}</select> : <strong>{portal[role]}</strong>}</div></div>
     <nav aria-label="Main navigation"><span className="nav-caption">Workspace</span>{links.map(({ to, name, icon: Icon }) => <NavLink to={to} end={to === '/' || to === '/students'} className={to === '/students/analytics' ? 'nav-subsection' : undefined} onClick={() => setDrawer(false)} key={to}><Icon size={18}/>{name}</NavLink>)}</nav>
     <div className="user-footer"><span className="avatar">{user.name.split(' ').map(name => name[0]).slice(-2).join('')}</span><div><strong>{user.name}</strong><small>{portal[role]}</small></div><Action className="icon" run={async () => { await logout(); onLogout(); }}><LogOut size={17}/><span className="sr-only">Sign out</span></Action></div></aside>
     {drawer && <button className="scrim" aria-label="Close navigation" onClick={() => setDrawer(false)}/>}
