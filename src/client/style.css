@@ -1970,3 +1970,347 @@ html:not(.native-app) .table-wrap {
     overflow-wrap: anywhere;
   }
 }
+
+/* Redesigned Profile & Administration Sections */
+.profile-hero,
+.admin-hero {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  overflow: hidden;
+  padding: 26px 28px;
+  border-radius: 18px;
+  background: linear-gradient(112deg, #103d40, #0a6158 70%, #117c69);
+  color: #fff;
+  box-shadow: 0 16px 36px #103d4022;
+}
+
+.profile-hero::after,
+.admin-hero::after {
+  content: "";
+  position: absolute;
+  width: 320px;
+  height: 320px;
+  right: -110px;
+  bottom: -230px;
+  border: 1px solid #ffffff38;
+  border-radius: 50%;
+  box-shadow: 0 0 0 60px #ffffff0a, 0 0 0 120px #ffffff06;
+  pointer-events: none;
+}
+
+.profile-hero-main {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  flex: 1 1 360px;
+  position: relative;
+  z-index: 1;
+}
+
+.profile-avatar {
+  width: 68px;
+  height: 68px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  color: #fff;
+  font-size: 1.45rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.profile-hero-info {
+  min-width: 0;
+}
+
+.profile-hero h1,
+.admin-hero h1 {
+  font-size: clamp(1.75rem, 3vw, 2.45rem);
+  margin: 7px 0 3px;
+  color: #fff;
+}
+
+.profile-hero p,
+.admin-hero p {
+  color: #d7f0e8;
+  margin: 0 0 14px;
+  font-size: 0.91rem;
+}
+
+.profile-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  position: relative;
+  z-index: 1;
+}
+
+.profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.profile-card {
+  min-width: 0;
+  padding: 22px;
+}
+
+.profile-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.profile-card-head h3 {
+  margin: 0 0 2px;
+}
+
+.profile-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: var(--pale);
+  color: var(--accent-text);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.profile-kv {
+  margin: 0;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 6px 14px;
+}
+
+.profile-security-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  margin: 0;
+}
+
+.profile-security-note svg {
+  color: var(--accent-text);
+  flex: none;
+  margin-top: 2px;
+}
+
+.admin-nav-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.admin-nav-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 15px 16px;
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  box-shadow: var(--shadow);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.admin-nav-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  transform: translateY(-1px);
+}
+
+.admin-nav-card.active {
+  background: color-mix(in srgb, var(--pale) 65%, var(--surface));
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent), var(--shadow);
+}
+
+.admin-nav-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.admin-nav-card strong {
+  font-size: 0.95rem;
+  color: var(--text);
+}
+
+.admin-nav-card small {
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.admin-create-card {
+  display: grid;
+  gap: 12px;
+}
+
+.admin-dept-card {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+  gap: 12px;
+}
+
+.admin-dept-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin-branch-list {
+  display: grid;
+  gap: 10px;
+}
+
+.admin-branch-row {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.admin-branch-row.is-subbranch {
+  margin-left: 18px;
+  border-left: 3px solid var(--accent);
+}
+
+.admin-branch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-section-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-section-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 3px 6px 3px 10px;
+  font-size: 0.8rem;
+}
+
+.admin-section-chip a {
+  color: var(--text);
+}
+
+.admin-section-chip a span {
+  color: var(--muted);
+}
+
+.admin-section-chip a:hover {
+  color: var(--accent-text);
+}
+
+.admin-section-chip .action button {
+  padding: 4px 5px;
+  min-height: 0;
+}
+
+.admin-user-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--pale);
+  color: var(--accent-text);
+  font-size: 0.76rem;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.admin-editor-card {
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 14px;
+  padding: 16px;
+}
+
+.admin-role-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.admin-role-chip input {
+  width: auto;
+  margin: 0;
+}
+
+.admin-role-chip.selected {
+  background: var(--pale);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+@media (max-width: 1180px) {
+  .admin-nav-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .profile-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 680px) {
+  .profile-hero,
+  .admin-hero {
+    padding: 20px;
+  }
+  .profile-hero-main {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .admin-nav-grid {
+    grid-template-columns: 1fr;
+  }
+  .admin-branch-row.is-subbranch {
+    margin-left: 8px;
+  }
+}
+

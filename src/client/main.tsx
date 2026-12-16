@@ -1,7 +1,7 @@
 import { Component, lazy, type ReactNode, StrictMode, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowRight, Award, BarChart3, Bell, BookOpen, Building2, CalendarDays, CheckCircle2, ChevronRight, ClipboardCheck, Download, GraduationCap, Layers, LayoutDashboard, Lock, LogOut, Menu, Moon, Plus, Scale, Search, Settings, ShieldCheck, Smartphone, Sun, Trophy, UserCircle, Users, X } from 'lucide-react';
 import { useAcademicContext } from './academic-context';
 import {
@@ -316,19 +316,199 @@ function Dashboard({ user, role }: { user: Viewer; role: string }) {
   </>;
 }
 
-function StudentContact() {
-  const query = useQuery({ queryKey: ['student-profile'], queryFn: () => api<{
-    pin: string | null; mobile: string | null; department: { name: string } | null;
-    section: { name: string; semester: string; branch: { name: string } } | null;
-  }>('/auth/student-profile') });
-  if (query.isPending) return <Loading/>;
-  if (!query.data) return <ErrorMessage error={query.error}/>;
-  const { pin, mobile, department, section } = query.data;
-  return <><p>College PIN {pin ?? 'Unassigned'}</p>
-    <p>{[department?.name, section?.branch.name, section?.semester, section?.name].filter(Boolean).join(' / ')}</p>
-    <Form text="Save contact details" reset={false} submit={async data => {
-      await api('/auth/student-contact', 'POST', { mobile: data.get('mobile') }); await query.refetch();
-    }}><label>Mobile number<input type="tel" name="mobile" autoComplete="tel" defaultValue={mobile ?? ''}/></label></Form></>;
+function initialsOf(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return (parts.length > 1 ? `${parts[0][0]}${parts[parts.length - 1][0]}` : name.slice(0, 2)).toUpperCase();
+}
+
+function ProfilePage({
+  user,
+  role,
+  dark,
+  onToggleDark,
+  onProfile,
+  onLogout
+}: {
+  user: Viewer;
+  role: string;
+  dark: boolean;
+  onToggleDark: () => void;
+  onProfile: (user: Viewer) => void;
+  onLogout: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const isStudent = user.roles.includes('STUDENT');
+  const studentProfile = useQuery({
+    queryKey: ['student-profile'],
+    queryFn: () =>
+      api<{
+        pin: string | null;
+        mobile: string | null;
+        department: { name: string } | null;
+        section: { name: string; semester: string; branch: { name: string } } | null;
+      }>('/auth/student-profile'),
+    enabled: isStudent
+  });
+
+  const sp = studentProfile.data;
+  const cohortText = sp
+    ? [sp.department?.name, sp.section?.branch.name, sp.section?.semester, sp.section?.name].filter(Boolean).join(' · ')
+    : '';
+
+  return (
+    <div className="stack profile-page">
+      <section className="profile-hero">
+        <div className="profile-hero-main">
+          <div className="profile-avatar" aria-hidden="true">
+            {initialsOf(user.name)}
+          </div>
+          <div className="profile-hero-info">
+            <span className="section-workspace-year">Account &amp; Security</span>
+            <h1>{user.name}</h1>
+            <p>{user.email}</p>
+            <div className="section-workspace-facts">
+              {user.roles.map(value => (
+                <span key={value}>
+                  <ShieldCheck size={14} /> {portal[value] ?? label(value)}
+                </span>
+              ))}
+              {isStudent && sp?.pin && (
+                <span>
+                  <GraduationCap size={14} /> PIN {sp.pin}
+                </span>
+              )}
+              {isStudent && cohortText && (
+                <span>
+                  <Building2 size={14} /> {cohortText}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="profile-hero-actions">
+          <button type="button" className="section-workspace-switch" onClick={onToggleDark}>
+            {dark ? <Sun size={15} /> : <Moon size={15} />}
+            {dark ? 'Light theme' : 'Dark theme'}
+          </button>
+          <Action className="section-workspace-switch" run={async () => { await logout(); onLogout(); }}>
+            <LogOut size={15} /> Sign out
+          </Action>
+        </div>
+      </section>
+
+      <div className="profile-grid">
+        <section className="panel stack profile-card">
+          <div className="profile-card-head">
+            <span className="profile-card-icon">
+              <UserCircle size={20} />
+            </span>
+            <div>
+              <h3>{isStudent ? 'Institutional record & contact' : 'Account details'}</h3>
+              <small className="muted">
+                {isStudent
+                  ? 'Official name, PIN, and section placement are regulated by your institution.'
+                  : 'Update your display name or sign-in email with password confirmation.'}
+              </small>
+            </div>
+          </div>
+
+          {isStudent ? (
+            <div className="stack">
+              {studentProfile.isPending && <Loading />}
+              <ErrorMessage error={studentProfile.error} />
+              <dl className="kv profile-kv">
+                <div>
+                  <dt>Official student name</dt>
+                  <dd>{user.name}</dd>
+                </div>
+                <div>
+                  <dt>Registered email</dt>
+                  <dd>{user.email}</dd>
+                </div>
+                <div>
+                  <dt>College PIN</dt>
+                  <dd>{sp?.pin ? <span className="pin-badge">{sp.pin}</span> : 'Unassigned'}</dd>
+                </div>
+                <div>
+                  <dt>Department &amp; section</dt>
+                  <dd>{cohortText || 'Not assigned to a section yet'}</dd>
+                </div>
+              </dl>
+              {sp && (
+                <Form
+                  text="Save contact details"
+                  reset={false}
+                  submit={async data => {
+                    await api('/auth/student-contact', 'POST', { mobile: data.get('mobile') });
+                    await studentProfile.refetch();
+                  }}
+                >
+                  <label>
+                    Mobile number
+                    <input type="tel" name="mobile" autoComplete="tel" placeholder="+91 98765 43210" defaultValue={sp.mobile ?? ''} />
+                  </label>
+                </Form>
+              )}
+            </div>
+          ) : (
+            <Form
+              reset={false}
+              text="Save details"
+              submit={async data => {
+                const updated = await api<Viewer>('/auth/profile', 'POST', Object.fromEntries(data));
+                onProfile(updated);
+                await queryClient.invalidateQueries();
+              }}
+            >
+              <Field name="name" title="Full name" defaultValue={user.name} />
+              <Field name="email" title="Sign-in email" type="email" defaultValue={user.email} />
+              <Field name="currentPassword" title="Confirm current password" type="password" />
+            </Form>
+          )}
+        </section>
+
+        <section className="panel stack profile-card">
+          <div className="profile-card-head">
+            <span className="profile-card-icon">
+              <Lock size={20} />
+            </span>
+            <div>
+              <h3>Password &amp; session security</h3>
+              <small className="muted">Choose at least 8 characters. Changing your password signs you out on all devices.</small>
+            </div>
+          </div>
+
+          <div className="inset profile-security-note">
+            <ShieldCheck size={16} />
+            <div>
+              <strong>Active portal: {portal[role] ?? label(role)}</strong>
+              <small className="muted" style={{ display: 'block' }}>
+                For security, updating your password revokes all existing browser and mobile refresh tokens.
+              </small>
+            </div>
+          </div>
+
+          <Form
+            text="Change password"
+            submit={async data => {
+              if (data.get('newPassword') !== data.get('confirmation')) throw new Error('The new passwords must match');
+              await api('/auth/password', 'POST', {
+                currentPassword: data.get('currentPassword'),
+                newPassword: data.get('newPassword')
+              });
+              onLogout();
+            }}
+          >
+            <Field name="currentPassword" title="Current password" type="password" />
+            <Field name="newPassword" title="New password (8 characters minimum)" type="password" />
+            <Field name="confirmation" title="Confirm new password" type="password" />
+          </Form>
+        </section>
+      </div>
+
+      <MobileBehaviourSettings />
+    </div>
+  );
 }
 
 function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (user: Viewer) => void; onLogout: () => void }) {
@@ -524,14 +704,19 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="/students/:id/profile" element={<StudentAcademicProfilePage/>}/>
       <Route path="/students/analytics" element={facultyRole ? <StudentAnalyticsPage/> : <Navigate to="/" replace/>}/>
       <Route path="/students" element={facultyRole ? <Students administrator={execRole}/> : <Navigate to="/" replace/>}/>
-      <Route path="/profile" element={<><PageTitle title="Profile" description={user.roles.map(value => portal[value] ?? label(value)).join(', ')}/><div className="stack"><section className="panel form-panel"><h3>Account details</h3>{user.roles.includes('STUDENT') ? <><p>{user.name}</p><p>{user.email}</p><StudentContact/></> : <Form reset={false} text="Save details" submit={async data => {
-        const updated = await api<Viewer>('/auth/profile', 'POST', Object.fromEntries(data)); onProfile(updated); await client.invalidateQueries();
-      }}><Field name="name" title="Full name" defaultValue={user.name}/><Field name="email" title="Sign-in email" type="email" defaultValue={user.email}/><Field name="currentPassword" title="Confirm current password" type="password"/></Form>}</section>
-      <section className="panel form-panel"><h3>Change password</h3><p>Choose at least 8 characters. You’ll sign in again on all devices.</p><Form text="Change password" submit={async data => {
-        if (data.get('newPassword') !== data.get('confirmation')) throw new Error('The new passwords must match');
-        await api('/auth/password', 'POST', { currentPassword: data.get('currentPassword'), newPassword: data.get('newPassword') }); onLogout();
-      }}><Field name="currentPassword" title="Current password" type="password"/><Field name="newPassword" title="New password" type="password"/><Field name="confirmation" title="Confirm new password" type="password"/></Form></section>
-      <MobileBehaviourSettings /></div></>}/>
+      <Route
+        path="/profile"
+        element={
+          <ProfilePage
+            user={user}
+            role={role}
+            dark={dark}
+            onToggleDark={() => setDark(!dark)}
+            onProfile={onProfile}
+            onLogout={onLogout}
+          />
+        }
+      />
       {!isNativeApp() && <Route path="/download-apk" element={<DownloadApkPage/>}/>}
       <Route path="*" element={<Navigate to="/" replace/>}/>
     </Routes></Suspense></main></div>

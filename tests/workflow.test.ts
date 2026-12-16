@@ -540,6 +540,42 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
       departmentId: deptId,
       password: 'password123'
     }).expect(201);
+
+    // Bulk faculty / staff sheet creation enforces HOD boundaries and resolves departments & role aliases per row
+    await auth(api.post('/api/admin/users/bulk'), hod).send({
+      users: [{ name: 'Bad Role', email: 'badhod@giet.invalid', employeeId: 'EMP-BAD-1', role: 'PRINCIPAL', password: 'password123' }]
+    }).expect(403);
+    await auth(api.post('/api/admin/users/bulk'), hod).send({
+      users: [{ name: 'Out Dept', email: 'outfac@giet.invalid', employeeId: 'EMP-OUT-1', role: 'LECTURER', department: 'OTHER-DEPT', password: 'password123' }]
+    }).expect(403);
+
+    const bulkFacultyRes = await auth(api.post('/api/admin/users/bulk'), principal).send({
+      users: [
+        {
+          name: 'Bulk Lecturer One',
+          email: 'bulk-lec1@giet.invalid',
+          employeeId: 'EMP-BULK-1',
+          role: 'Lecturer',
+          department: 'CS',
+          mobile: '+919111122222',
+          password: 'password123'
+        },
+        {
+          name: 'Bulk Lab Tech One',
+          email: 'bulk-lab1@giet.invalid',
+          employeeId: 'EMP-BULK-2',
+          role: 'Lab Technician',
+          department: 'Electronics',
+          password: 'password123'
+        }
+      ]
+    }).expect(201);
+    assert.equal(bulkFacultyRes.body.createdCount, 2);
+    await auth(api.post('/api/admin/users/bulk'), principal).send({
+      users: [{ name: 'Dup Emp', email: 'dup-emp@giet.invalid', employeeId: 'EMP-BULK-1', role: 'LECTURER', department: 'CS', password: 'password123' }]
+    }).expect(409);
+    const bulkFacultyLogin = await api.post('/api/auth/login').send({ identifier: 'EMP-BULK-1', password: 'password123' }).expect(201);
+    assert.ok(bulkFacultyLogin.body.token);
     const updatedVp = await auth(api.patch(`/api/admin/users/${vpCreated.body.id}`), admin).send({
       name: 'Campus VP Updated',
       mobile: '+919876500001'

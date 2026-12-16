@@ -1,7 +1,7 @@
 import { Link, useParams } from 'react-router-dom';
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CheckCircle2, Edit3, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import { Building2, CheckCircle2, Download, Edit3, FileSpreadsheet, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { academicDate, academicDeadline, api, label } from './api';
 import { GoogleDriveStorageDashboard } from './google-drive';
 import type { CourseDetail, StudentAlert } from './types';
@@ -364,6 +364,109 @@ const semesters = ['First year (Semesters 1 and 2)', 'Semester 3', 'Semester 4',
 const ALL_USER_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'] as const;
 const HOD_ALLOWED_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN'] as const;
 
+function adminInitials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return (parts.length > 1 ? `${parts[0][0]}${parts[parts.length - 1][0]}` : name.slice(0, 2)).toUpperCase();
+}
+
+type ParsedFacultySheetRow = {
+  name: string;
+  email: string;
+  password: string;
+  employeeId?: string;
+  role?: string;
+  department?: string;
+  mobile?: string;
+};
+
+const FACULTY_CSV_HEADER_ALIASES: Record<string, keyof ParsedFacultySheetRow> = {
+  name: 'name',
+  fullname: 'name',
+  facultyname: 'name',
+  staffname: 'name',
+  email: 'email',
+  emailid: 'email',
+  mail: 'email',
+  password: 'password',
+  pass: 'password',
+  initialpassword: 'password',
+  employeeid: 'employeeId',
+  empid: 'employeeId',
+  staffid: 'employeeId',
+  role: 'role',
+  designation: 'role',
+  department: 'department',
+  dept: 'department',
+  departmentcode: 'department',
+  departmentname: 'department',
+  mobile: 'mobile',
+  mobilenumber: 'mobile',
+  phone: 'mobile',
+  phonenumber: 'mobile',
+  contact: 'mobile'
+};
+
+function parseCsvLine(line: string): string[] {
+  if (!/^(?:"(?:[^"]|"")*"|[^",]*)(?:,(?:"(?:[^"]|"")*"|[^",]*))*$/.test(line)) {
+    throw new Error('Check the CSV quotes and commas');
+  }
+  return (line.match(/(?:^|,)(?:"(?:[^"]|"")*"|[^",]*)/g) ?? []).map((cell, i) => {
+    const value = i ? cell.slice(1) : cell;
+    return value.startsWith('"') ? value.slice(1, -1).replaceAll('""', '"').trim() : value.trim();
+  });
+}
+
+function parseFacultyCsv(text: string): ParsedFacultySheetRow[] {
+  const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) {
+    throw new Error('Include the header row and at least one staff row');
+  }
+  if (lines.length - 1 > 500) {
+    throw new Error('Upload up to 500 staff accounts per CSV sheet');
+  }
+
+  const rawHeaders = parseCsvLine(lines.shift() ?? '');
+  const mappedHeaders = rawHeaders.map(col => FACULTY_CSV_HEADER_ALIASES[col.toLowerCase().replace(/[^a-z0-9]/g, '')] ?? null);
+  const required: (keyof ParsedFacultySheetRow)[] = ['name', 'email', 'password'];
+  const missing = required.filter(key => !mappedHeaders.includes(key));
+  if (missing.length) {
+    throw new Error(`Missing required CSV columns: ${missing.join(', ')}. Use the downloadable CSV template.`);
+  }
+
+  return lines.map((line, index) => {
+    const rowNumber = index + 2;
+    const fields = parseCsvLine(line);
+    if (fields.length !== rawHeaders.length) {
+      throw new Error(`Column count mismatch on row ${rowNumber}`);
+    }
+    const row: Partial<ParsedFacultySheetRow> = {};
+    mappedHeaders.forEach((key, idx) => {
+      if (!key) return;
+      const value = fields[idx]?.trim();
+      if (value) row[key] = value;
+    });
+    if (!row.name || !row.email || !row.password) {
+      throw new Error(`Fill name, email, and password on row ${rowNumber}`);
+    }
+    if (row.password.length < 8) {
+      throw new Error(`Password must be at least 8 characters on row ${rowNumber}`);
+    }
+    return row as ParsedFacultySheetRow;
+  });
+}
+
+function downloadFacultyCsvTemplate() {
+  const headers = ['name', 'email', 'employeeId', 'role', 'department', 'mobile', 'password'];
+  const csv = headers.map(cell => `"${cell.replaceAll('"', '""')}"`).join(',') + '\n';
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = 'faculty-registration-template.csv';
+  link.click();
+  URL.revokeObjectURL(href);
+}
+
 function ManagedUserEditor({
   target,
   departments,
@@ -397,11 +500,14 @@ function ManagedUserEditor({
   };
 
   return (
-    <div className="inset stack" style={{ border: '1px solid var(--accent)' }}>
+    <div className="admin-editor-card stack">
       <div className="panel-head" style={{ marginBottom: 0 }}>
-        <div>
-          <strong>Edit account: {target.name}</strong>
-          <small className="muted" style={{ display: 'block' }}>{target.email}</small>
+        <div className="inline" style={{ gap: 10 }}>
+          <span className="admin-user-avatar">{adminInitials(target.name)}</span>
+          <div>
+            <strong>Edit account: {target.name}</strong>
+            <small className="muted" style={{ display: 'block' }}>{target.email}</small>
+          </div>
         </div>
         <button type="button" className="ghost" onClick={onClose}><X size={16} /> Close</button>
       </div>
@@ -458,9 +564,9 @@ function ManagedUserEditor({
         </div>
         <div className="stack" style={{ gap: 6 }}>
           <small className="muted" style={{ fontWeight: 600 }}>Assigned roles</small>
-          <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
             {availableRoles.map(r => (
-              <label key={r} className="check" style={{ margin: 0 }}>
+              <label key={r} className={'admin-role-chip' + (selectedRoles.includes(r) ? ' selected' : '')}>
                 <input type="checkbox" checked={selectedRoles.includes(r)} onChange={() => toggleRole(r)} />
                 <span>{label(r)}</span>
               </label>
@@ -516,10 +622,11 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
       <ErrorMessage error={error} />
       <div className="academic-create-grid">
         {isTopExec && (
-          <article className="panel">
-            <div className="panel-head">
+          <article className="panel admin-create-card">
+            <div className="profile-card-head">
+              <span className="profile-card-icon"><Building2 size={18} /></span>
               <div>
-                <h3><Building2 size={17} /> Add department</h3>
+                <h3>Add department</h3>
                 <small className="muted">Create top-level academic departments</small>
               </div>
             </div>
@@ -530,10 +637,11 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
           </article>
         )}
 
-        <article className="panel">
-          <div className="panel-head">
+        <article className="panel admin-create-card">
+          <div className="profile-card-head">
+            <span className="profile-card-icon"><FolderTree size={18} /></span>
             <div>
-              <h3><FolderTree size={17} /> Add branch / sub-branch</h3>
+              <h3>Add branch / sub-branch</h3>
               <small className="muted">Link programs under a department</small>
             </div>
           </div>
@@ -556,10 +664,11 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
           </Form>
         </article>
 
-        <article className="panel">
-          <div className="panel-head">
+        <article className="panel admin-create-card">
+          <div className="profile-card-head">
+            <span className="profile-card-icon"><Layers size={18} /></span>
             <div>
-              <h3><Layers size={17} /> Add section</h3>
+              <h3>Add section</h3>
               <small className="muted">Register semester-wise class sections</small>
             </div>
           </div>
@@ -611,13 +720,13 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
           {filtered.map(d => {
             const totalSec = d.branches.reduce((sum, b) => sum + b.sections.length, 0);
             return (
-              <div className="inset stack" key={d.id} style={{ gap: 10 }}>
-                <div className="section-head" style={{ margin: 0 }}>
-                  <div className="inline" style={{ flexWrap: 'wrap' }}>
+              <div className="admin-dept-card stack" key={d.id}>
+                <div className="admin-dept-head">
+                  <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
                     <span className="pin-badge">{d.code}</span>
                     <strong>{d.name}</strong>
                   </div>
-                  <div className="inline" style={{ flexWrap: 'wrap' }}>
+                  <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
                     <span className="pill">{d.branches.length} {d.branches.length === 1 ? 'branch' : 'branches'}</span>
                     <span className="pill">{totalSec} {totalSec === 1 ? 'section' : 'sections'}</span>
                     {isTopExec && (
@@ -635,14 +744,14 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
                   </div>
                 </div>
                 {d.branches.length ? (
-                  <div className="stack" style={{ gap: 8 }}>
+                  <div className="admin-branch-list">
                     {d.branches.map(b => {
                       const parentName = b.parentId ? d.branches.find(parent => parent.id === b.parentId)?.name : null;
                       return (
-                        <div key={b.id} style={{ paddingLeft: b.parentId ? '1.25rem' : 0, borderLeft: b.parentId ? '2px solid var(--line)' : 'none' }}>
-                          <div className="inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 4 }}>
-                            <span style={{ fontWeight: 600 }}>{parentName ? `${parentName} / ${b.name}` : b.name}</span>
-                            <div className="inline">
+                        <div key={b.id} className={'admin-branch-row' + (b.parentId ? ' is-subbranch' : '')}>
+                          <div className="admin-branch-head">
+                            <span style={{ fontWeight: 650 }}>{parentName ? `${parentName} / ${b.name}` : b.name}</span>
+                            <div className="inline" style={{ gap: 6 }}>
                               <small className="muted">{b.sections.length} {b.sections.length === 1 ? 'section' : 'sections'}</small>
                               <Action
                                 className="ghost"
@@ -657,11 +766,11 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
                             </div>
                           </div>
                           {b.sections.length > 0 ? (
-                            <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+                            <div className="admin-section-chips">
                               {b.sections.map(s => (
-                                <div key={s.id} className="inline" style={{ gap: 2 }}>
-                                  <Link className="secondary" style={{ padding: '4px 10px', fontSize: '.8rem' }} to={`/sections/${s.id}/overview`}>
-                                    {s.semester} · <strong>{s.name}</strong>
+                                <div key={s.id} className="admin-section-chip">
+                                  <Link to={`/sections/${s.id}/overview`}>
+                                    <span>{s.semester}</span> · <strong>{s.name}</strong>
                                   </Link>
                                   <Action
                                     className="ghost"
@@ -671,7 +780,7 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
                                       await onRefresh();
                                     }}
                                   >
-                                    <Trash2 size={13} />
+                                    <Trash2 size={12} />
                                   </Action>
                                 </div>
                               ))}
@@ -717,6 +826,10 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   const [facultyQuery, setFacultyQuery] = useState('');
   const [facultyRole, setFacultyRole] = useState('');
   const [facultyDept, setFacultyDept] = useState('');
+  const [facultyBulk, setFacultyBulk] = useState(false);
+  const [facultySheetPreview, setFacultySheetPreview] = useState<{ fileName: string; rows: ParsedFacultySheetRow[] } | null>(null);
+  const [facultySheetError, setFacultySheetError] = useState<string | null>(null);
+  const [facultyBulkMsg, setFacultyBulkMsg] = useState('');
   const [accountQuery, setAccountQuery] = useState('');
   const [accountRole, setAccountRole] = useState('');
   const [accountStatus, setAccountStatus] = useState('');
@@ -773,47 +886,54 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   };
 
   return (
-    <>
-      <PageTitle tag="Administration &amp; Management" title={tab} description={tabMeta.desc} />
+    <div className="stack admin-page">
+      <section className="admin-hero">
+        <div className="section-workspace-hero-main">
+          <span className="section-workspace-year">
+            {isTopExec ? 'Institution-Wide Governance' : 'Department Scoped Controls'}
+          </span>
+          <h1>{tab}</h1>
+          <p>{tabMeta.desc}</p>
+          <div className="section-workspace-facts">
+            <span><Building2 size={14} /> {deptCount} departments · {branchCount} branches</span>
+            <span><Layers size={14} /> {sectionCount} class sections</span>
+            <span><UserCheck size={14} /> {facultyUsers.length} staff &amp; management</span>
+            <span><Users size={14} /> {activeAccountsCount}/{allUsers.length} active accounts</span>
+            <span><HardDrive size={14} /> {storage.data ? `${formatBytes(usedBytes)} (${storagePct}%)` : 'Storage loading'}</span>
+          </div>
+        </div>
+      </section>
 
-      <div className="stats monitor-stats" style={{ marginBottom: '1rem' }}>
-        <article className="stat">
-          <span><Building2 size={18} /></span>
-          <strong>{deptCount}</strong>
-          <small>{branchCount} branches · {sectionCount} sections</small>
-        </article>
-        <article className="stat">
-          <span><UserCheck size={18} /></span>
-          <strong>{facultyUsers.length}</strong>
-          <small>Staff &amp; management ({facultyUsers.filter(u => u.active).length} active)</small>
-        </article>
-        <article className="stat">
-          <span><Users size={18} /></span>
-          <strong>{activeAccountsCount} / {allUsers.length}</strong>
-          <small>Active institutional accounts</small>
-        </article>
-        <article className="stat">
-          <span><HardDrive size={18} /></span>
-          <strong>{storage.data ? formatBytes(usedBytes) : '—'}</strong>
-          <small>{storage.data ? `${storagePct}% of ${formatBytes(maxBytes)} quota` : 'Loading capacity'}</small>
-        </article>
-      </div>
-
-      <div className="tabs" role="tablist" aria-label="Administration sections">
+      <nav className="admin-nav-grid" aria-label="Administration sections">
         {Object.entries(pages).map(([path, meta]) => {
           const Icon = meta.icon;
+          const badge =
+            path === 'academic-structure'
+              ? `${deptCount} depts`
+              : path === 'faculty'
+                ? `${facultyUsers.length} staff`
+                : path === 'accounts'
+                  ? `${allUsers.length} users`
+                  : storage.data
+                    ? `${storagePct}% used`
+                    : 'Quota';
           return (
             <Link
               key={path}
-              className={activeKey === path ? 'primary' : 'secondary'}
+              className={'admin-nav-card' + (activeKey === path ? ' active' : '')}
               to={'/admin/' + path}
               aria-current={activeKey === path ? 'page' : undefined}
             >
-              <Icon size={15} /> {meta.title}
+              <div className="admin-nav-card-top">
+                <span className="profile-card-icon"><Icon size={17} /></span>
+                <span className="pill">{badge}</span>
+              </div>
+              <strong>{meta.title}</strong>
+              <small className="muted">{meta.desc}</small>
             </Link>
           );
         })}
-      </div>
+      </nav>
 
       <div className="stack">
         {activeKey === 'academic-structure' && (
@@ -828,13 +948,58 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
 
         {activeKey === 'faculty' && (
           <div className="admin-faculty-layout">
-            <section className="panel">
-              <h3><UserPlus size={18} /> Create staff or management account</h3>
-              <p className="muted">Onboard lecturers, lab technicians, HODs, or institutional management officers.</p>
+            <section className="panel stack">
+              <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 10 }}>
+                <div className="profile-card-head" style={{ marginBottom: 0 }}>
+                  <span className="profile-card-icon"><UserPlus size={18} /></span>
+                  <div>
+                    <h3>{facultyBulk ? 'Bulk faculty & staff CSV import' : 'Create staff or management account'}</h3>
+                    <small className="muted">
+                      {facultyBulk
+                        ? 'Upload up to 500 staff accounts; roles, departments, employee IDs, and mobile numbers are read per row from the sheet.'
+                        : 'Onboard lecturers, lab technicians, HODs, or institutional management officers.'}
+                    </small>
+                  </div>
+                </div>
+                <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      setFacultyBulk(v => !v);
+                      setFacultySheetPreview(null);
+                      setFacultySheetError(null);
+                      setFacultyBulkMsg('');
+                    }}
+                  >
+                    <FileSpreadsheet size={15} /> {facultyBulk ? 'Single account' : 'Bulk CSV upload'}
+                  </button>
+                  {facultyBulk && (
+                    <button type="button" className="secondary" onClick={downloadFacultyCsvTemplate}>
+                      <Download size={15} /> CSV template
+                    </button>
+                  )}
+                </div>
+              </div>
               <ErrorMessage error={structure.error} />
+              {facultyBulkMsg && <small className="success">{facultyBulkMsg}</small>}
               <Form
-                text="Create account"
+                key={facultyBulk ? 'faculty-bulk' : 'faculty-single'}
+                text={facultyBulk ? 'Create staff from sheet' : 'Create account'}
                 submit={async form => {
+                  if (facultyBulk) {
+                    const file = form.get('csv');
+                    if (!(file instanceof File) || !file.size || file.size > 1024 * 1024) {
+                      throw new Error('Choose a CSV sheet file up to 1 MB');
+                    }
+                    const rows = parseFacultyCsv(await file.text());
+                    const res = await api<{ createdCount: number }>('/admin/users/bulk', 'POST', { users: rows });
+                    setFacultySheetPreview(null);
+                    setFacultySheetError(null);
+                    setFacultyBulkMsg(`Created ${res.createdCount} staff account${res.createdCount === 1 ? '' : 's'} from sheet.`);
+                    await Promise.all([refreshUsers(), structure.refetch()]);
+                    return;
+                  }
                   await api('/admin/users', 'POST', {
                     name: String(form.get('name') ?? '').trim(),
                     email: String(form.get('email') ?? '').trim(),
@@ -846,29 +1011,84 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                   await refreshUsers();
                 }}
               >
-                <div className="form-row">
-                  <Field name="name" title="Full name" />
-                  <Field name="email" title="Institutional email" type="email" />
-                </div>
-                <div className="form-row">
-                  <Field name="employeeId" title="Employee ID" />
-                  <label>Role
-                    <select name="role" required defaultValue="LECTURER">
-                      {creatableRoles.filter(r => r !== 'STUDENT').map(r => (
-                        <option key={r} value={r}>{label(r)}</option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-                <div className="form-row">
-                  <label>Department
-                    <select name="departmentId" required={!isTopExec} defaultValue="">
-                      {isTopExec ? <option value="">Institution-wide (All departments)</option> : <option value="" disabled>Select department</option>}
-                      {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
-                    </select>
-                  </label>
-                  <Field name="password" title="Initial password (min 8 chars)" type="password" />
-                </div>
+                {facultyBulk ? (
+                  <div className="stack">
+                    <label>
+                      Staff / Faculty CSV sheet (up to 500 accounts)
+                      <input
+                        name="csv"
+                        type="file"
+                        accept=".csv,text/csv"
+                        required
+                        onChange={async event => {
+                          setFacultyBulkMsg('');
+                          const file = event.target.files?.[0];
+                          if (!file) {
+                            setFacultySheetPreview(null);
+                            setFacultySheetError(null);
+                            return;
+                          }
+                          try {
+                            if (file.size > 1024 * 1024) throw new Error('Choose a CSV sheet file up to 1 MB');
+                            const parsed = parseFacultyCsv(await file.text());
+                            setFacultySheetPreview({ fileName: file.name, rows: parsed });
+                            setFacultySheetError(null);
+                          } catch (err) {
+                            setFacultySheetPreview(null);
+                            setFacultySheetError(err instanceof Error ? err.message : 'Unable to read CSV sheet');
+                          }
+                        }}
+                      />
+                    </label>
+                    <small className="muted">
+                      Columns: <code>name</code>, <code>email</code>, <code>employeeId</code>, <code>role</code> (LECTURER, LAB_TECHNICIAN, HOD, VICE_PRINCIPAL, PRINCIPAL, ADMIN), <code>department</code>, <code>mobile</code>, <code>password</code>.
+                    </small>
+                    {facultySheetError && <ErrorMessage error={facultySheetError} />}
+                    {facultySheetPreview && (
+                      <div className="inset stack" style={{ gap: 6 }}>
+                        <strong>
+                          {facultySheetPreview.rows.length} staff member{facultySheetPreview.rows.length === 1 ? '' : 's'} ready from {facultySheetPreview.fileName}
+                        </strong>
+                        <small className="muted">
+                          {[
+                            `Roles: ${[...new Set(facultySheetPreview.rows.map(r => r.role || 'LECTURER'))].join(', ')}`,
+                            facultySheetPreview.rows.some(r => r.department)
+                              ? `Departments: ${[...new Set(facultySheetPreview.rows.map(r => r.department).filter(Boolean))].join(', ')}`
+                              : null
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <div className="form-row">
+                      <Field name="name" title="Full name" />
+                      <Field name="email" title="Institutional email" type="email" />
+                    </div>
+                    <div className="form-row">
+                      <Field name="employeeId" title="Employee ID" />
+                      <label>Role
+                        <select name="role" required defaultValue="LECTURER">
+                          {creatableRoles.filter(r => r !== 'STUDENT').map(r => (
+                            <option key={r} value={r}>{label(r)}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <div className="form-row">
+                      <label>Department
+                        <select name="departmentId" required={!isTopExec} defaultValue="">
+                          {isTopExec ? <option value="">Institution-wide (All departments)</option> : <option value="" disabled>Select department</option>}
+                          {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+                        </select>
+                      </label>
+                      <Field name="password" title="Initial password (min 8 chars)" type="password" />
+                    </div>
+                  </>
+                )}
               </Form>
             </section>
 
@@ -929,8 +1149,13 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                         return (
                           <tr key={u.id}>
                             <td>
-                              <strong>{u.name}</strong>
-                              <small style={{ display: 'block' }}>{u.email}</small>
+                              <div className="inline" style={{ gap: 10 }}>
+                                <span className="admin-user-avatar">{adminInitials(u.name)}</span>
+                                <div>
+                                  <strong>{u.name}</strong>
+                                  <small style={{ display: 'block' }}>{u.email}</small>
+                                </div>
+                              </div>
                             </td>
                             <td>{u.employeeId ? <span className="pin-badge">{u.employeeId}</span> : '—'}</td>
                             <td>
@@ -977,10 +1202,11 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
 
         {activeKey === 'accounts' && (
           <div className="stack">
-            <section className="panel">
-              <div className="panel-head">
+            <section className="panel stack">
+              <div className="profile-card-head">
+                <span className="profile-card-icon"><UserPlus size={18} /></span>
                 <div>
-                  <h3><UserPlus size={18} /> Create user account</h3>
+                  <h3>Create user account</h3>
                   <small className="muted">Create any institutional user (student, faculty, lab technician, HOD, principal, vice principal, or admin).</small>
                 </div>
               </div>
@@ -1095,8 +1321,13 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                         return (
                           <tr key={user.id}>
                             <td>
-                              <strong>{user.name}</strong>
-                              <small style={{ display: 'block' }}>{user.email}</small>
+                              <div className="inline" style={{ gap: 10 }}>
+                                <span className="admin-user-avatar">{adminInitials(user.name)}</span>
+                                <div>
+                                  <strong>{user.name}</strong>
+                                  <small style={{ display: 'block' }}>{user.email}</small>
+                                </div>
+                              </div>
                             </td>
                             <td>{identityCode ? <span className="pin-badge">{identityCode}</span> : '—'}</td>
                             <td>
@@ -1164,9 +1395,12 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
             <GoogleDriveStorageDashboard />
             <section className="panel stack">
             <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
-              <div>
-                <h3><HardDrive size={18} /> Media capacity &amp; quota</h3>
-                <small className="muted">Track reserved and ready storage bytes across Backblaze B2 and local media.</small>
+              <div className="profile-card-head" style={{ marginBottom: 0 }}>
+                <span className="profile-card-icon"><HardDrive size={18} /></span>
+                <div>
+                  <h3>Media capacity &amp; quota</h3>
+                  <small className="muted">Track reserved and ready storage bytes across Backblaze B2 and local media.</small>
+                </div>
               </div>
               <Action
                 className="secondary"
@@ -1214,7 +1448,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
           </div>
         )}
       </div>
-    </>
+    </div>
   );
 }
 

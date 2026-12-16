@@ -9,6 +9,34 @@ import type { Role } from './types';
 
 const ALL_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'] as const;
 const HOD_MANAGEABLE_ROLES = new Set<Role>(['STUDENT', 'LECTURER', 'LAB_TECHNICIAN']);
+const ROLE_ALIASES: Record<string, Role> = {
+  student: 'STUDENT',
+  lecturer: 'LECTURER',
+  faculty: 'LECTURER',
+  teacher: 'LECTURER',
+  professor: 'LECTURER',
+  labtechnician: 'LAB_TECHNICIAN',
+  labtech: 'LAB_TECHNICIAN',
+  technician: 'LAB_TECHNICIAN',
+  hod: 'HOD',
+  headofdepartment: 'HOD',
+  viceprincipal: 'VICE_PRINCIPAL',
+  vp: 'VICE_PRINCIPAL',
+  principal: 'PRINCIPAL',
+  admin: 'ADMIN',
+  administrator: 'ADMIN',
+  systemadmin: 'ADMIN',
+  systemadministration: 'ADMIN'
+};
+const normalizeManagedRole = (raw?: string, fallback: Role = 'LECTURER'): Role => {
+  if (!raw?.trim()) return fallback;
+  const key = raw.trim().toLowerCase().replace(/[^a-z]/g, '');
+  const matched = ROLE_ALIASES[key];
+  if (!matched) {
+    throw new BadRequestException(`Unsupported role "${raw.trim()}". Use LECTURER, LAB_TECHNICIAN, HOD, VICE_PRINCIPAL, PRINCIPAL, or ADMIN.`);
+  }
+  return matched;
+};
 const isTopManagement = (actor: ReturnType<typeof userFrom>) => has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL');
 const assertManageAuthority = (actor: ReturnType<typeof userFrom>) => {
   if (isTopManagement(actor)) return { top: true as const, departmentId: null as string | null };
@@ -1716,6 +1744,158 @@ export class OperationsController {
         [randomUUID(), actor.id, userId]
       );
       return created;
+    });
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('admin/users/bulk')
+  async bulkCreateManagedUsers(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const bulkUserSchema = z.object({
+      name: z.string().trim().min(2).max(100),
+      email: z.string().trim().email().max(254).toLowerCase(),
+      password: z.string().min(8).max(256),
+      role: z.string().trim().max(64).optional(),
+      employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
+      pin: z.union([z.string().trim().max(64), z.null()]).optional(),
+      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
+      department: z.string().trim().max(120).optional(),
+      active: z.boolean().optional().default(true)
+    });
+    const { users: rows } = input(z.object({ users: z.array(bulkUserSchema).min(1).max(500) }), body);
+
+    const seenEmails = new Set<string>();
+    const seenEmpIds = new Set<string>();
+    const seenPins = new Set<string>();
+    const normalizedRows = rows.map((row, idx) => {
+      const assignedRole = normalizeManagedRole(row.role, 'LECTURER');
+      if (!scopeAuth.top && !HOD_MANAGEABLE_ROLES.has(assignedRole)) {
+        throw new ForbiddenException(`Row ${idx + 1}: HOD can create Student, Lecturer, and Lab Technician accounts in their department`);
+      }
+      if (!scopeAuth.top && row.departmentId && row.departmentId !== scopeAuth.departmentId) {
+        throw new ForbiddenException(`Row ${idx + 1}: department is outside your HOD scope`);
+      }
+
+      const emailKey = row.email.toLowerCase();
+      const empId = row.employeeId?.trim() || null;
+      const empKey = empId?.toLowerCase() ?? null;
+      const pinVal = row.pin?.trim() || null;
+      const pinKey = pinVal?.toLowerCase() ?? null;
+
+      if (seenEmails.has(emailKey)) throw new ConflictException(`Row ${idx + 1}: duplicate email "${row.email}" inside sheet`);
+      if (empKey && seenEmpIds.has(empKey)) throw new ConflictException(`Row ${idx + 1}: duplicate employee ID "${empId}" inside sheet`);
+      if (pinKey && seenPins.has(pinKey)) throw new ConflictException(`Row ${idx + 1}: duplicate PIN "${pinVal}" inside sheet`);
+      seenEmails.add(emailKey);
+      if (empKey) seenEmpIds.add(empKey);
+      if (pinKey) seenPins.add(pinKey);
+
+      return {
+        ...row,
+        assignedRole,
+        empId,
+        pinVal,
+        mobileVal: row.mobile?.trim() || null
+      };
+    });
+
+    const passwordHashes = await Promise.all(normalizedRows.map(r => hash(r.password)));
+
+    return this.db.transaction(async tx => {
+      const conflicts = await tx.queryAll<{ email: string; employeeId: string | null; pin: string | null }>(
+        `SELECT "email", "employeeId", "pin" FROM "User"
+         WHERE LOWER("email") = ANY($1::text[])
+            OR ($2::text[] <> '{}'::text[] AND LOWER(COALESCE("employeeId", '')) = ANY($2::text[]))
+            OR ($3::text[] <> '{}'::text[] AND LOWER(COALESCE("pin", '')) = ANY($3::text[]))`,
+        [[...seenEmails], [...seenEmpIds], [...seenPins]]
+      );
+      if (conflicts.length) {
+        const first = conflicts[0];
+        const reason = seenEmails.has(first.email.toLowerCase())
+          ? `email "${first.email}"`
+          : first.employeeId && seenEmpIds.has(first.employeeId.toLowerCase())
+            ? `employee ID "${first.employeeId}"`
+            : `PIN "${first.pin}"`;
+        throw new ConflictException(`A user with ${reason} is already registered`);
+      }
+
+      const actorDept = scopeAuth.departmentId
+        ? await tx.queryOne<{ id: string; code: string; name: string }>(
+            `SELECT "id", "code", "name" FROM "Department" WHERE "id" = $1`,
+            [scopeAuth.departmentId]
+          )
+        : null;
+      if (!scopeAuth.top && !actorDept) throw new ForbiddenException();
+
+      const defaultInst = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "institutions" ORDER BY "created_at" ASC LIMIT 1`);
+      const resolveDeptId = async (row: typeof normalizedRows[number], idx: number): Promise<string | null> => {
+        if (!scopeAuth.top) {
+          const rawDept = row.department?.trim();
+          if (rawDept && actorDept) {
+            const matches = actorDept.code.toLowerCase() === rawDept.toLowerCase() || actorDept.name.toLowerCase() === rawDept.toLowerCase();
+            if (!matches) throw new ForbiddenException(`Row ${idx + 1}: department "${rawDept}" is outside your HOD scope`);
+          }
+          return scopeAuth.departmentId;
+        }
+        if (row.departmentId) {
+          const dept = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [row.departmentId]);
+          if (!dept) throw new ForbiddenException(`Row ${idx + 1}: choose an existing department`);
+          return dept.id;
+        }
+        const rawDept = row.department?.trim();
+        if (!rawDept || /^(?:institution|all|college|none)$/i.test(rawDept)) {
+          return null;
+        }
+        const existing = await tx.queryOne<{ id: string }>(
+          `SELECT "id" FROM "Department" WHERE LOWER("code") = LOWER($1) OR LOWER("name") = LOWER($1) LIMIT 1`,
+          [rawDept]
+        );
+        if (existing) return existing.id;
+
+        const base = this.deriveAcademicCode(rawDept, 'DEPT', 12);
+        let code = base;
+        for (let suffix = 2; suffix < 100; suffix++) {
+          const clash = await tx.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE UPPER("code") = $1`, [code]);
+          if (!clash) break;
+          code = `${base.slice(0, 10)}${suffix}`;
+        }
+        const createdDept = (await tx.queryOne<{ id: string }>(
+          `INSERT INTO "Department" ("id", "code", "name", "institution_id")
+           VALUES ($1, $2, $3, $4)
+           RETURNING "id"`,
+          [randomUUID(), code, rawDept, defaultInst?.id ?? null]
+        ))!;
+        return createdDept.id;
+      };
+
+      const created: {
+        id: string; name: string; email: string; employeeId: string | null; pin: string | null;
+        mobile: string | null; roles: Role[]; departmentId: string | null; active: boolean;
+      }[] = [];
+
+      for (let idx = 0; idx < normalizedRows.length; idx++) {
+        const row = normalizedRows[idx];
+        const deptId = await resolveDeptId(row, idx);
+        const userId = randomUUID();
+        const inserted = await tx.queryOne<{
+          id: string; name: string; email: string; employeeId: string | null; pin: string | null;
+          mobile: string | null; roles: Role[]; departmentId: string | null; active: boolean;
+        }>(
+          `INSERT INTO "User" ("id", "name", "email", "pin", "employeeId", "mobile", "departmentId", "password", "roles", "active")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY[$9::"Role"], $10)
+           RETURNING "id", "name", "email", "employeeId", "pin", "mobile", "departmentId", "active", "roles"::text[] AS "roles"`,
+          [userId, row.name, row.email, row.pinVal, row.empId, row.mobileVal, deptId, passwordHashes[idx], row.assignedRole, row.active]
+        );
+        if (!inserted) throw new ConflictException('Unable to create user');
+        created.push(inserted);
+        await tx.execute(
+          `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CREATE_USER', $3)`,
+          [randomUUID(), actor.id, userId]
+        );
+      }
+
+      return { createdCount: created.length, users: created };
     });
   }
 
