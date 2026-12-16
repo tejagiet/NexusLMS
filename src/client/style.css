@@ -88,10 +88,11 @@ table.table th, table.table td { white-space: normal; min-width: 90px; }
 .landing-hero-copy h1 span { color: var(--accent); }
 .landing-lead { font-size: clamp(1rem, 1.3vw, 1.14rem); color: var(--muted); margin: 18px 0 26px; max-width: 56ch; line-height: 1.6; }
 .landing-cta-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 28px; }
-.landing-cta-primary { display: inline-flex; align-items: center; gap: 9px; padding: 13px 22px; border-radius: 10px; background: #08745e; color: #fff; font-weight: 700; font-size: .96rem; box-shadow: 0 10px 24px #08745e28; }
+.landing-cta-primary { display: inline-flex; align-items: center; justify-content: center; gap: 9px; padding: 13px 22px; border-radius: 10px; background: #08745e; color: #fff; font-weight: 700; font-size: .96rem; box-shadow: 0 10px 24px #08745e28; }
 .landing-cta-primary:hover { background: #095e50; }
-.landing-cta-secondary { display: inline-flex; align-items: center; padding: 12px 20px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); color: var(--text); font-weight: 650; font-size: .95rem; }
+.landing-cta-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 9px; padding: 12px 20px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); color: var(--text); font-weight: 650; font-size: .95rem; }
 .landing-cta-secondary:hover { background: var(--pale); color: var(--accent-text); }
+.landing-nav-app-short { display: none; }
 
 .landing-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding-top: 20px; border-top: 1px solid var(--line); }
 .landing-metrics strong { display: block; font-size: 1.15rem; color: var(--text); }
@@ -1391,7 +1392,15 @@ html:not(.native-app) .landing-v2-badge {
   gap: 8px;
   padding: 6px 14px;
   font-size: 0.78rem;
+  line-height: 1.35;
+  text-align: left;
+  max-width: 100%;
   margin-bottom: 18px;
+}
+
+html:not(.native-app) .landing-v2-badge svg,
+html:not(.native-app) .landing-v2-pulse {
+  flex-shrink: 0;
 }
 
 html:not(.native-app) .landing-v2-pulse {
@@ -1728,6 +1737,9 @@ html:not(.native-app) .landing-v2-ghost-cta:hover {
   html:not(.native-app) .landing-v2-navpill {
     display: none;
   }
+  html:not(.native-app) .landing-v2-hero {
+    padding: 28px 0 40px;
+  }
   html:not(.native-app) .landing-v2-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1741,6 +1753,75 @@ html:not(.native-app) .landing-v2-ghost-cta:hover {
   html:not(.native-app) .landing-v2-showcase-bar {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+@media (max-width: 600px) {
+  html:not(.native-app) .landing-page,
+  html:not(.native-app) .landing-nav {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+  html:not(.native-app) .landing-nav-inner {
+    height: 60px;
+    gap: 8px;
+    padding: 0 12px;
+    min-width: 0;
+  }
+  html:not(.native-app) .landing-nav .brand {
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  html:not(.native-app) .landing-nav .brand-mark {
+    width: 32px;
+    height: 32px;
+    flex: none;
+  }
+  html:not(.native-app) .landing-nav .brand > div {
+    min-width: 0;
+  }
+  html:not(.native-app) .landing-nav .brand strong {
+    font-size: 0.96rem;
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  html:not(.native-app) .landing-nav .brand small {
+    display: none;
+  }
+  html:not(.native-app) .landing-nav-actions {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  html:not(.native-app) .landing-nav-app-full {
+    display: none;
+  }
+  html:not(.native-app) .landing-nav-app-short {
+    display: inline;
+  }
+  html:not(.native-app) .landing-nav-actions a.secondary,
+  html:not(.native-app) .landing-nav-actions a.primary {
+    padding: 7px 10px;
+    min-height: 36px;
+    font-size: 0.8rem;
+    gap: 5px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  html:not(.native-app) .landing-nav-actions button.icon {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    flex-shrink: 0;
+  }
+  html:not(.native-app) .landing-v2-cta-actions,
+  html:not(.native-app) .landing-v2-cta-actions a {
+    width: 100%;
+    justify-content: center;
   }
 }
 

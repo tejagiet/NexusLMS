@@ -250,8 +250,10 @@ export function Landing() {
           </nav>
 
           <div className="landing-nav-actions">
-            <Link className="secondary" to="/download-apk">
-              <Smartphone size={15} /> Android App
+            <Link className="secondary landing-nav-app-btn" to="/download-apk" aria-label="Download Android App">
+              <Smartphone size={15} />
+              <span className="landing-nav-app-full">Android App</span>
+              <span className="landing-nav-app-short">APK</span>
             </Link>
             <button
               type="button"
