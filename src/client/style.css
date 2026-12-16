@@ -2285,6 +2285,27 @@ html:not(.native-app) .table-wrap {
   color: var(--accent-text);
 }
 
+.profile-2fa-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 18px;
+  align-items: center;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+}
+
+.profile-qr-box {
+  background: #fff;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  width: fit-content;
+  display: grid;
+  place-items: center;
+}
+
 @media (max-width: 1180px) {
   .admin-nav-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2292,7 +2313,8 @@ html:not(.native-app) .table-wrap {
 }
 
 @media (max-width: 900px) {
-  .profile-grid {
+  .profile-grid,
+  .profile-2fa-grid {
     grid-template-columns: 1fr;
   }
 }

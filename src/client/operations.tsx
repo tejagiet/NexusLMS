@@ -825,6 +825,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
 
   const [facultyQuery, setFacultyQuery] = useState('');
   const [facultyRole, setFacultyRole] = useState('');
+  const [facultyFormRole, setFacultyFormRole] = useState('LECTURER');
   const [facultyDept, setFacultyDept] = useState('');
   const [facultyBulk, setFacultyBulk] = useState(false);
   const [facultySheetPreview, setFacultySheetPreview] = useState<{ fileName: string; rows: ParsedFacultySheetRow[] } | null>(null);
@@ -837,11 +838,21 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   const [newUserDept, setNewUserDept] = useState('');
   const [newUserRole, setNewUserRole] = useState<string>('STUDENT');
 
+  const allUsers = users.data ?? [];
+
+  const nextEmpIdQ = useQuery({
+    queryKey: ['next-emp-id', activeKey === 'accounts' ? newUserRole : facultyFormRole, allUsers.length],
+    queryFn: () =>
+      api<{ role: string; prefix: string; employeeId: string | null }>(
+        `/admin/next-employee-id?role=${encodeURIComponent(activeKey === 'accounts' ? newUserRole : facultyFormRole)}`
+      ),
+    enabled: activeKey === 'faculty' || (activeKey === 'accounts' && newUserRole !== 'STUDENT')
+  });
+
   const deptCount = structure.data?.length ?? 0;
   const branchCount = structure.data?.reduce((sum, d) => sum + d.branches.length, 0) ?? 0;
   const sectionCount = structure.data?.reduce((sum, d) => sum + d.branches.reduce((bSum, b) => bSum + b.sections.length, 0), 0) ?? 0;
 
-  const allUsers = users.data ?? [];
   const facultyUsers = useMemo(
     () => allUsers.filter(u => u.roles.some(r => r !== 'STUDENT')),
     [allUsers]
@@ -1004,11 +1015,12 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                     name: String(form.get('name') ?? '').trim(),
                     email: String(form.get('email') ?? '').trim(),
                     employeeId: String(form.get('employeeId') ?? '').trim() || null,
+                    mobile: String(form.get('mobile') ?? '').trim() || null,
                     role: String(form.get('role') ?? 'LECTURER'),
                     departmentId: String(form.get('departmentId') ?? '').trim() || null,
                     password: String(form.get('password') ?? '')
                   });
-                  await refreshUsers();
+                  await Promise.all([refreshUsers(), nextEmpIdQ.refetch()]);
                 }}
               >
                 {facultyBulk ? (
@@ -1065,28 +1077,34 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                 ) : (
                   <>
                     <div className="form-row">
-                      <Field name="name" title="Full name" />
+                      <Field name="name" title="Full name (letters only)" />
                       <Field name="email" title="Institutional email" type="email" />
                     </div>
                     <div className="form-row">
-                      <Field name="employeeId" title="Employee ID" />
                       <label>Role
-                        <select name="role" required defaultValue="LECTURER">
+                        <select name="role" required value={facultyFormRole} onChange={e => setFacultyFormRole(e.target.value)}>
                           {creatableRoles.filter(r => r !== 'STUDENT').map(r => (
                             <option key={r} value={r}>{label(r)}</option>
                           ))}
                         </select>
                       </label>
+                      <Field
+                        name="employeeId"
+                        title={`Employee ID (auto: ${nextEmpIdQ.data?.employeeId ?? 'by role'})`}
+                        placeholder={nextEmpIdQ.data?.employeeId ? `Leave blank for ${nextEmpIdQ.data.employeeId}` : 'Auto-generated per role'}
+                        required={false}
+                      />
                     </div>
                     <div className="form-row">
+                      <Field name="mobile" title="Mobile number (optional)" type="tel" placeholder="+919876543210" required={false} />
                       <label>Department
                         <select name="departmentId" required={!isTopExec} defaultValue="">
                           {isTopExec ? <option value="">Institution-wide (All departments)</option> : <option value="" disabled>Select department</option>}
                           {structure.data?.map(d => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
                         </select>
                       </label>
-                      <Field name="password" title="Initial password (min 8 chars)" type="password" />
                     </div>
+                    <Field name="password" title="Initial password (min 8 chars)" type="password" />
                   </>
                 )}
               </Form>
@@ -1228,7 +1246,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                 }}
               >
                 <div className="academic-create-grid">
-                  <Field name="name" title="Full name" />
+                  <Field name="name" title="Full name (letters only)" />
                   <Field name="email" title="Institutional email" type="email" />
                   <label>Role
                     <select name="role" value={newUserRole} onChange={e => setNewUserRole(e.target.value)} required>
@@ -1241,9 +1259,14 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                 </div>
                 <div className="academic-create-grid">
                   {newUserRole === 'STUDENT' ? (
-                    <Field name="pin" title="Student PIN (e.g. 24295-AI-001)" required={false} />
+                    <Field name="pin" title="Student PIN (24295-AI-001)" placeholder="24295-AI-001" required={false} />
                   ) : (
-                    <Field name="employeeId" title="Employee ID" required={false} />
+                    <Field
+                      name="employeeId"
+                      title={`Employee ID (auto: ${nextEmpIdQ.data?.employeeId ?? 'by role'})`}
+                      placeholder={nextEmpIdQ.data?.employeeId ? `Auto: ${nextEmpIdQ.data.employeeId}` : 'Auto-generated per role'}
+                      required={false}
+                    />
                   )}
                   <Field name="mobile" title="Mobile (optional)" required={false} />
                   <label>Department

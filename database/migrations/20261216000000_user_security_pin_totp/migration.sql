@@ -1,0 +1,9 @@
+ALTER TABLE "User"
+  ADD COLUMN IF NOT EXISTS "encrypted_profile" TEXT,
+  ADD COLUMN IF NOT EXISTS "joined_year" TEXT,
+  ADD COLUMN IF NOT EXISTS "college_code" TEXT,
+  ADD COLUMN IF NOT EXISTS "branch_code" TEXT,
+  ADD COLUMN IF NOT EXISTS "pin_serial" TEXT,
+  ADD COLUMN IF NOT EXISTS "totp_secret_enc" TEXT,
+  ADD COLUMN IF NOT EXISTS "totp_enabled" BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS "totp_verified_at" TIMESTAMP(3);

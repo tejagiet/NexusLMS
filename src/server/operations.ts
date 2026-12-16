@@ -1,10 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { authenticateNotificationPoll, AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
 import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
 import { queryMonitoringRows } from './learning';
+import {
+  EMPLOYEE_ROLE_PREFIX,
+  encryptUserProfilePayload,
+  lettersOnlyNameSchema,
+  mobileInputSchema,
+  nextEmployeeIdForRole,
+  parseStudentPin
+} from './security';
 import type { Role } from './types';
 
 const ALL_ROLES = ['STUDENT', 'LECTURER', 'LAB_TECHNICIAN', 'HOD', 'VICE_PRINCIPAL', 'PRINCIPAL', 'ADMIN'] as const;
@@ -71,11 +79,11 @@ type DispatchableNotice = {
 const optionalSheetText = (max: number) => z.string().trim().max(max).optional();
 
 const studentRegistration = z.object({
-  name: z.string().trim().min(1).max(100),
+  name: lettersOnlyNameSchema,
   pin: z.string().trim().min(1).max(64),
   email: z.string().trim().email().toLowerCase(),
   password: z.string().min(8).max(256),
-  mobile: optionalSheetText(32),
+  mobile: mobileInputSchema,
   departmentId: z.union([identifier, z.literal('')]).optional(),
   department: optionalSheetText(120),
   branchId: z.union([identifier, z.literal('')]).optional(),
@@ -371,6 +379,7 @@ export class OperationsController {
         id: row.id,
         name: row.name,
         pin: row.pin,
+        pinDetails: row.pin ? parseStudentPin(row.pin) : null,
         email: row.email,
         mobile: row.mobile,
         active: row.active,
@@ -650,7 +659,7 @@ export class OperationsController {
     const actor = userFrom(req);
     const restriction = this.studentScope(actor);
     const data = input(studentRegistration, body);
-    return (await this.registerStudents(actor, restriction, [data]))[0];
+    return (await this.registerStudents(actor, restriction, [{ ...data, mobile: data.mobile ?? null }]))[0];
   }
 
   @UseGuards(AuthGuard)
@@ -665,6 +674,7 @@ export class OperationsController {
     }), body);
     const students = payload.students.map(s => ({
       ...s,
+      mobile: s.mobile ?? null,
       departmentId: s.departmentId || payload.departmentId || undefined,
       sectionId: s.sectionId || (!s.branch && !s.section && !s.semester ? payload.sectionId : undefined) || undefined
     }));
@@ -847,6 +857,8 @@ export class OperationsController {
 
       for (let idx = 0; idx < students.length; idx++) {
         const record = students[idx];
+        const pinInfo = parseStudentPin(record.pin);
+        const inferredBranch = record.branch?.trim() || (!record.sectionId && !record.branchId && pinInfo.branchCode ? pinInfo.branchCode : '');
         const passwordHash = passwordHashes[idx];
         let resolvedDepartmentId: string | null = null;
         let resolvedSectionId: string | null = null;
@@ -897,13 +909,12 @@ export class OperationsController {
             const branchRow = await tx.queryOne<{ departmentId: string }>(`SELECT "departmentId" FROM "Branch" WHERE "id" = $1`, [record.branchId]);
             if (!branchRow) throw new BadRequestException(`Row ${idx + 1}: selected branch was not found`);
             resolvedDepartmentId = branchRow.departmentId;
-          } else if (record.branch?.trim()) {
-            const branchText = record.branch.trim();
+          } else if (inferredBranch) {
             const existingBranch = await tx.queryOne<{ departmentId: string }>(
               `SELECT "departmentId" FROM "Branch" WHERE LOWER("name") = LOWER($1) OR LOWER(COALESCE("code", '')) = LOWER($1) LIMIT 1`,
-              [branchText]
+              [inferredBranch]
             );
-            resolvedDepartmentId = existingBranch ? existingBranch.departmentId : await ensureDepartment(branchText);
+            resolvedDepartmentId = existingBranch ? existingBranch.departmentId : await ensureDepartment(inferredBranch);
           } else {
             throw new BadRequestException(`Row ${idx + 1}: include department or branch in the student sheet`);
           }
@@ -918,8 +929,8 @@ export class OperationsController {
               throw new ForbiddenException('The selected branch is outside the chosen department');
             }
             resolvedBranchId = br.id;
-          } else if (record.branch?.trim()) {
-            resolvedBranchId = await ensureBranch(resolvedDepartmentId, record.branch.trim());
+          } else if (inferredBranch) {
+            resolvedBranchId = await ensureBranch(resolvedDepartmentId, inferredBranch);
           } else if (record.section?.trim() || record.semester?.trim()) {
             const fallbackBranch = await tx.queryOne<{ id: string }>(
               `SELECT "id" FROM "Branch" WHERE "departmentId" = $1 ORDER BY "parentId" NULLS FIRST, "name" ASC LIMIT 1`,
@@ -933,7 +944,7 @@ export class OperationsController {
             }
           }
 
-          if (resolvedBranchId && (record.branch?.trim() || record.branchId || record.section?.trim() || record.semester?.trim())) {
+          if (resolvedBranchId && (inferredBranch || record.branchId || record.section?.trim() || record.semester?.trim())) {
             const sectionName = record.section?.trim() || 'A';
             let existingSection = record.semester?.trim()
               ? null
@@ -971,12 +982,36 @@ export class OperationsController {
         }
 
         const userId = randomUUID();
-        const mobileVal = record.mobile?.trim() || null;
+        const mobileVal = record.mobile ?? null;
+        const encryptedProfile = encryptUserProfilePayload({
+          name: record.name,
+          email: record.email,
+          mobile: mobileVal,
+          pin: pinInfo.normalizedPin,
+          roles: ['STUDENT']
+        });
         const user = await tx.queryOne<{ id: string; name: string }>(
-          `INSERT INTO "User" ("id", "name", "pin", "email", "mobile", "departmentId", "sectionId", "password", "roles")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY['STUDENT'::"Role"])
+          `INSERT INTO "User" (
+             "id", "name", "pin", "joined_year", "college_code", "branch_code", "pin_serial",
+             "email", "mobile", "encrypted_profile", "departmentId", "sectionId", "password", "roles"
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, ARRAY['STUDENT'::"Role"])
            RETURNING "id", "name"`,
-          [userId, record.name, record.pin, record.email, mobileVal, resolvedDepartmentId, resolvedSectionId, passwordHash]
+          [
+            userId,
+            record.name,
+            pinInfo.normalizedPin,
+            pinInfo.joinedYear,
+            pinInfo.collegeCode,
+            pinInfo.branchCode,
+            pinInfo.pinNumber,
+            record.email,
+            mobileVal,
+            encryptedProfile,
+            resolvedDepartmentId,
+            resolvedSectionId,
+            passwordHash
+          ]
         );
         if (!user) throw new ForbiddenException('Unable to register student');
         users.push({ ...user, departmentId: resolvedDepartmentId, sectionId: resolvedSectionId });
@@ -1588,14 +1623,24 @@ export class OperationsController {
   }
 
   @UseGuards(AuthGuard)
+  @Get('admin/next-employee-id')
+  async previewEmployeeId(@Req() req: AuthRequest, @Query('role') rawRole?: string) {
+    assertManageAuthority(userFrom(req));
+    const role = normalizeManagedRole(rawRole, 'LECTURER');
+    const employeeId = role === 'STUDENT' ? null : await nextEmployeeIdForRole(this.db, role);
+    return { role, prefix: EMPLOYEE_ROLE_PREFIX[role], employeeId };
+  }
+
+  @UseGuards(AuthGuard)
   @Post('admin/faculty')
   async createFaculty(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     if (!has(actor, 'ADMIN')) throw new ForbiddenException();
     const data = input(z.object({
-      name: z.string().trim().min(2).max(100),
+      name: lettersOnlyNameSchema,
       email: z.string().trim().email().max(254).toLowerCase(),
-      employeeId: z.string().trim().min(1).max(64),
+      employeeId: z.string().trim().max(64).optional(),
+      mobile: mobileInputSchema,
       departmentId: identifier,
       role: z.enum(['LECTURER', 'LAB_TECHNICIAN', 'HOD']),
       password: z.string().min(8).max(256)
@@ -1604,11 +1649,20 @@ export class OperationsController {
     if (!department) throw new ForbiddenException('Choose an existing department');
     const password = await hash(data.password);
     return this.db.transaction(async tx => {
-      const faculty = await tx.queryOne<{ id: string; name: string; email: string; employeeId: string; departmentId: string; roles: Role[] }>(
-        `INSERT INTO "User" ("id", "name", "email", "employeeId", "departmentId", "password", "roles")
-         VALUES ($1, $2, $3, $4, $5, $6, ARRAY[$7::"Role"])
-         RETURNING "id", "name", "email", "employeeId", "departmentId", "roles"::text[] AS "roles"`,
-        [randomUUID(), data.name, data.email, data.employeeId, data.departmentId, password, data.role]
+      const empId = data.employeeId?.trim() || await nextEmployeeIdForRole(tx, data.role);
+      const mobileVal = data.mobile ?? null;
+      const encryptedProfile = encryptUserProfilePayload({
+        name: data.name,
+        email: data.email,
+        mobile: mobileVal,
+        employeeId: empId,
+        roles: [data.role]
+      });
+      const faculty = await tx.queryOne<{ id: string; name: string; email: string; employeeId: string; mobile: string | null; departmentId: string; roles: Role[] }>(
+        `INSERT INTO "User" ("id", "name", "email", "employeeId", "mobile", "encrypted_profile", "departmentId", "password", "roles")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY[$9::"Role"])
+         RETURNING "id", "name", "email", "employeeId", "mobile", "departmentId", "roles"::text[] AS "roles"`,
+        [randomUUID(), data.name, data.email, empId, mobileVal, encryptedProfile, data.departmentId, password, data.role]
       );
       await tx.execute(`INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CREATE_FACULTY', $3)`, [randomUUID(), actor.id, faculty!.id]);
       return faculty;
@@ -1655,14 +1709,14 @@ export class OperationsController {
     const actor = userFrom(req);
     const scopeAuth = assertManageAuthority(actor);
     const data = input(z.object({
-      name: z.string().trim().min(2).max(100),
+      name: lettersOnlyNameSchema,
       email: z.string().trim().email().max(254).toLowerCase(),
       password: z.string().min(8).max(256),
       role: z.enum(ALL_ROLES).optional(),
       roles: z.array(z.enum(ALL_ROLES)).min(1).optional(),
       pin: z.union([z.string().trim().max(64), z.null()]).optional(),
       employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
-      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      mobile: mobileInputSchema,
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
       active: z.boolean().optional().default(true)
@@ -1696,21 +1750,52 @@ export class OperationsController {
       }
     }
 
-    const pin = data.pin?.trim() || null;
-    const employeeId = data.employeeId?.trim() || null;
-    const mobile = data.mobile?.trim() || null;
+    const rawPin = data.pin?.trim() || null;
+    const pinInfo = rawPin ? parseStudentPin(rawPin) : null;
+    const pin = pinInfo ? pinInfo.normalizedPin : null;
+    const mobile = data.mobile ?? null;
     const passwordHash = await hash(data.password);
 
     return this.db.transaction(async tx => {
+      const primaryStaffRole = assignedRoles.find(r => r !== 'STUDENT');
+      const employeeId = data.employeeId?.trim() || (primaryStaffRole ? await nextEmployeeIdForRole(tx, primaryStaffRole) : null);
+      const encryptedProfile = encryptUserProfilePayload({
+        name: data.name,
+        email: data.email,
+        mobile,
+        pin,
+        employeeId,
+        roles: assignedRoles
+      });
       const userId = randomUUID();
       const created = await tx.queryOne<{
         id: string; name: string; email: string; employeeId: string | null; pin: string | null;
         mobile: string | null; roles: Role[]; departmentId: string | null; sectionId: string | null; active: boolean;
       }>(
-        `INSERT INTO "User" ("id", "name", "email", "pin", "employeeId", "mobile", "departmentId", "sectionId", "password", "roles", "active")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::"Role"[], $11)
+        `INSERT INTO "User" (
+           "id", "name", "email", "pin", "joined_year", "college_code", "branch_code", "pin_serial",
+           "employeeId", "mobile", "encrypted_profile", "departmentId", "sectionId", "password", "roles", "active"
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::"Role"[], $16)
          RETURNING "id", "name", "email", "employeeId", "pin", "mobile", "departmentId", "sectionId", "active", "roles"::text[] AS "roles"`,
-        [userId, data.name, data.email, pin, employeeId, mobile, departmentId, sectionId, passwordHash, assignedRoles, data.active]
+        [
+          userId,
+          data.name,
+          data.email,
+          pin,
+          pinInfo?.joinedYear ?? null,
+          pinInfo?.collegeCode ?? null,
+          pinInfo?.branchCode ?? null,
+          pinInfo?.pinNumber ?? null,
+          employeeId,
+          mobile,
+          encryptedProfile,
+          departmentId,
+          sectionId,
+          passwordHash,
+          assignedRoles,
+          data.active
+        ]
       );
       if (!created) throw new ConflictException('Unable to create user');
 
@@ -1753,13 +1838,13 @@ export class OperationsController {
     const actor = userFrom(req);
     const scopeAuth = assertManageAuthority(actor);
     const bulkUserSchema = z.object({
-      name: z.string().trim().min(2).max(100),
+      name: lettersOnlyNameSchema,
       email: z.string().trim().email().max(254).toLowerCase(),
       password: z.string().min(8).max(256),
       role: z.string().trim().max(64).optional(),
       employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
       pin: z.union([z.string().trim().max(64), z.null()]).optional(),
-      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      mobile: mobileInputSchema,
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       department: z.string().trim().max(120).optional(),
       active: z.boolean().optional().default(true)
@@ -1873,19 +1958,50 @@ export class OperationsController {
         id: string; name: string; email: string; employeeId: string | null; pin: string | null;
         mobile: string | null; roles: Role[]; departmentId: string | null; active: boolean;
       }[] = [];
+      const reservedEmpIds = new Set<string>([...seenEmpIds]);
 
       for (let idx = 0; idx < normalizedRows.length; idx++) {
         const row = normalizedRows[idx];
         const deptId = await resolveDeptId(row, idx);
+        const empId = row.empId || (row.assignedRole !== 'STUDENT' ? await nextEmployeeIdForRole(tx, row.assignedRole, reservedEmpIds) : null);
+        const pinInfo = row.pinVal ? parseStudentPin(row.pinVal) : null;
+        const pinVal = pinInfo ? pinInfo.normalizedPin : null;
+        const encryptedProfile = encryptUserProfilePayload({
+          name: row.name,
+          email: row.email,
+          mobile: row.mobileVal,
+          pin: pinVal,
+          employeeId: empId,
+          roles: [row.assignedRole]
+        });
         const userId = randomUUID();
         const inserted = await tx.queryOne<{
           id: string; name: string; email: string; employeeId: string | null; pin: string | null;
           mobile: string | null; roles: Role[]; departmentId: string | null; active: boolean;
         }>(
-          `INSERT INTO "User" ("id", "name", "email", "pin", "employeeId", "mobile", "departmentId", "password", "roles", "active")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY[$9::"Role"], $10)
+          `INSERT INTO "User" (
+             "id", "name", "email", "pin", "joined_year", "college_code", "branch_code", "pin_serial",
+             "employeeId", "mobile", "encrypted_profile", "departmentId", "password", "roles", "active"
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, ARRAY[$14::"Role"], $15)
            RETURNING "id", "name", "email", "employeeId", "pin", "mobile", "departmentId", "active", "roles"::text[] AS "roles"`,
-          [userId, row.name, row.email, row.pinVal, row.empId, row.mobileVal, deptId, passwordHashes[idx], row.assignedRole, row.active]
+          [
+            userId,
+            row.name,
+            row.email,
+            pinVal,
+            pinInfo?.joinedYear ?? null,
+            pinInfo?.collegeCode ?? null,
+            pinInfo?.branchCode ?? null,
+            pinInfo?.pinNumber ?? null,
+            empId,
+            row.mobileVal,
+            encryptedProfile,
+            deptId,
+            passwordHashes[idx],
+            row.assignedRole,
+            row.active
+          ]
         );
         if (!inserted) throw new ConflictException('Unable to create user');
         created.push(inserted);
@@ -1907,11 +2023,11 @@ export class OperationsController {
     const cleanId = input(identifier, id);
     const data = input(z.object({
       active: z.boolean().optional(),
-      name: z.string().trim().min(2).max(100).optional(),
+      name: lettersOnlyNameSchema.optional(),
       email: z.string().trim().email().max(254).toLowerCase().optional(),
       pin: z.union([z.string().trim().max(64), z.null()]).optional(),
       employeeId: z.union([z.string().trim().max(64), z.null()]).optional(),
-      mobile: z.union([z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number'), z.null()]).optional(),
+      mobile: mobileInputSchema,
       roles: z.array(z.enum(ALL_ROLES)).min(1).optional(),
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
@@ -1923,9 +2039,11 @@ export class OperationsController {
     }
 
     const existing = await this.db.queryOne<{
-      id: string; roles: Role[]; departmentId: string | null; sectionId: string | null; active: boolean;
+      id: string; name: string; email: string; pin: string | null; employeeId: string | null; mobile: string | null;
+      roles: Role[]; departmentId: string | null; sectionId: string | null; active: boolean;
     }>(
-      `SELECT "id", "roles"::text[] AS "roles", "departmentId", "sectionId", "active" FROM "User" WHERE "id" = $1`,
+      `SELECT "id", "name", "email", "pin", "employeeId", "mobile", "roles"::text[] AS "roles", "departmentId", "sectionId", "active"
+       FROM "User" WHERE "id" = $1`,
       [cleanId]
     );
     if (!existing) throw new NotFoundException('User not found');
@@ -1973,19 +2091,45 @@ export class OperationsController {
     }
 
     const passwordHash = data.password ? await hash(data.password) : null;
+    const nextName = data.name ?? existing.name;
+    const nextEmail = data.email ?? existing.email;
+    const nextRoles = data.roles ? [...new Set(data.roles)] : existing.roles;
+    const nextPinInfo = data.pin !== undefined ? (data.pin?.trim() ? parseStudentPin(data.pin) : null) : undefined;
+    const nextPin = nextPinInfo !== undefined ? (nextPinInfo?.normalizedPin ?? null) : existing.pin;
+    const nextMobile = data.mobile !== undefined ? data.mobile : existing.mobile;
     const setClauses: string[] = [];
     const params: unknown[] = [cleanId];
-    if (data.name !== undefined) setClauses.push(`"name" = $${params.push(data.name)}`);
-    if (data.email !== undefined) setClauses.push(`"email" = $${params.push(data.email)}`);
-    if (data.pin !== undefined) setClauses.push(`"pin" = $${params.push(data.pin?.trim() || null)}`);
+    if (data.name !== undefined) setClauses.push(`"name" = $${params.push(nextName)}`);
+    if (data.email !== undefined) setClauses.push(`"email" = $${params.push(nextEmail)}`);
+    if (nextPinInfo !== undefined) {
+      setClauses.push(`"pin" = $${params.push(nextPin)}`);
+      setClauses.push(`"joined_year" = $${params.push(nextPinInfo?.joinedYear ?? null)}`);
+      setClauses.push(`"college_code" = $${params.push(nextPinInfo?.collegeCode ?? null)}`);
+      setClauses.push(`"branch_code" = $${params.push(nextPinInfo?.branchCode ?? null)}`);
+      setClauses.push(`"pin_serial" = $${params.push(nextPinInfo?.pinNumber ?? null)}`);
+    }
     if (data.employeeId !== undefined) setClauses.push(`"employeeId" = $${params.push(data.employeeId?.trim() || null)}`);
-    if (data.mobile !== undefined) setClauses.push(`"mobile" = $${params.push(data.mobile?.trim() || null)}`);
-    if (data.roles !== undefined) setClauses.push(`"roles" = $${params.push([...new Set(data.roles)])}::"Role"[]`);
+    if (data.mobile !== undefined) setClauses.push(`"mobile" = $${params.push(nextMobile)}`);
+    if (data.roles !== undefined) setClauses.push(`"roles" = $${params.push(nextRoles)}::"Role"[]`);
     if (data.departmentId !== undefined) setClauses.push(`"departmentId" = $${params.push(nextDeptId)}`);
     if (data.sectionId !== undefined) setClauses.push(`"sectionId" = $${params.push(nextSectionId)}`);
     if (data.active !== undefined) setClauses.push(`"active" = $${params.push(data.active)}`);
     if (passwordHash) setClauses.push(`"password" = $${params.push(passwordHash)}`);
     if (!setClauses.length) return existing;
+
+    const nextEmployeeId = data.employeeId !== undefined ? (data.employeeId?.trim() || null) : existing.employeeId;
+    setClauses.push(
+      `"encrypted_profile" = $${params.push(
+        encryptUserProfilePayload({
+          name: nextName,
+          email: nextEmail,
+          mobile: nextMobile,
+          pin: nextPin,
+          employeeId: nextEmployeeId,
+          roles: nextRoles
+        })
+      )}`
+    );
 
     return this.db.transaction(async tx => {
       const user = await tx.queryOne<{

@@ -380,10 +380,41 @@ export function restore() {
   }
   return refresh;
 }
-export async function login(identifier: string, password: string) {
-  const session = await api<Session>('/auth/login', 'POST', { identifier, password });
+export type LoginResult =
+  | { requiresTwoFactor: false; user: Viewer }
+  | { requiresTwoFactor: true; challengeToken: string; user: { id: string; name: string; email: string } };
+
+export async function login(identifier: string, password: string): Promise<LoginResult> {
+  const res = await api<(Session & { requiresTwoFactor?: false }) | { requiresTwoFactor: true; challengeToken: string; user: { id: string; name: string; email: string } }>(
+    '/auth/login',
+    'POST',
+    { identifier, password }
+  );
+  if ('requiresTwoFactor' in res && res.requiresTwoFactor) {
+    return { requiresTwoFactor: true, challengeToken: res.challengeToken, user: res.user };
+  }
+  token = (res as Session).token;
+  return { requiresTwoFactor: false, user: (res as Session).user };
+}
+
+export async function verifyTwoFactorLogin(challengeToken: string, code: string): Promise<Viewer> {
+  const session = await api<Session>('/auth/login/2fa', 'POST', { challengeToken, code });
   token = session.token;
   return session.user;
+}
+
+export function parseClientStudentPin(rawPin?: string | null) {
+  const cleaned = (rawPin ?? '').trim().toUpperCase();
+  const match = cleaned.match(/^(\d{2})(\d{3})-([A-Za-z]{2,8})-(\d{1,4})$/);
+  if (!match) return null;
+  const [, yy, collegeCode, branchCode, serial] = match;
+  return {
+    formatted: `${yy}${collegeCode}-${branchCode.toUpperCase()}-${serial.padStart(3, '0')}`,
+    joinedYear: `20${yy}`,
+    collegeCode,
+    branchCode: branchCode.toUpperCase(),
+    pinNumber: serial.padStart(3, '0')
+  };
 }
 export async function logout() {
   clearNativeNotificationSession();

@@ -11,6 +11,7 @@ import { hash } from '@node-rs/argon2';
 import supertest from 'supertest';
 import { AppModule, DatabaseErrors } from '../src/server/main';
 import { academicDate, Db } from '../src/server/core';
+import { decryptSecret, generateTotpCode } from '../src/server/security';
 
 test('course publication, private media, enrollment, physical notes verification, bulk verification, notices and auth', async () => {
   const embedded = await PGlite.create();
@@ -721,6 +722,113 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     const afterAutoApprove = await auth(api.get(`/api/sections/${aiStud.section.id}/physical-notes`), principal).expect(200);
     const approvedRow = afterAutoApprove.body.rows.find((r: { studentId: string }) => r.studentId === aiStud.id);
     assert.equal(approvedRow?.submissionStatus, 'VERIFIED');
+
+    // Name letters-only validation, encrypted user creation, structured PIN parsing (24295-AI-001), auto role employeeId, mobile update, and Google Authenticator TOTP 2FA
+    await auth(api.post('/api/admin/users'), principal).send({
+      name: 'Invalid123 Name',
+      email: 'bad-name@giet.invalid',
+      role: 'LECTURER',
+      departmentId: deptId,
+      password: 'password123'
+    }).expect(400);
+
+    const previewHod = await auth(api.get('/api/admin/next-employee-id?role=HOD'), principal).expect(200);
+    assert.match(previewHod.body.employeeId, /^GIET-HOD-\d{3}$/);
+
+    const autoStaffRes = await auth(api.post('/api/admin/users'), principal).send({
+      name: 'Dr. Kavitha Rao',
+      email: 'kavitha@giet.invalid',
+      role: 'LECTURER',
+      departmentId: deptId,
+      mobile: '+91 98765 01234',
+      password: 'password123'
+    }).expect(201);
+    assert.match(autoStaffRes.body.employeeId, /^GIET-LEC-\d{3}$/);
+    assert.equal(autoStaffRes.body.mobile, '+919876501234');
+
+    const bulkAutoRes = await auth(api.post('/api/admin/users/bulk'), principal).send({
+      users: [
+        { name: 'Ramesh Babu', email: 'ramesh@giet.invalid', role: 'Lab Technician', department: 'CS', password: 'password123' },
+        { name: 'Sunitha Devi', email: 'sunitha@giet.invalid', role: 'HOD', department: 'CS', password: 'password123' }
+      ]
+    }).expect(201);
+    assert.match(bulkAutoRes.body.users[0].employeeId, /^GIET-LAB-\d{3}$/);
+    assert.match(bulkAutoRes.body.users[1].employeeId, /^GIET-HOD-\d{3}$/);
+
+    const staffRowDb = await db.queryOne<{ encrypted_profile: string | null }>(
+      `SELECT "encrypted_profile" FROM "User" WHERE "id" = $1`,
+      [autoStaffRes.body.id]
+    );
+    assert.ok(staffRowDb?.encrypted_profile);
+    const decryptedStaff = JSON.parse(decryptSecret(staffRowDb.encrypted_profile));
+    assert.equal(decryptedStaff.name, 'Dr. Kavitha Rao');
+    assert.equal(decryptedStaff.mobile, '+919876501234');
+    assert.equal(decryptedStaff.employeeId, autoStaffRes.body.employeeId);
+
+    // Structured Student PIN parsing: 24295-ai-001 => Joined 2024, College 295, Branch AI, PIN 001
+    const pinStudBatch = await auth(api.post('/api/students/bulk'), principal).send({
+      students: [{
+        name: 'Kiranmai Naidu',
+        pin: '24295-ai-001',
+        email: 'kiranmai@giet.invalid',
+        password: 'password123',
+        department: 'CS',
+        semester: 'Semester 3',
+        section: 'A',
+        mobile: '9876509988'
+      }]
+    }).expect(201);
+    const pinStudLogin = await api.post('/api/auth/login').send({ identifier: '24295-AI-001', password: 'password123' }).expect(201);
+    const pinStudToken = { token: 'Bearer ' + pinStudLogin.body.token };
+    const pinProfile = await auth(api.get('/api/auth/student-profile'), pinStudToken).expect(200);
+    assert.equal(pinProfile.body.pin, '24295-AI-001');
+    assert.equal(pinProfile.body.pinDetails.joinedYear, '2024');
+    assert.equal(pinProfile.body.pinDetails.collegeCode, '295');
+    assert.equal(pinProfile.body.pinDetails.branchCode, 'AI');
+    assert.equal(pinProfile.body.pinDetails.pinNumber, '001');
+    assert.equal(pinProfile.body.mobile, '9876509988');
+
+    // Staff profile mobile update + Google Authenticator TOTP QR setup, verification & 2FA login
+    const staffLogin = await api.post('/api/auth/login').send({ identifier: autoStaffRes.body.employeeId, password: 'password123' }).expect(201);
+    const staffAuth = { token: 'Bearer ' + staffLogin.body.token };
+    const updatedStaffProfile = await auth(api.post('/api/auth/profile'), staffAuth).send({
+      name: 'Dr. Kavitha Rao M',
+      email: 'kavitha@giet.invalid',
+      mobile: '+919876509999',
+      currentPassword: 'password123'
+    }).expect(201);
+    assert.equal(updatedStaffProfile.body.mobile, '+919876509999');
+
+    const setup2fa = await auth(api.post('/api/auth/2fa/setup'), staffAuth).send({}).expect(201);
+    assert.ok(setup2fa.body.secret);
+    assert.match(setup2fa.body.otpauthUri, /^otpauth:\/\/totp\//);
+    assert.match(setup2fa.body.qrDataUrl, /^data:image\/png;base64,/);
+    assert.match(setup2fa.body.qrSvg, /<svg/);
+
+    await auth(api.post('/api/auth/2fa/verify'), staffAuth).send({ code: '000000' }).expect(401);
+    const totpNow = generateTotpCode(setup2fa.body.secret);
+    const enabled2fa = await auth(api.post('/api/auth/2fa/verify'), staffAuth).send({ code: totpNow }).expect(201);
+    assert.equal(enabled2fa.body.enabled, true);
+
+    const checkCode = await auth(api.post('/api/auth/2fa/verify-code'), staffAuth).send({ code: generateTotpCode(setup2fa.body.secret) }).expect(201);
+    assert.equal(checkCode.body.valid, true);
+
+    const challengeLogin = await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'password123' }).expect(201);
+    assert.equal(challengeLogin.body.requiresTwoFactor, true);
+    assert.ok(challengeLogin.body.challengeToken);
+    assert.equal(challengeLogin.body.token, undefined);
+
+    await api.post('/api/auth/login/2fa').send({ challengeToken: challengeLogin.body.challengeToken, code: '999999' }).expect(401);
+    const final2faLogin = await api.post('/api/auth/login/2fa').send({
+      challengeToken: challengeLogin.body.challengeToken,
+      code: generateTotpCode(setup2fa.body.secret)
+    }).expect(201);
+    assert.ok(final2faLogin.body.token);
+
+    await auth(api.post('/api/auth/2fa/disable'), staffAuth).send({ currentPassword: 'password123' }).expect(201);
+    const plainLogin = await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'password123' }).expect(201);
+    assert.ok(plainLogin.body.token);
+    assert.equal(plainLogin.body.requiresTwoFactor, undefined);
   } finally {
     await app.close();
     await server.stop();

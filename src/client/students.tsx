@@ -21,7 +21,7 @@ import {
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { api, label } from './api';
+import { api, label, parseClientStudentPin } from './api';
 import { Action, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
 
 type AcademicDepartment = {
@@ -628,6 +628,7 @@ export function StudentAnalyticsPage() {
 export function Students({ administrator }: { administrator: boolean }) {
   const [departmentId, setDepartmentId] = useState('');
   const [branchId, setBranchId] = useState('');
+  const [singlePin, setSinglePin] = useState('');
   const [bulk, setBulk] = useState(false);
   const [sheetPreview, setSheetPreview] = useState<{ fileName: string; rows: ParsedStudentSheetRow[] } | null>(null);
   const [sheetError, setSheetError] = useState<string | null>(null);
@@ -773,6 +774,7 @@ export function Students({ administrator }: { administrator: boolean }) {
                 return;
               }
               await api('/students', 'POST', Object.fromEntries(form));
+              setSinglePin('');
               await students.refetch();
             }}
           >
@@ -839,11 +841,30 @@ export function Students({ administrator }: { administrator: boolean }) {
             ) : (
               <>
                 <div className="academic-create-grid">
-                  <Field name="name" title="Student name" />
-                  <Field name="pin" title="College PIN (e.g. 0024-CS-001)" />
+                  <Field name="name" title="Student name (letters only)" />
+                  <label>
+                    College PIN (e.g. 24295-AI-001)
+                    <input
+                      name="pin"
+                      required
+                      placeholder="24295-AI-001"
+                      value={singlePin}
+                      onChange={e => setSinglePin(e.target.value)}
+                    />
+                    {(() => {
+                      const parsed = parseClientStudentPin(singlePin);
+                      return parsed ? (
+                        <small className="muted">
+                          Joined {parsed.joinedYear} · College {parsed.collegeCode} · Branch {parsed.branchCode} · PIN {parsed.pinNumber}
+                        </small>
+                      ) : (
+                        <small className="muted">Format: YY + CollegeCode + Branch + PIN (24=Year, 295=College, AI=Branch, 001=PIN)</small>
+                      );
+                    })()}
+                  </label>
                   <Field name="email" title="Registered email" type="email" />
                   <Field name="password" title="Initial password (8 characters minimum)" type="password" />
-                  <Field name="mobile" title="Mobile number (optional)" required={false} />
+                  <Field name="mobile" title="Mobile number (optional)" type="tel" placeholder="+919876543210" required={false} />
                 </div>
                 <div className="academic-create-grid">
                   <label>

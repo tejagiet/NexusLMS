@@ -4,8 +4,20 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { Db, input, isPermittedOrigin, userFrom } from './core';
+import { Db, input, isPermittedOrigin, type QueryClient, userFrom } from './core';
 import type { Actor } from './core';
+import {
+  buildOtpAuthUri,
+  decryptSecret,
+  encryptSecret,
+  encryptUserProfilePayload,
+  generateBase32Secret,
+  generateTotpQr,
+  lettersOnlyNameSchema,
+  mobileInputSchema,
+  parseStudentPin,
+  verifyTotpCode
+} from './security';
 import type { Role } from './types';
 
 export type AuthRequest = Request & { actor?: Actor; sessionId?: string };
@@ -176,34 +188,10 @@ export class AuthController {
   private readonly dummyPassword = hash(randomBytes(32).toString('hex'));
   constructor(@Inject(Db) private readonly db: Db) {}
 
-  @Post('login')
-  async login(@Body() body: unknown, @Req() request: Request, @Res({ passthrough: true }) response: Response) {
-    checkOrigin(request);
-    const data = input(z.object({ identifier: z.string().trim().min(1).max(254), password: z.string().min(1).max(256) }), body);
-    const identity = data.identifier.toLowerCase();
-    const user = await this.db.queryOne<{
-      id: string; name: string; email: string; password: string; roles: Role[] | string; active: boolean; departmentId: string | null;
-    }>(
-      `SELECT "id", "name", "email", "password", "roles"::text[] AS "roles", "active", "departmentId"
-       FROM "User"
-       WHERE "email" = $1 OR "pin" = $2 OR "employeeId" = $2
-       LIMIT 1`,
-      [identity, data.identifier]
-    );
-    const target = digest(identity);
-    const failRow = await this.db.queryOne<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS "cnt" FROM "Audit" WHERE "action" = 'LOGIN_FAILED' AND "target" = $1 AND "createdAt" >= $2`,
-      [target, new Date(Date.now() - 900_000)]
-    );
-    if (Number(failRow?.cnt ?? 0) >= 8) throw new HttpException('Retry after 15 minutes', 429);
-    const valid = await verify(user?.password ?? await this.dummyPassword, data.password);
-    if (!valid || !user?.active) {
-      await this.db.execute(
-        `INSERT INTO "Audit" ("id", "action", "target") VALUES ($1, 'LOGIN_FAILED', $2)`,
-        [randomUUID(), target]
-      );
-      throw new UnauthorizedException('Invalid credentials');
-    }
+  private async issueLoginSession(
+    response: Response,
+    user: { id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }
+  ) {
     const id = randomUUID();
     const secret = randomBytes(32).toString('hex');
     await this.db.transaction(async tx => {
@@ -219,6 +207,108 @@ export class AuthController {
     response.cookie(refreshCookie, id + '.' + secret, { ...cookieOptions(), maxAge: expiry });
     const { name, email, roles, departmentId } = user;
     return { token: token(user.id, id), user: { id: user.id, name, email, roles: parseRoles(roles), departmentId } };
+  }
+
+  @Post('login')
+  async login(@Body() body: unknown, @Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    checkOrigin(request);
+    const data = input(z.object({
+      identifier: z.string().trim().min(1).max(254),
+      password: z.string().min(1).max(256),
+      totpCode: z.string().trim().max(12).optional()
+    }), body);
+    const identity = data.identifier.toLowerCase();
+    const user = await this.db.queryOne<{
+      id: string; name: string; email: string; password: string; roles: Role[] | string;
+      active: boolean; departmentId: string | null; totpEnabled: boolean; totpSecretEnc: string | null;
+    }>(
+      `SELECT "id", "name", "email", "password", "roles"::text[] AS "roles", "active", "departmentId",
+              COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_secret_enc" AS "totpSecretEnc"
+       FROM "User"
+       WHERE "email" = $1 OR UPPER(COALESCE("pin", '')) = UPPER($2) OR UPPER(COALESCE("employeeId", '')) = UPPER($2)
+       LIMIT 1`,
+      [identity, data.identifier]
+    );
+    const target = digest(identity);
+    const failRow = await this.db.queryOne<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS "cnt" FROM "Audit" WHERE "action" IN ('LOGIN_FAILED', 'LOGIN_2FA_FAILED') AND "target" = $1 AND "createdAt" >= $2`,
+      [target, new Date(Date.now() - 900_000)]
+    );
+    if (Number(failRow?.cnt ?? 0) >= 8) throw new HttpException('Retry after 15 minutes', 429);
+    const valid = await verify(user?.password ?? await this.dummyPassword, data.password);
+    if (!valid || !user?.active) {
+      await this.db.execute(
+        `INSERT INTO "Audit" ("id", "action", "target") VALUES ($1, 'LOGIN_FAILED', $2)`,
+        [randomUUID(), target]
+      );
+      throw new UnauthorizedException('Invalid credentials');
+    }
+    if (user.totpEnabled && user.totpSecretEnc) {
+      if (!data.totpCode?.trim()) {
+        const challengeToken = jwt.sign(
+          { purpose: '2fa' },
+          process.env.JWT_ACCESS_SECRET!,
+          { subject: user.id, issuer: 'nexus-lms', audience: 'nexus-2fa', expiresIn: '5m', algorithm: 'HS256' }
+        );
+        return {
+          requiresTwoFactor: true,
+          challengeToken,
+          user: { id: user.id, name: user.name, email: user.email }
+        };
+      }
+      const secret = decryptSecret(user.totpSecretEnc);
+      if (!verifyTotpCode(secret, data.totpCode)) {
+        await this.db.execute(
+          `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'LOGIN_2FA_FAILED', $3)`,
+          [randomUUID(), user.id, target]
+        );
+        throw new UnauthorizedException('Invalid Google Authenticator code');
+      }
+    }
+    return this.issueLoginSession(response, user);
+  }
+
+  @Post('login/2fa')
+  async verifyLoginTwoFactor(@Body() body: unknown, @Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    checkOrigin(request);
+    const data = input(z.object({
+      challengeToken: z.string().min(10).max(2048),
+      code: z.string().trim().min(6).max(12)
+    }).strict(), body);
+    let userId: string;
+    try {
+      const payload = jwt.verify(data.challengeToken, process.env.JWT_ACCESS_SECRET!, {
+        issuer: 'nexus-lms',
+        audience: 'nexus-2fa',
+        algorithms: ['HS256']
+      }) as jwt.JwtPayload;
+      if (typeof payload.sub !== 'string' || payload.purpose !== '2fa') throw new UnauthorizedException();
+      userId = payload.sub;
+    } catch {
+      throw new UnauthorizedException('2FA challenge expired. Please sign in again.');
+    }
+
+    const user = await this.db.queryOne<{
+      id: string; name: string; email: string; roles: Role[] | string;
+      active: boolean; departmentId: string | null; totpEnabled: boolean; totpSecretEnc: string | null;
+    }>(
+      `SELECT "id", "name", "email", "roles"::text[] AS "roles", "active", "departmentId",
+              COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_secret_enc" AS "totpSecretEnc"
+       FROM "User" WHERE "id" = $1 LIMIT 1`,
+      [userId]
+    );
+    if (!user || !user.active || !user.totpEnabled || !user.totpSecretEnc) {
+      throw new UnauthorizedException('Invalid 2FA state');
+    }
+    const secret = decryptSecret(user.totpSecretEnc);
+    if (!verifyTotpCode(secret, data.code)) {
+      await this.db.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'LOGIN_2FA_FAILED', $3)`,
+        [randomUUID(), user.id, digest(user.email.toLowerCase())]
+      );
+      throw new UnauthorizedException('Invalid Google Authenticator verification code');
+    }
+    return this.issueLoginSession(response, user);
   }
 
   @Post('refresh')
@@ -270,9 +360,11 @@ export class AuthController {
     const row = await this.db.queryOne<{
       pin: string | null; mobile: string | null; deptName: string | null;
       secName: string | null; secSemester: string | null; branchName: string | null;
+      totpEnabled: boolean;
     }>(
       `SELECT u."pin", u."mobile", d."name" AS "deptName",
-              s."name" AS "secName", s."semester" AS "secSemester", b."name" AS "branchName"
+              s."name" AS "secName", s."semester" AS "secSemester", b."name" AS "branchName",
+              COALESCE(u."totp_enabled", FALSE) AS "totpEnabled"
        FROM "User" u
        LEFT JOIN "Department" d ON d."id" = u."departmentId"
        LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
@@ -284,7 +376,9 @@ export class AuthController {
     if (!row) throw new UnauthorizedException();
     return {
       pin: row.pin,
+      pinDetails: row.pin ? parseStudentPin(row.pin) : null,
       mobile: row.mobile,
+      totpEnabled: row.totpEnabled,
       department: row.deptName ? { name: row.deptName } : null,
       section: row.secName ? { name: row.secName, semester: row.secSemester!, branch: { name: row.branchName! } } : null
     };
@@ -293,10 +387,18 @@ export class AuthController {
   @Post('student-contact')
   @UseGuards(AuthGuard)
   async studentContact(@Req() req: AuthRequest, @Body() body: unknown) {
-    const { mobile } = input(z.object({ mobile: z.string().trim().regex(/^(?:\+?[0-9]{7,15})?$/, 'Enter a valid mobile number or leave it empty') }).strict(), body);
+    const { mobile } = input(z.object({ mobile: mobileInputSchema }).strict(), body);
+    const actor = userFrom(req);
+    const current = await this.db.queryOne<{ name: string; email: string; pin: string | null; employeeId: string | null }>(
+      `SELECT "name", "email", "pin", "employeeId" FROM "User" WHERE "id" = $1`,
+      [actor.id]
+    );
+    const encryptedProfile = current
+      ? encryptUserProfilePayload({ ...current, mobile, roles: actor.roles })
+      : null;
     return this.db.queryOne<{ mobile: string | null }>(
-      `UPDATE "User" SET "mobile" = $1 WHERE "id" = $2 RETURNING "mobile"`,
-      [mobile || null, userFrom(req).id]
+      `UPDATE "User" SET "mobile" = $1, "encrypted_profile" = COALESCE($3, "encrypted_profile") WHERE "id" = $2 RETURNING "mobile"`,
+      [mobile, actor.id, encryptedProfile]
     );
   }
 
@@ -304,22 +406,154 @@ export class AuthController {
   @UseGuards(AuthGuard)
   async profile(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
-    const check = await this.db.queryOne<{ id: string; password: string; roles: Role[] | string }>(
-      `SELECT "id", "password", "roles"::text[] AS "roles" FROM "User" WHERE "id" = $1`,
+    const check = await this.db.queryOne<{
+      id: string; password: string; roles: Role[] | string; mobile: string | null; employeeId: string | null; pin: string | null;
+    }>(
+      `SELECT "id", "password", "roles"::text[] AS "roles", "mobile", "employeeId", "pin" FROM "User" WHERE "id" = $1`,
       [actor.id]
     );
     if (!check) throw new UnauthorizedException();
     if (actor.roles.includes('STUDENT') || parseRoles(check.roles).includes('STUDENT')) {
       throw new HttpException('Institutional profile corrections require authorized staff', 403);
     }
-    const data = input(z.object({ name: z.string().trim().min(1).max(100), email: z.string().trim().email().max(254).toLowerCase(), currentPassword: z.string().max(256) }).strict(), body);
+    const data = input(z.object({
+      name: lettersOnlyNameSchema,
+      email: z.string().trim().email().max(254).toLowerCase(),
+      mobile: mobileInputSchema,
+      currentPassword: z.string().max(256)
+    }).strict(), body);
     if (!await verify(check.password, data.currentPassword)) throw new UnauthorizedException('Current password is incorrect');
-    const updated = await this.db.queryOne<{ id: string; name: string; email: string; roles: Role[] | string; departmentId: string | null }>(
-      `UPDATE "User" SET "name" = $1, "email" = $2 WHERE "id" = $3 AND "password" = $4 RETURNING "id", "name", "email", "roles"::text[] AS "roles", "departmentId"`,
-      [data.name, data.email, actor.id, check.password]
+    const nextMobile = data.mobile !== undefined ? data.mobile : check.mobile;
+    const encryptedProfile = encryptUserProfilePayload({
+      name: data.name,
+      email: data.email,
+      mobile: nextMobile,
+      pin: check.pin,
+      employeeId: check.employeeId,
+      roles: parseRoles(check.roles)
+    });
+    const updated = await this.db.queryOne<{
+      id: string; name: string; email: string; mobile: string | null; roles: Role[] | string; departmentId: string | null;
+    }>(
+      `UPDATE "User" SET "name" = $1, "email" = $2, "mobile" = $3, "encrypted_profile" = $4
+       WHERE "id" = $5 AND "password" = $6
+       RETURNING "id", "name", "email", "mobile", "roles"::text[] AS "roles", "departmentId"`,
+      [data.name, data.email, nextMobile, encryptedProfile, actor.id, check.password]
     );
     invalidateSessionCache({ userId: actor.id });
     return updated ? { ...updated, roles: parseRoles(updated.roles) } : null;
+  }
+
+  @Get('2fa/status')
+  @UseGuards(AuthGuard)
+  async twoFactorStatus(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const row = await this.db.queryOne<{
+      totpEnabled: boolean; totpVerifiedAt: Date | null; mobile: string | null; employeeId: string | null; pin: string | null;
+    }>(
+      `SELECT COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_verified_at" AS "totpVerifiedAt",
+              "mobile", "employeeId", "pin"
+       FROM "User" WHERE "id" = $1 LIMIT 1`,
+      [actor.id]
+    );
+    return {
+      enabled: Boolean(row?.totpEnabled),
+      verifiedAt: row?.totpVerifiedAt ?? null,
+      mobile: row?.mobile ?? null,
+      employeeId: row?.employeeId ?? null,
+      pin: row?.pin ?? null
+    };
+  }
+
+  @Post('2fa/setup')
+  @UseGuards(AuthGuard)
+  async setupTwoFactor(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const secret = generateBase32Secret(20);
+    const encrypted = encryptSecret(secret);
+    await this.db.execute(
+      `UPDATE "User" SET "totp_secret_enc" = $1, "totp_enabled" = FALSE, "totp_verified_at" = NULL WHERE "id" = $2`,
+      [encrypted, actor.id]
+    );
+    const otpauthUri = buildOtpAuthUri(actor.email, secret, 'NEXUS LMS');
+    const qr = await generateTotpQr(otpauthUri);
+    return { secret, otpauthUri, qrDataUrl: qr.qrDataUrl, qrSvg: qr.qrSvg, enabled: false };
+  }
+
+  @Post('2fa/verify')
+  @UseGuards(AuthGuard)
+  async verifyAndEnableTwoFactor(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const { code } = input(z.object({ code: z.string().trim().min(6).max(12) }).strict(), body);
+    const user = await this.db.queryOne<{ totpSecretEnc: string | null }>(
+      `SELECT "totp_secret_enc" AS "totpSecretEnc" FROM "User" WHERE "id" = $1 LIMIT 1`,
+      [actor.id]
+    );
+    if (!user?.totpSecretEnc) {
+      throw new HttpException('Start Google Authenticator setup first to generate a QR secret', 400);
+    }
+    const secret = decryptSecret(user.totpSecretEnc);
+    if (!verifyTotpCode(secret, code)) {
+      throw new UnauthorizedException('Invalid 6-digit verification code from Google Authenticator');
+    }
+    const updated = await this.db.queryOne<{ totpVerifiedAt: Date }>(
+      `UPDATE "User" SET "totp_enabled" = TRUE, "totp_verified_at" = NOW() WHERE "id" = $1 RETURNING "totp_verified_at" AS "totpVerifiedAt"`,
+      [actor.id]
+    );
+    await this.db.execute(
+      `INSERT INTO "Audit" ("id", "actorId", "action") VALUES ($1, $2, 'ENABLE_2FA')`,
+      [randomUUID(), actor.id]
+    );
+    return { enabled: true, verifiedAt: updated?.totpVerifiedAt ?? new Date() };
+  }
+
+  @Post('2fa/verify-code')
+  @UseGuards(AuthGuard)
+  async checkTwoFactorCode(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const { code } = input(z.object({ code: z.string().trim().min(6).max(12) }).strict(), body);
+    const user = await this.db.queryOne<{ totpEnabled: boolean; totpSecretEnc: string | null }>(
+      `SELECT COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_secret_enc" AS "totpSecretEnc"
+       FROM "User" WHERE "id" = $1 LIMIT 1`,
+      [actor.id]
+    );
+    if (!user?.totpEnabled || !user.totpSecretEnc) {
+      return { valid: false, enabled: false };
+    }
+    const valid = verifyTotpCode(decryptSecret(user.totpSecretEnc), code);
+    return { valid, enabled: true };
+  }
+
+  @Post('2fa/disable')
+  @UseGuards(AuthGuard)
+  async disableTwoFactor(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const data = input(z.object({
+      currentPassword: z.string().min(1).max(256),
+      code: z.string().trim().max(12).optional()
+    }).strict(), body);
+    const user = await this.db.queryOne<{ password: string; totpEnabled: boolean; totpSecretEnc: string | null }>(
+      `SELECT "password", COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_secret_enc" AS "totpSecretEnc"
+       FROM "User" WHERE "id" = $1 LIMIT 1`,
+      [actor.id]
+    );
+    if (!user || !(await verify(user.password, data.currentPassword))) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+    if (user.totpEnabled && user.totpSecretEnc && data.code?.trim()) {
+      if (!verifyTotpCode(decryptSecret(user.totpSecretEnc), data.code)) {
+        throw new UnauthorizedException('Invalid Google Authenticator code');
+      }
+    }
+    await this.db.execute(
+      `UPDATE "User" SET "totp_enabled" = FALSE, "totp_secret_enc" = NULL, "totp_verified_at" = NULL WHERE "id" = $1`,
+      [actor.id]
+    );
+    await this.db.execute(
+      `INSERT INTO "Audit" ("id", "actorId", "action") VALUES ($1, $2, 'DISABLE_2FA')`,
+      [randomUUID(), actor.id]
+    );
+    return { enabled: false };
   }
 
   @Post('password')

@@ -17,6 +17,7 @@ import {
   type MobileBackAction,
   type MobileExitMode,
   type MobileSensitivity,
+  parseClientStudentPin,
   requestMobileBackgroundActivity,
   requestMobileNotificationPermission,
   restore,
@@ -26,7 +27,8 @@ import {
   syncNativeNotificationSession,
   syncNativeSeenNotifications,
   syncNativeStatusBar,
-  updateMobileSettings
+  updateMobileSettings,
+  verifyTwoFactorLogin
 } from './api';
 import type { Viewer } from './api';
 import { CourseCard } from './courses';
@@ -98,7 +100,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.5.0 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.0 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -272,18 +274,80 @@ function MobileBehaviourSettings() {
 }
 
 function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<{
+    challengeToken: string;
+    user: { id: string; name: string; email: string };
+  } | null>(null);
   useEffect(() => { syncNativeStatusBar('DARK'); }, []);
-  return <main className="signin"><div className="signin-brand"><Brand/><div className="signin-message"><span className="eyebrow">Institutional learning</span><h1>Your campus.<br/>Your classroom.</h1><p>Access courses, complete daily learning and keep academic work in one place.</p></div><div className="signin-art"><i/><i/><i/><BookOpen size={86} strokeWidth={1}/></div></div>
-    <div className="signin-form"><div className="signin-card"><PageTitle title="Sign in to NEXUS" description="Use your institutional account to open your portal."/>
-      <Form reset={false} text="Sign in" submit={async data => { onLogin(await login(String(data.get('identifier')), String(data.get('password')))); }}>
-        <Field name="identifier" title="Email, student PIN or employee ID"/><Field name="password" title="Password" type="password"/>
-      </Form>
-      {!isNativeApp() && (
-        <div className="signin-apk-link">
-          <Link className="text-link" to="/download-apk"><Smartphone size={15}/> Download NEXUS Android App (.apk)</Link>
+  return (
+    <main className="signin">
+      <div className="signin-brand">
+        <Brand />
+        <div className="signin-message">
+          <span className="eyebrow">Institutional learning</span>
+          <h1>Your campus.<br />Your classroom.</h1>
+          <p>Access courses, complete daily learning and keep academic work in one place.</p>
         </div>
-      )}
-    </div></div></main>;
+        <div className="signin-art"><i /><i /><i /><BookOpen size={86} strokeWidth={1} /></div>
+      </div>
+      <div className="signin-form">
+        <div className="signin-card">
+          {twoFactorChallenge ? (
+            <>
+              <PageTitle
+                title="Two-Factor Verification"
+                description={`Enter the 6-digit Google Authenticator code for ${twoFactorChallenge.user.email}.`}
+              />
+              <Form
+                key="2fa-verify"
+                reset={false}
+                text="Verify & Sign in"
+                submit={async data => {
+                  const user = await verifyTwoFactorLogin(
+                    twoFactorChallenge.challengeToken,
+                    String(data.get('code') ?? '')
+                  );
+                  onLogin(user);
+                }}
+              >
+                <Field name="code" title="Google Authenticator 6-digit code" placeholder="123456" />
+              </Form>
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="ghost" onClick={() => setTwoFactorChallenge(null)}>
+                  Use a different account
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <PageTitle title="Sign in to NEXUS" description="Use your institutional account to open your portal." />
+              <Form
+                key="password-login"
+                reset={false}
+                text="Sign in"
+                submit={async data => {
+                  const result = await login(String(data.get('identifier')), String(data.get('password')));
+                  if (result.requiresTwoFactor) {
+                    setTwoFactorChallenge({ challengeToken: result.challengeToken, user: result.user });
+                    return;
+                  }
+                  onLogin(result.user);
+                }}
+              >
+                <Field name="identifier" title="Email, student PIN or employee ID" />
+                <Field name="password" title="Password" type="password" />
+              </Form>
+            </>
+          )}
+          {!isNativeApp() && (
+            <div className="signin-apk-link">
+              <Link className="text-link" to="/download-apk"><Smartphone size={15} /> Download NEXUS Android App (.apk)</Link>
+            </div>
+          )}
+        </div>
+      </div>
+    </main>
+  );
 }
 
 function Dashboard({ user, role }: { user: Viewer; role: string }) {
@@ -338,11 +402,23 @@ function ProfilePage({
 }) {
   const queryClient = useQueryClient();
   const isStudent = user.roles.includes('STUDENT');
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauthUri: string; qrDataUrl: string } | null>(null);
+  const [totpVerifyMsg, setTotpVerifyMsg] = useState('');
+
+  const securityQ = useQuery({
+    queryKey: ['auth-2fa-status'],
+    queryFn: () =>
+      api<{ enabled: boolean; verifiedAt: string | null; mobile: string | null; employeeId: string | null; pin: string | null }>(
+        '/auth/2fa/status'
+      )
+  });
+
   const studentProfile = useQuery({
     queryKey: ['student-profile'],
     queryFn: () =>
       api<{
         pin: string | null;
+        pinDetails?: { joinedYear: string | null; collegeCode: string | null; branchCode: string | null; pinNumber: string | null; structured: boolean } | null;
         mobile: string | null;
         department: { name: string } | null;
         section: { name: string; semester: string; branch: { name: string } } | null;
@@ -351,9 +427,11 @@ function ProfilePage({
   });
 
   const sp = studentProfile.data;
+  const parsedPin = sp?.pinDetails?.structured ? sp.pinDetails : parseClientStudentPin(sp?.pin ?? securityQ.data?.pin);
   const cohortText = sp
     ? [sp.department?.name, sp.section?.branch.name, sp.section?.semester, sp.section?.name].filter(Boolean).join(' · ')
     : '';
+  const twoFactorEnabled = Boolean(securityQ.data?.enabled);
 
   return (
     <div className="stack profile-page">
@@ -372,6 +450,11 @@ function ProfilePage({
                   <ShieldCheck size={14} /> {portal[value] ?? label(value)}
                 </span>
               ))}
+              {securityQ.data?.employeeId && (
+                <span>
+                  <ShieldCheck size={14} /> ID {securityQ.data.employeeId}
+                </span>
+              )}
               {isStudent && sp?.pin && (
                 <span>
                   <GraduationCap size={14} /> PIN {sp.pin}
@@ -382,6 +465,9 @@ function ProfilePage({
                   <Building2 size={14} /> {cohortText}
                 </span>
               )}
+              <span>
+                <Lock size={14} /> {twoFactorEnabled ? '2FA Protected' : '2FA Optional'}
+              </span>
             </div>
           </div>
         </div>
@@ -406,8 +492,8 @@ function ProfilePage({
               <h3>{isStudent ? 'Institutional record & contact' : 'Account details'}</h3>
               <small className="muted">
                 {isStudent
-                  ? 'Official name, PIN, and section placement are regulated by your institution.'
-                  : 'Update your display name or sign-in email with password confirmation.'}
+                  ? 'Official name, PIN structure, and section placement are regulated by your institution.'
+                  : 'Update your alphabetic full name, email, and mobile number with password confirmation.'}
               </small>
             </div>
           </div>
@@ -429,6 +515,14 @@ function ProfilePage({
                   <dt>College PIN</dt>
                   <dd>{sp?.pin ? <span className="pin-badge">{sp.pin}</span> : 'Unassigned'}</dd>
                 </div>
+                {parsedPin && (
+                  <div>
+                    <dt>PIN breakdown</dt>
+                    <dd>
+                      Joined {parsedPin.joinedYear} · College {parsedPin.collegeCode} · Branch {parsedPin.branchCode} · Serial {parsedPin.pinNumber}
+                    </dd>
+                  </div>
+                )}
                 <div>
                   <dt>Department &amp; section</dt>
                   <dd>{cohortText || 'Not assigned to a section yet'}</dd>
@@ -436,32 +530,34 @@ function ProfilePage({
               </dl>
               {sp && (
                 <Form
-                  text="Save contact details"
+                  text="Save mobile number"
                   reset={false}
                   submit={async data => {
                     await api('/auth/student-contact', 'POST', { mobile: data.get('mobile') });
-                    await studentProfile.refetch();
+                    await Promise.all([studentProfile.refetch(), securityQ.refetch()]);
                   }}
                 >
                   <label>
                     Mobile number
-                    <input type="tel" name="mobile" autoComplete="tel" placeholder="+91 98765 43210" defaultValue={sp.mobile ?? ''} />
+                    <input type="tel" name="mobile" autoComplete="tel" placeholder="+919876543210" defaultValue={sp.mobile ?? ''} />
                   </label>
                 </Form>
               )}
             </div>
           ) : (
             <Form
+              key={`${user.name}-${securityQ.data?.mobile ?? ''}`}
               reset={false}
               text="Save details"
               submit={async data => {
                 const updated = await api<Viewer>('/auth/profile', 'POST', Object.fromEntries(data));
                 onProfile(updated);
-                await queryClient.invalidateQueries();
+                await Promise.all([queryClient.invalidateQueries(), securityQ.refetch()]);
               }}
             >
-              <Field name="name" title="Full name" defaultValue={user.name} />
+              <Field name="name" title="Full name (letters only)" defaultValue={user.name} />
               <Field name="email" title="Sign-in email" type="email" defaultValue={user.email} />
+              <Field name="mobile" title="Mobile number" type="tel" placeholder="+919876543210" defaultValue={securityQ.data?.mobile ?? ''} required={false} />
               <Field name="currentPassword" title="Confirm current password" type="password" />
             </Form>
           )}
@@ -505,6 +601,103 @@ function ProfilePage({
           </Form>
         </section>
       </div>
+
+      <section className="panel stack profile-card">
+        <div className="panel-head" style={{ marginBottom: 0 }}>
+          <div className="profile-card-head" style={{ marginBottom: 0 }}>
+            <span className="profile-card-icon">
+              <ShieldCheck size={20} />
+            </span>
+            <div>
+              <h3>Google Authenticator (TOTP 2FA)</h3>
+              <small className="muted">Generate a QR code for Google Authenticator and require a 6-digit verification code on sign-in.</small>
+            </div>
+          </div>
+          <span className={twoFactorEnabled ? 'status-pill status-published' : 'status-pill status-draft'}>
+            {twoFactorEnabled ? 'Enabled' : 'Not configured'}
+          </span>
+        </div>
+
+        <ErrorMessage error={securityQ.error} />
+        {securityQ.isPending && <Loading />}
+
+        {!securityQ.isPending && !twoFactorEnabled && (
+          <div className="stack">
+            <div className="inline" style={{ flexWrap: 'wrap' }}>
+              <Action
+                run={async () => {
+                  const res = await api<{ secret: string; otpauthUri: string; qrDataUrl: string }>('/auth/2fa/setup', 'POST', {});
+                  setTotpSetup(res);
+                  setTotpVerifyMsg('');
+                }}
+              >
+                {totpSetup ? 'Regenerate QR Code' : 'Generate Google Authenticator QR'}
+              </Action>
+            </div>
+
+            {totpSetup && (
+              <div className="profile-2fa-grid">
+                <div className="profile-qr-box">
+                  <img src={totpSetup.qrDataUrl} alt="Google Authenticator QR code" width={196} height={196} />
+                </div>
+                <div className="stack">
+                  <div>
+                    <strong>1. Scan with Google Authenticator</strong>
+                    <small className="muted" style={{ display: 'block', marginTop: 2 }}>
+                      Or enter setup key manually: <code className="pin-badge">{totpSetup.secret}</code>
+                    </small>
+                  </div>
+                  <Form
+                    text="Verify & Enable 2FA"
+                    submit={async data => {
+                      await api('/auth/2fa/verify', 'POST', { code: String(data.get('code') ?? '') });
+                      setTotpSetup(null);
+                      setTotpVerifyMsg('Google Authenticator two-factor verification enabled.');
+                      await securityQ.refetch();
+                    }}
+                  >
+                    <Field name="code" title="2. Enter 6-digit code to verify" placeholder="123456" />
+                  </Form>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!securityQ.isPending && twoFactorEnabled && (
+          <div className="profile-grid">
+            <div className="inset stack">
+              <strong>Verify current Authenticator code</strong>
+              <Form
+                text="Verify 6-digit code"
+                submit={async data => {
+                  const res = await api<{ valid: boolean }>('/auth/2fa/verify-code', 'POST', {
+                    code: String(data.get('code') ?? '')
+                  });
+                  setTotpVerifyMsg(res.valid ? 'Code verified successfully.' : 'Invalid or expired 6-digit code.');
+                }}
+              >
+                <Field name="code" title="6-digit Authenticator code" placeholder="123456" />
+              </Form>
+            </div>
+            <div className="inset stack">
+              <strong>Disable Google Authenticator</strong>
+              <Form
+                text="Disable 2FA"
+                submit={async data => {
+                  await api('/auth/2fa/disable', 'POST', { currentPassword: String(data.get('currentPassword') ?? '') });
+                  setTotpVerifyMsg('Two-factor authentication disabled.');
+                  await securityQ.refetch();
+                }}
+              >
+                <Field name="currentPassword" title="Confirm current password" type="password" />
+              </Form>
+            </div>
+          </div>
+        )}
+
+        {totpVerifyMsg && <small className="success">{totpVerifyMsg}</small>}
+      </section>
 
       <MobileBehaviourSettings />
     </div>
