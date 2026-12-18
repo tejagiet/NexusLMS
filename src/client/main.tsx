@@ -104,7 +104,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.5 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.6 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -176,7 +176,7 @@ function AppUpdatesPage() {
   const latest = versionQ.data;
   const installedCode = updateState?.installedVersionCode ?? null;
   const remoteCode = updateState?.remoteVersionCode ?? latest?.versionCode ?? null;
-  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.5';
+  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.6';
   const hasNewer = Boolean(native && installedCode !== null && remoteCode !== null && remoteCode > installedCode);
   const apkUrl = latest?.apkUrl || 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk';
   const sizeMb = latest?.apkSizeBytes ? `${(latest.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Ready';
