@@ -47,6 +47,6 @@
   "rewrites": [
     { "source": "/api/:nexusPath*", "destination": "/api/nexus?nexusPath=:nexusPath*" },
     { "source": "/auth/callback", "destination": "/api/nexus?nexusPath=__auth_callback" },
-    { "source": "/((?!api/|downloads/|robots\\.txt|sitemap\\.xml|site\\.webmanifest).*)", "destination": "/index.html" }
+    { "source": "/((?!api/|downloads/|robots\\.txt|sitemap\\.xml|site\\.webmanifest|google68c7f105c57eb1e6\\.html).*)", "destination": "/index.html" }
   ]
 }
