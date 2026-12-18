@@ -10,3 +10,6 @@ docs/.render/
 .env.*.local
 client_secret*.json
 docs/documentation/Private_Demo_Logins.docx
+*.jks
+*.keystore
+android/keystore.properties

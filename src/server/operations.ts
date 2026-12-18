@@ -98,10 +98,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 11,
-  versionName: '1.6.4',
+  versionCode: 12,
+  versionName: '1.6.5',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Added dedicated App Updates and Contact & Support pages inside the app.',
+  releaseNotes: 'Release-signed production build with HTTPS-only transport security, clean permissions, and leaner package size.',
   mandatory: false
 };
 

@@ -104,7 +104,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.4 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.5 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -122,7 +122,7 @@ function DownloadApkPage() {
           <h3><CheckCircle2 size={17} /> Included mobile features</h3>
           <ul className="list">
             <li><ShieldCheck size={16} /> Direct sign-in into your NEXUS LMS workspace</li>
-            <li><Download size={16} /> Automatic in-app APK update detection, background download, and one-tap install</li>
+            <li><Download size={16} /> In-app App Updates &amp; automatic update notifications</li>
             <li><Bell size={16} /> High-priority heads-up push alerts for academic notices &amp; verification</li>
             <li><Settings size={16} /> Swipe double-to-exit / minimize guard, edge sensitivity, haptics &amp; text scale</li>
             <li><Lock size={16} /> Fixed locked bottom navigation bar &amp; persistent keep-screen-awake option</li>
@@ -176,7 +176,7 @@ function AppUpdatesPage() {
   const latest = versionQ.data;
   const installedCode = updateState?.installedVersionCode ?? null;
   const remoteCode = updateState?.remoteVersionCode ?? latest?.versionCode ?? null;
-  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.4';
+  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.5';
   const hasNewer = Boolean(native && installedCode !== null && remoteCode !== null && remoteCode > installedCode);
   const apkUrl = latest?.apkUrl || 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk';
   const sizeMb = latest?.apkSizeBytes ? `${(latest.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Ready';
@@ -284,9 +284,9 @@ function AppUpdatesPage() {
         <section className="panel stack">
           <h3>What happens automatically</h3>
           <ul className="list">
-            <li><CheckCircle2 size={16} /> The Android app automatically checks <code>nexusgpoly.in</code> for newer builds.</li>
-            <li><Download size={16} /> Newer releases download automatically in the background and trigger a system update prompt.</li>
-            <li><Bell size={16} /> When an update finishes downloading while closed, tapping the <strong>Update Ready</strong> notification installs it immediately.</li>
+            <li><CheckCircle2 size={16} /> The Android app automatically checks <code>nexusgpoly.in</code> for newer verified releases.</li>
+            <li><Download size={16} /> When a new release is published, you receive a high-priority notification and can download it right from your browser.</li>
+            <li><Bell size={16} /> Release-signed with HTTPS-only transport security for clean device verification.</li>
           </ul>
         </section>
       </div>

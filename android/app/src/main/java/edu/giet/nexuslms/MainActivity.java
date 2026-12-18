@@ -56,8 +56,11 @@ public class MainActivity extends BridgeActivity {
         NotificationHelper.scheduleIfAuthenticated(this);
         AppUpdateHelper.attachActivity(this);
         AppUpdateHelper.checkInBackground(this, false, true);
-        if ("/install-update".equals(getIntent() != null ? getIntent().getStringExtra("openRoute") : null)) {
-            AppUpdateHelper.installReadyOrRequest(this);
+        if ("/updates".equals(getIntent() != null ? getIntent().getStringExtra("openRoute") : null)) {
+            final WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+            if (wv != null) {
+                wv.postDelayed(() -> wv.evaluateJavascript("window.__nexusNavigate && window.__nexusNavigate('/updates')", null), 600);
+            }
         }
         applyKeepScreenAwake(prefs().getBoolean("keepScreenAwake", true));
         applyTextScale(prefs().getInt("textScale", 100));
@@ -364,7 +367,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean installAppUpdate() {
-            return AppUpdateHelper.installReadyOrRequest(MainActivity.this);
+            return AppUpdateHelper.openUpdateDownload(MainActivity.this);
         }
     }
 
@@ -372,7 +375,6 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         AppUpdateHelper.attachActivity(this);
-        AppUpdateHelper.resumePendingInstallIfPermitted(this);
         AppUpdateHelper.checkInBackground(this, false, true);
     }
 
@@ -387,13 +389,10 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         String openRoute = intent != null ? intent.getStringExtra("openRoute") : null;
-        if ("/install-update".equals(openRoute)) {
-            AppUpdateHelper.installReadyOrRequest(this);
-            return;
-        }
-        if ("/notices".equals(openRoute) && getBridge() != null && getBridge().getWebView() != null) {
+        if (("/updates".equals(openRoute) || "/notices".equals(openRoute)) && getBridge() != null && getBridge().getWebView() != null) {
+            final String targetRoute = openRoute;
             runOnUiThread(() -> getBridge().getWebView().evaluateJavascript(
-                "window.__nexusNavigate && window.__nexusNavigate('/notices')",
+                "window.__nexusNavigate && window.__nexusNavigate('" + targetRoute + "')",
                 null
             ));
         }

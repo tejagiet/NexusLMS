@@ -5,8 +5,8 @@ const config: CapacitorConfig = {
   appName: 'NEXUS LMS',
   webDir: 'dist',
   server: {
-    androidScheme: 'http',
-    cleartext: true
+    androidScheme: 'https',
+    cleartext: false
   },
   plugins: {
     CapacitorHttp: {
@@ -18,7 +18,7 @@ const config: CapacitorConfig = {
     }
   },
   android: {
-    allowMixedContent: true
+    allowMixedContent: false
   }
 };
 

@@ -7,6 +7,12 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
 android {
     namespace = "edu.giet.nexuslms"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -14,8 +20,8 @@ android {
         applicationId "edu.giet.nexuslms"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 11
-        versionName "1.6.4"
+        versionCode 12
+        versionName "1.6.5"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -23,11 +29,38 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            def ksPath = keystoreProperties.getProperty('storeFile') ?: System.getenv('NEXUS_KEYSTORE_PATH')
+            def ksPass = keystoreProperties.getProperty('storePassword') ?: System.getenv('NEXUS_KEYSTORE_PASSWORD')
+            def ksAlias = keystoreProperties.getProperty('keyAlias') ?: System.getenv('NEXUS_KEY_ALIAS')
+            def ksKeyPass = keystoreProperties.getProperty('keyPassword') ?: System.getenv('NEXUS_KEY_PASSWORD')
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias ksAlias
+                keyPassword ksKeyPass
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true
+            shrinkResources true
+            if (signingConfigs.release.storeFile != null && signingConfigs.release.storeFile.exists()) {
+                signingConfig signingConfigs.release
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+    }
+}
+
+preBuild.doFirst {
+    delete fileTree('src/main/assets/public/downloads') {
+        include '*.apk'
     }
 }
 
