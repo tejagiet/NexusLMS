@@ -54,6 +54,11 @@ public class MainActivity extends BridgeActivity {
 
         NotificationHelper.ensureChannel(this);
         NotificationHelper.scheduleIfAuthenticated(this);
+        AppUpdateHelper.attachActivity(this);
+        AppUpdateHelper.checkInBackground(this, false, true);
+        if ("/install-update".equals(getIntent() != null ? getIntent().getStringExtra("openRoute") : null)) {
+            AppUpdateHelper.installReadyOrRequest(this);
+        }
         applyKeepScreenAwake(prefs().getBoolean("keepScreenAwake", true));
         applyTextScale(prefs().getInt("textScale", 100));
         maybeRequestNotificationPermission();
@@ -346,6 +351,35 @@ public class MainActivity extends BridgeActivity {
         public void clearNotificationSession() {
             NotificationHelper.clearSession(MainActivity.this);
         }
+
+        @JavascriptInterface
+        public String getUpdateState() {
+            return AppUpdateHelper.buildStateJson(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public void checkForAppUpdates(boolean force) {
+            AppUpdateHelper.checkInBackground(MainActivity.this, force, true);
+        }
+
+        @JavascriptInterface
+        public boolean installAppUpdate() {
+            return AppUpdateHelper.installReadyOrRequest(MainActivity.this);
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        AppUpdateHelper.attachActivity(this);
+        AppUpdateHelper.resumePendingInstallIfPermitted(this);
+        AppUpdateHelper.checkInBackground(this, false, true);
+    }
+
+    @Override
+    public void onDestroy() {
+        AppUpdateHelper.detachActivity(this);
+        super.onDestroy();
     }
 
     @Override
@@ -353,6 +387,10 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         String openRoute = intent != null ? intent.getStringExtra("openRoute") : null;
+        if ("/install-update".equals(openRoute)) {
+            AppUpdateHelper.installReadyOrRequest(this);
+            return;
+        }
         if ("/notices".equals(openRoute) && getBridge() != null && getBridge().getWebView() != null) {
             runOnUiThread(() -> getBridge().getWebView().evaluateJavascript(
                 "window.__nexusNavigate && window.__nexusNavigate('/notices')",

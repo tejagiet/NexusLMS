@@ -22,6 +22,21 @@ export type MobileDeviceSettings = {
   sdkInt?: number;
 };
 
+export type MobileUpdateState = {
+  installedVersionCode: number;
+  installedVersionName: string;
+  remoteVersionCode: number;
+  remoteVersionName: string;
+  releaseNotes: string;
+  updateAvailable: boolean;
+  downloaded: boolean;
+  downloading: boolean;
+  canInstallPackages: boolean;
+  autoUpdateEnabled: boolean;
+  lastCheckedAt: number;
+  lastError: string;
+};
+
 type NexusDeviceApi = {
   getSettings?: () => string;
   updateSettings?: (backAction: string, sensitivity: string, keepScreenAwake: boolean, exitMode: string, hapticFeedback: boolean, textScale: number) => void;
@@ -34,6 +49,9 @@ type NexusDeviceApi = {
   syncNotificationSession?: (userId: string, token: string, apiBase: string, seenIdsJson: string) => void;
   markNotificationsSeen?: (idsJson: string) => void;
   clearNotificationSession?: () => void;
+  getUpdateState?: () => string;
+  checkForAppUpdates?: (force: boolean) => void;
+  installAppUpdate?: () => boolean;
 };
 
 function nexusBridge(): NexusDeviceApi | undefined {
@@ -144,6 +162,33 @@ export function clearNativeNotificationSession() {
   } catch {}
 }
 
+export function getMobileUpdateState(): MobileUpdateState | null {
+  if (!isNativeApp()) return null;
+  try {
+    const raw = nexusBridge()?.getUpdateState?.();
+    if (!raw) return null;
+    return JSON.parse(raw) as MobileUpdateState;
+  } catch {
+    return null;
+  }
+}
+
+export function checkMobileAppUpdates(force = true) {
+  if (!isNativeApp()) return;
+  try {
+    nexusBridge()?.checkForAppUpdates?.(force);
+  } catch {}
+}
+
+export function installMobileAppUpdate(): boolean {
+  if (!isNativeApp()) return false;
+  try {
+    return Boolean(nexusBridge()?.installAppUpdate?.());
+  } catch {
+    return false;
+  }
+}
+
 export function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
   if (nexusBridge()) return true;
@@ -194,6 +239,17 @@ let activeRole = '';
 export function setActiveRole(role: string) { activeRole = role; }
 let refresh: Promise<Session> | undefined;
 
+function retryAfterDelayMs(response: Response, attempt: number): number {
+  const raw = response.headers.get('retry-after');
+  if (raw) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.min(8000, secs * 1000);
+    const until = Date.parse(raw);
+    if (Number.isFinite(until)) return Math.min(8000, Math.max(300, until - Date.now()));
+  }
+  return Math.min(6000, 600 * 2 ** attempt + Math.floor(Math.random() * 350));
+}
+
 async function request(path: string, method: string, data?: unknown, signal?: AbortSignal) {
   return fetch(getApiOrigin() + path, {
     method, credentials: 'include', signal, headers: { ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(activeRole ? { 'X-Nexus-Role': activeRole } : {}) },
@@ -203,14 +259,23 @@ async function request(path: string, method: string, data?: unknown, signal?: Ab
 async function checked(response: Response) {
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
+    if (response.status === 429) {
+      throw new Error(error.message || 'Server is temporarily busy (429). Please wait a moment and try again.');
+    }
     throw new Error(Array.isArray(error.message) ? error.message.join(', ') : error.message || 'Request failed (' + response.status + ')');
   }
   return response;
 }
 export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
+  const upperMethod = method.toUpperCase();
+  const canRetry429 = upperMethod === 'GET' || upperMethod === 'HEAD';
   let response = await request(path, method, data);
   if (response.status === 401 && !path.startsWith('/auth/')) {
     await restore();
+    response = await request(path, method, data);
+  }
+  for (let attempt = 0; canRetry429 && response.status === 429 && attempt < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, retryAfterDelayMs(response, attempt)));
     response = await request(path, method, data);
   }
   return (await checked(response)).json();

@@ -230,11 +230,25 @@ export class AuthController {
       [identity, data.identifier]
     );
     const target = digest(identity);
+    let cutoffMs = Date.now() - 900_000;
+    if (user?.id) {
+      const lastOk = await this.db.queryOne<{ lastOk: Date | string | null }>(
+        `SELECT MAX("createdAt") AS "lastOk" FROM "Audit" WHERE "action" = 'LOGIN' AND "actorId" = $1 AND "createdAt" >= $2`,
+        [user.id, new Date(cutoffMs)]
+      );
+      if (lastOk?.lastOk) {
+        const okMs = new Date(lastOk.lastOk).getTime();
+        if (Number.isFinite(okMs) && okMs > cutoffMs) cutoffMs = okMs;
+      }
+    }
     const failRow = await this.db.queryOne<{ cnt: string }>(
       `SELECT COUNT(*)::text AS "cnt" FROM "Audit" WHERE "action" IN ('LOGIN_FAILED', 'LOGIN_2FA_FAILED') AND "target" = $1 AND "createdAt" >= $2`,
-      [target, new Date(Date.now() - 900_000)]
+      [target, new Date(cutoffMs)]
     );
-    if (Number(failRow?.cnt ?? 0) >= 8) throw new HttpException('Retry after 15 minutes', 429);
+    if (Number(failRow?.cnt ?? 0) >= 10) {
+      response.setHeader('Retry-After', '900');
+      throw new HttpException('Too many failed sign-in attempts. Please wait 15 minutes and try again.', 429);
+    }
     const valid = await verify(user?.password ?? await this.dummyPassword, data.password);
     if (!valid || !user?.active) {
       await this.db.execute(

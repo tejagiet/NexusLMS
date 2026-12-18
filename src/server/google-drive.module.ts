@@ -436,7 +436,7 @@ export class GoogleDriveService {
     account: StorageAccountRow,
     url: string,
     init: RequestInit & { signal?: AbortSignal } = {},
-    maxAttempts = 3
+    maxAttempts = 5
   ): Promise<globalThis.Response> {
     let lastError: unknown;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -447,13 +447,15 @@ export class GoogleDriveService {
         const response = await fetch(url, { ...init, headers });
         if (response.status === 401 && attempt === 0) {
           this.accessTokenCache.delete(account.id);
-    this.invalidateAccountCache();
+          this.invalidateAccountCache();
           continue;
         }
         if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts - 1) {
           this.googleApiErrors += 1;
-          const jitter = Math.floor(Math.random() * 250);
-          const delayMs = Math.min(4000, 350 * 2 ** attempt + jitter);
+          const retryHeader = Number(response.headers.get('retry-after') ?? '');
+          const retryHeaderMs = Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader * 1000 : 0;
+          const jitter = Math.floor(Math.random() * 350);
+          const delayMs = Math.min(8000, Math.max(retryHeaderMs, 400 * 2 ** attempt) + jitter);
           await new Promise(resolve => setTimeout(resolve, delayMs));
           continue;
         }

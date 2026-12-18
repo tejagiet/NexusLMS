@@ -7,8 +7,11 @@ import { useAcademicContext } from './academic-context';
 import {
   academicDate,
   api,
+  checkMobileAppUpdates,
   exitMobileApp,
   getMobileSettings,
+  getMobileUpdateState,
+  installMobileAppUpdate,
   isNativeApp,
   label,
   login,
@@ -17,6 +20,7 @@ import {
   type MobileBackAction,
   type MobileExitMode,
   type MobileSensitivity,
+  type MobileUpdateState,
   parseClientStudentPin,
   requestMobileBackgroundActivity,
   requestMobileNotificationPermission,
@@ -60,7 +64,12 @@ const StudentResultsPortal = lazy(() => import('./portals').then(m => ({ default
 const client = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: false,
+      retry: (failureCount, error) => {
+        if (failureCount >= 2) return false;
+        const msg = error instanceof Error ? error.message : String(error ?? '');
+        return /\b429\b|temporarily busy|too many requests|network|fetch/i.test(msg);
+      },
+      retryDelay: attempt => Math.min(8000, 1000 * 2 ** attempt),
       staleTime: 60_000,
       gcTime: 10 * 60_000,
       refetchOnWindowFocus: false
@@ -100,11 +109,11 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.0 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.2 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
-            physical notebook verification tracking, and customizable swipe sensitivity.
+            automatic background app updates, physical notebook verification tracking, and customizable swipe sensitivity.
           </p>
           <a className="hero-button" href="/downloads/NEXUS-LMS.apk" download="NEXUS-LMS.apk">
             <Download size={18} /> Download NEXUS-LMS.apk
@@ -118,6 +127,7 @@ function DownloadApkPage() {
           <h3><CheckCircle2 size={17} /> Included mobile features</h3>
           <ul className="list">
             <li><ShieldCheck size={16} /> Direct sign-in into your NEXUS LMS workspace</li>
+            <li><Download size={16} /> Automatic in-app APK update detection, background download, and one-tap install</li>
             <li><Bell size={16} /> High-priority heads-up push alerts for academic notices &amp; verification</li>
             <li><Settings size={16} /> Swipe double-to-exit / minimize guard, edge sensitivity, haptics &amp; text scale</li>
             <li><Lock size={16} /> Fixed locked bottom navigation bar &amp; persistent keep-screen-awake option</li>
@@ -138,13 +148,20 @@ function DownloadApkPage() {
 
 function MobileBehaviourSettings() {
   const [settings, setSettings] = useState(() => getMobileSettings());
+  const [updateState, setUpdateState] = useState<MobileUpdateState | null>(() => getMobileUpdateState());
   const [saved, setSaved] = useState(false);
   useEffect(() => {
     if (!isNativeApp()) return;
-    const refresh = () => setSettings(getMobileSettings());
+    const refresh = () => {
+      setSettings(getMobileSettings());
+      setUpdateState(getMobileUpdateState());
+    };
+    const onUpdate = (next: MobileUpdateState) => setUpdateState(next);
+    (window as { __nexusOnAppUpdate?: (state: MobileUpdateState) => void }).__nexusOnAppUpdate = onUpdate;
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
+      delete (window as { __nexusOnAppUpdate?: (state: MobileUpdateState) => void }).__nexusOnAppUpdate;
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
@@ -261,6 +278,14 @@ function MobileBehaviourSettings() {
             Allow Background Activity
           </button>
         )}
+        <button type="button" className="secondary" onClick={() => checkMobileAppUpdates(true)}>
+          <Download size={14} /> {updateState?.downloading ? 'Checking for updates…' : 'Check App Updates'}
+        </button>
+        {updateState?.updateAvailable && (
+          <button type="button" className="primary" onClick={() => installMobileAppUpdate()}>
+            Install v{updateState.remoteVersionName} Update
+          </button>
+        )}
         <button type="button" className="secondary" onClick={() => minimizeMobileApp()}>
           Minimize App
         </button>
@@ -268,6 +293,17 @@ function MobileBehaviourSettings() {
           Exit App
         </button>
       </div>
+      {updateState && (
+        <small className="muted">
+          Installed v{updateState.installedVersionName} (build {updateState.installedVersionCode}) ·{' '}
+          {updateState.downloading
+            ? 'Checking / downloading latest mobile release automatically…'
+            : updateState.updateAvailable
+              ? `Update v${updateState.remoteVersionName} ready${updateState.releaseNotes ? `: ${updateState.releaseNotes}` : ''}`
+              : 'Auto-updates enabled · App is up to date.'}
+          {updateState.lastError ? ` (${updateState.lastError})` : ''}
+        </small>
+      )}
       {saved && <small className="success">Mobile control settings updated.</small>}
     </section>
   );
@@ -755,7 +791,8 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
   const notificationsQuery = useQuery({
     queryKey: ['my-notifications', user.id],
     queryFn: () => api<{ id: string; kind: string; title: string; message: string; readAt: string | null }[]>('/notifications'),
-    refetchInterval: 8_000
+    refetchInterval: () => (typeof document !== 'undefined' && document.visibilityState === 'visible' ? 30_000 : 120_000),
+    refetchIntervalInBackground: false
   });
   const unreadNotifCount = (notificationsQuery.data ?? []).filter(item => !item.readAt).length;
   const [notifPermTick, setNotifPermTick] = useState(0);
@@ -773,10 +810,17 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
     };
   }, [user.id]);
 
+  const refetchNotificationsRef = useRef(notificationsQuery.refetch);
+  refetchNotificationsRef.current = notificationsQuery.refetch;
+  const lastVisibleSyncRef = useRef(0);
+
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void notificationsQuery.refetch();
+        const now = Date.now();
+        if (now - lastVisibleSyncRef.current < 10_000) return;
+        lastVisibleSyncRef.current = now;
+        void refetchNotificationsRef.current();
       }
     };
     window.addEventListener('focus', onVisible);
@@ -785,7 +829,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [notificationsQuery]);
+  }, []);
 
   useEffect(() => {
     if (!isNativeApp() || !notificationsQuery.data?.length) return;

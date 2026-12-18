@@ -112,7 +112,12 @@ function audienceLabel(value?: string) {
 export function Notices({ student, userId }: { student: boolean; userId: string }) {
   const client = useQueryClient();
   const query = useQuery({ queryKey: ['notices'], queryFn: () => api<Notice[]>('/academic-notices') });
-  const inbox = useQuery({ queryKey: ['my-notifications', userId], queryFn: () => api<DispatchedNotification[]>('/notifications'), refetchInterval: 15_000 });
+  const inbox = useQuery({
+    queryKey: ['my-notifications', userId],
+    queryFn: () => api<DispatchedNotification[]>('/notifications'),
+    refetchInterval: () => (typeof document !== 'undefined' && document.visibilityState === 'visible' ? 30_000 : false),
+    refetchIntervalInBackground: false
+  });
   const alerts = useQuery({ queryKey: ['daily-alerts'], queryFn: () => api<StudentAlert[]>('/daily-learning/notifications'), enabled: student });
   const sectionsQ = useQuery({ queryKey: ['dispatch-sections'], queryFn: () => api<{ id: string; name: string; semester: string; branchName?: string; branch?: { name: string } }[]>('/academics/sections'), enabled: !student });
 

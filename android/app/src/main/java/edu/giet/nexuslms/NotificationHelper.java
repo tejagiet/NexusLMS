@@ -44,9 +44,19 @@ final class NotificationHelper {
     private static final String KEY_TOKEN = "notifToken";
     private static final String KEY_API_BASE = "notifApiBase";
     private static final String KEY_SEEN_IDS = "notifSeenIds";
-    private static final String DEFAULT_API_BASE = "https://nexusgpoly.in/api";
-    private static final long ALARM_INTERVAL_MS = 120_000L;
+    private static final String KEY_BACKOFF_UNTIL = "notifBackoffUntilMs";
+    static final String DEFAULT_API_BASE = "https://nexusgpoly.in/api";
+    private static final long ALARM_INTERVAL_MS = 180_000L;
     private static final int ALARM_REQ_CODE = 4401;
+
+    static String resolveApiBase(Context context) {
+        String apiBase = prefs(context).getString(KEY_API_BASE, DEFAULT_API_BASE);
+        if (apiBase == null || !apiBase.startsWith("https://") || apiBase.contains("lms.gietpoly.in")) {
+            apiBase = DEFAULT_API_BASE;
+            prefs(context).edit().putString(KEY_API_BASE, DEFAULT_API_BASE).apply();
+        }
+        return apiBase.replaceAll("/+$", "");
+    }
 
     private NotificationHelper() {}
 
@@ -110,7 +120,7 @@ final class NotificationHelper {
     }
 
     static void saveSession(Context context, String userId, String token, String apiBase, String seenIdsJson) {
-        String cleanBase = apiBase != null && apiBase.startsWith("https://")
+        String cleanBase = apiBase != null && apiBase.startsWith("https://") && !apiBase.contains("lms.gietpoly.in")
             ? apiBase.replaceAll("/+$", "")
             : DEFAULT_API_BASE;
         prefs(context).edit()
@@ -184,7 +194,9 @@ final class NotificationHelper {
         AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
         PendingIntent pi = alarmIntent(appCtx);
-        long triggerAt = SystemClock.elapsedRealtime() + ALARM_INTERVAL_MS;
+        long backoffUntil = prefs(appCtx).getLong(KEY_BACKOFF_UNTIL, 0L);
+        long delayMs = Math.max(ALARM_INTERVAL_MS, backoffUntil - System.currentTimeMillis());
+        long triggerAt = SystemClock.elapsedRealtime() + delayMs;
         am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
     }
 
@@ -250,9 +262,9 @@ final class NotificationHelper {
         String token = p.getString(KEY_TOKEN, "");
         if (token == null || token.isEmpty()) return 0;
         if (!isNotificationsGranted(context)) return 0;
+        if (System.currentTimeMillis() < p.getLong(KEY_BACKOFF_UNTIL, 0L)) return 0;
 
-        String apiBase = p.getString(KEY_API_BASE, DEFAULT_API_BASE);
-        if (apiBase == null || !apiBase.startsWith("https://")) apiBase = DEFAULT_API_BASE;
+        String apiBase = resolveApiBase(context);
 
         HttpURLConnection conn = null;
         try {
@@ -270,10 +282,25 @@ final class NotificationHelper {
                 clearSession(context);
                 return 0;
             }
+            if (code == 429) {
+                long retryMs = 600_000L;
+                String retryHeader = conn.getHeaderField("Retry-After");
+                if (retryHeader != null) {
+                    try {
+                        long secs = Long.parseLong(retryHeader.trim());
+                        if (secs > 0) retryMs = Math.max(60_000L, Math.min(3_600_000L, secs * 1000L));
+                    } catch (NumberFormatException ignored) {}
+                }
+                p.edit().putLong(KEY_BACKOFF_UNTIL, System.currentTimeMillis() + retryMs).apply();
+                Log.w(TAG, "Notification feed rate-limited (429); backing off for " + (retryMs / 1000L) + "s");
+                return 0;
+            }
             if (code < 200 || code >= 300) {
                 Log.w(TAG, "Notification feed returned HTTP " + code);
                 return 0;
             }
+            p.edit().remove(KEY_BACKOFF_UNTIL).apply();
+            AppUpdateHelper.checkInBackground(context, false, false);
 
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {

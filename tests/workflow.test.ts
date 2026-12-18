@@ -829,6 +829,23 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     const plainLogin = await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'password123' }).expect(201);
     assert.ok(plainLogin.body.token);
     assert.equal(plainLogin.body.requiresTwoFactor, undefined);
+
+    // Mobile auto-update version manifest endpoint
+    const mobileVer = await api.get('/api/mobile/version').expect(200);
+    assert.equal(mobileVer.body.versionCode, 9);
+    assert.equal(mobileVer.body.versionName, '1.6.2');
+    assert.match(mobileVer.body.apkUrl, /\/downloads\/NEXUS-LMS\.apk$/);
+
+    // Failed login count clears on successful login instead of triggering spurious 429 later
+    for (let i = 0; i < 6; i++) {
+      await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'wrongpass' }).expect(401);
+    }
+    await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'password123' }).expect(201);
+    for (let i = 0; i < 6; i++) {
+      await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'wrongpass' }).expect(401);
+    }
+    const postRecoveryLogin = await api.post('/api/auth/login').send({ identifier: 'kavitha@giet.invalid', password: 'password123' }).expect(201);
+    assert.ok(postRecoveryLogin.body.token);
   } finally {
     await app.close();
     await server.stop();

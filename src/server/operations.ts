@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { hash } from '@node-rs/argon2';
 import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
@@ -94,6 +96,15 @@ const studentRegistration = z.object({
   academicYear: optionalSheetText(40)
 }).strict();
 
+const DEFAULT_MOBILE_RELEASE = {
+  appId: 'edu.giet.nexuslms',
+  versionCode: 9,
+  versionName: '1.6.2',
+  apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
+  releaseNotes: 'Automatic app updates, nexusgpoly.in domain sync, G branding, Google Authenticator 2FA, and HTTP 429 stability improvements.',
+  mandatory: false
+};
+
 @Controller()
 export class OperationsController {
   constructor(@Inject(Db) private readonly db: Db) {}
@@ -102,6 +113,52 @@ export class OperationsController {
   async health() {
     await this.db.healthCheck();
     return { status: 'ok' };
+  }
+
+  @Get('mobile/version')
+  async mobileVersion(@Req() req: AuthRequest) {
+    let manifest: Record<string, unknown> = { ...DEFAULT_MOBILE_RELEASE };
+    for (const candidate of [
+      join(process.cwd(), 'public', 'downloads', 'apk-manifest.json'),
+      join(process.cwd(), 'dist', 'downloads', 'apk-manifest.json')
+    ]) {
+      try {
+        const raw = await readFile(candidate, 'utf8');
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        manifest = { ...manifest, ...parsed };
+        break;
+      } catch {}
+    }
+
+    let apkSizeBytes: number | null = null;
+    for (const apkCandidate of [
+      join(process.cwd(), 'public', 'downloads', 'NEXUS-LMS.apk'),
+      join(process.cwd(), 'dist', 'downloads', 'NEXUS-LMS.apk')
+    ]) {
+      try {
+        const info = await stat(apkCandidate);
+        if (info.isFile()) {
+          apkSizeBytes = info.size;
+          break;
+        }
+      } catch {}
+    }
+
+    const reqHostRaw = req.headers['x-forwarded-host'] ?? req.headers.host;
+    const reqHost = Array.isArray(reqHostRaw) ? reqHostRaw[0] : reqHostRaw;
+    const hostClean = reqHost?.split(',')[0]?.trim();
+    const protoRaw = req.headers['x-forwarded-proto'];
+    const proto = (Array.isArray(protoRaw) ? protoRaw[0] : protoRaw)?.split(',')[0]?.trim() || 'https';
+    const configuredBase = (process.env.FRONTEND_URL || 'https://nexusgpoly.in').replace(/\/+$/, '');
+    const publicBase = hostClean && !/^(localhost|127\.0\.0\.1)/i.test(hostClean) && !/lms\.gietpoly\.in/i.test(hostClean)
+      ? `${proto}://${hostClean}`
+      : (configuredBase.includes('lms.gietpoly.in') ? 'https://nexusgpoly.in' : configuredBase);
+
+    return {
+      ...manifest,
+      apkUrl: `${publicBase}/downloads/NEXUS-LMS.apk`,
+      apkSizeBytes
+    };
   }
 
   @UseGuards(AuthGuard)
