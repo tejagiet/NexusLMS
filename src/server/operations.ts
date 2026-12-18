@@ -98,10 +98,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 13,
-  versionName: '1.6.6',
+  versionCode: 14,
+  versionName: '1.6.7',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Restored full Capacitor runtime compatibility in signed production release build (v1.6.6).',
+  releaseNotes: 'Added Administration Contact Mails inbox and refined web/mobile navigation (v1.6.7).',
   mandatory: false
 };
 
@@ -231,8 +231,14 @@ export class OperationsController {
     const fullBody = `[${data.category}] From ${senderLine}: ${data.message}`;
     const snippet = fullBody.length > 260 ? fullBody.slice(0, 257) + '...' : fullBody;
     const title = `Support · ${data.subject}`.slice(0, 160);
+    const contactId = randomUUID();
 
     await this.db.transaction(async tx => {
+      await tx.execute(
+        `INSERT INTO "contact_messages" ("id", "sender_id", "department_id", "category", "subject", "message", "callback_mobile", "status")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN')`,
+        [contactId, actor.id, actor.departmentId ?? null, data.category, data.subject, data.message, data.mobile ?? null]
+      );
       if (recipients.length) {
         const ids = recipients.map(() => randomUUID());
         const userIds = recipients.map(r => r.id);
@@ -245,7 +251,7 @@ export class OperationsController {
             userIds.map(() => 'SUPPORT_REQUEST'),
             userIds.map(() => title),
             userIds.map(() => snippet),
-            userIds.map(() => '/notices'),
+            userIds.map(() => '/admin/contact'),
             userIds.map(() => actor.id)
           ]
         );
@@ -256,7 +262,109 @@ export class OperationsController {
       );
     });
 
-    return { ok: true, recipientsNotified: recipients.length };
+    return { ok: true, id: contactId, recipientsNotified: recipients.length };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('admin/contact-messages')
+  async adminContactMessages(@Req() req: AuthRequest) {
+    const scopeAuth = assertManageAuthority(userFrom(req));
+    const whereClause = scopeAuth.top ? '' : `WHERE cm."department_id" = $1`;
+    const params = scopeAuth.top ? [] : [scopeAuth.departmentId];
+    return this.db.queryAll<{
+      id: string;
+      category: string;
+      subject: string;
+      message: string;
+      callbackMobile: string | null;
+      status: string;
+      adminReply: string | null;
+      reviewedAt: Date | null;
+      createdAt: Date;
+      senderId: string;
+      senderName: string;
+      senderEmail: string;
+      senderPin: string | null;
+      senderEmployeeId: string | null;
+      senderMobile: string | null;
+      senderRole: string;
+      departmentName: string | null;
+      reviewedByName: string | null;
+    }>(
+      `SELECT cm."id", cm."category", cm."subject", cm."message",
+              cm."callback_mobile" AS "callbackMobile", cm."status",
+              cm."admin_reply" AS "adminReply", cm."reviewed_at" AS "reviewedAt", cm."created_at" AS "createdAt",
+              cm."sender_id" AS "senderId", u."name" AS "senderName", u."email" AS "senderEmail",
+              u."pin" AS "senderPin", u."employeeId" AS "senderEmployeeId", u."mobile" AS "senderMobile",
+              u."roles"[1]::text AS "senderRole",
+              d."name" AS "departmentName",
+              r."name" AS "reviewedByName"
+       FROM "contact_messages" cm
+       JOIN "User" u ON u."id" = cm."sender_id"
+       LEFT JOIN "Department" d ON d."id" = COALESCE(cm."department_id", u."departmentId")
+       LEFT JOIN "User" r ON r."id" = cm."reviewed_by"
+       ${whereClause}
+       ORDER BY CASE cm."status" WHEN 'OPEN' THEN 0 WHEN 'REVIEWED' THEN 1 ELSE 2 END, cm."created_at" DESC
+       LIMIT 200`,
+      params
+    );
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('admin/contact-messages/:id')
+  async updateContactMessage(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const scopeAuth = assertManageAuthority(userFrom(req));
+    const actor = userFrom(req);
+    const cleanId = input(identifier, id);
+    const data = input(z.object({
+      status: z.enum(['OPEN', 'REVIEWED', 'RESOLVED']),
+      adminReply: z.union([z.string().trim().max(2000), z.null()]).optional()
+    }).strict(), body);
+
+    const existing = await this.db.queryOne<{
+      id: string; senderId: string; departmentId: string | null; subject: string;
+    }>(
+      `SELECT "id", "sender_id" AS "senderId", "department_id" AS "departmentId", "subject"
+       FROM "contact_messages" WHERE "id" = $1 LIMIT 1`,
+      [cleanId]
+    );
+    if (!existing) throw new NotFoundException('Contact message not found');
+    if (!scopeAuth.top && existing.departmentId !== scopeAuth.departmentId) {
+      throw new ForbiddenException();
+    }
+
+    const replyText = data.adminReply !== undefined ? (data.adminReply?.trim() || null) : undefined;
+    return this.db.transaction(async tx => {
+      const updated = await tx.queryOne<{
+        id: string; status: string; adminReply: string | null; reviewedAt: Date | null;
+      }>(
+        `UPDATE "contact_messages"
+         SET "status" = $2,
+             "admin_reply" = CASE WHEN $3::boolean THEN $4 ELSE "admin_reply" END,
+             "reviewed_by" = CASE WHEN $2 = 'OPEN' THEN NULL ELSE $5 END,
+             "reviewed_at" = CASE WHEN $2 = 'OPEN' THEN NULL ELSE NOW() END
+         WHERE "id" = $1
+         RETURNING "id", "status", "admin_reply" AS "adminReply", "reviewed_at" AS "reviewedAt"`,
+        [cleanId, data.status, replyText !== undefined, replyText ?? null, actor.id]
+      );
+
+      if (data.status !== 'OPEN' || replyText) {
+        const msg = replyText
+          ? `${actor.name} replied: ${replyText.slice(0, 220)}`
+          : `Your support message "${existing.subject}" was marked ${data.status.toLowerCase()} by ${actor.name}.`;
+        await tx.execute(
+          `INSERT INTO "notifications" ("id", "user_id", "kind", "title", "message", "link", "sender_id")
+           VALUES ($1, $2, 'SUPPORT_REPLY', $3, $4, '/contact', $5)`,
+          [randomUUID(), existing.senderId, `Response · ${existing.subject}`.slice(0, 160), msg, actor.id]
+        );
+      }
+
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'UPDATE_CONTACT_MESSAGE', $3)`,
+        [randomUUID(), actor.id, `${cleanId}:${data.status}`]
+      );
+      return updated;
+    });
   }
 
   @UseGuards(AuthGuard)

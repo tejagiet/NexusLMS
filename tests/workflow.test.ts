@@ -834,11 +834,11 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
 
     // Mobile auto-update version manifest endpoint
     const mobileVer = await api.get('/api/mobile/version').expect(200);
-    assert.equal(mobileVer.body.versionCode, 13);
-    assert.equal(mobileVer.body.versionName, '1.6.6');
+    assert.equal(mobileVer.body.versionCode, 14);
+    assert.equal(mobileVer.body.versionName, '1.6.7');
     assert.match(mobileVer.body.apkUrl, /\/downloads\/NEXUS-LMS\.apk$/);
 
-    // Contact directory & support message endpoints
+    // Contact directory & support message endpoints + Administration inbox
     const contactDir = await auth(api.get('/api/contact/directory'), { token: 'Bearer ' + pinStudLogin.body.token }).expect(200);
     assert.equal(contactDir.body.institution, 'GIET Polytechnic College');
     assert.ok(Array.isArray(contactDir.body.contacts));
@@ -849,7 +849,17 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
       mobile: '9876509988'
     }).expect(201);
     assert.equal(contactMsg.body.ok, true);
+    assert.ok(contactMsg.body.id);
     assert.ok(contactMsg.body.recipientsNotified >= 1);
+
+    const adminInbox = await auth(api.get('/api/admin/contact-messages'), principal).expect(200);
+    assert.ok(adminInbox.body.some((m: { id: string; subject: string; status: string }) => m.id === contactMsg.body.id && m.status === 'OPEN'));
+    const resolvedMail = await auth(api.patch(`/api/admin/contact-messages/${contactMsg.body.id}`), principal).send({
+      status: 'RESOLVED',
+      adminReply: 'Release v1.6.7 is active and verified.'
+    }).expect(200);
+    assert.equal(resolvedMail.body.status, 'RESOLVED');
+    assert.equal(resolvedMail.body.adminReply, 'Release v1.6.7 is active and verified.');
 
     // Failed login count clears on successful login instead of triggering spurious 429 later
     for (let i = 0; i < 6; i++) {

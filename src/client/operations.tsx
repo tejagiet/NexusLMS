@@ -1,7 +1,7 @@
 import { Link, useParams } from 'react-router-dom';
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CheckCircle2, Download, Edit3, FileSpreadsheet, FolderTree, HardDrive, Layers, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import { Building2, CheckCircle2, Download, Edit3, FileSpreadsheet, FolderTree, HardDrive, Layers, Mail, Phone, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { academicDate, academicDeadline, api, label } from './api';
 import { GoogleDriveStorageDashboard } from './google-drive';
 import type { CourseDetail, StudentAlert } from './types';
@@ -809,6 +809,27 @@ function AcademicStructure({ data, isPending, error, isTopExec, onRefresh }: {
   );
 }
 
+type AdminContactMessage = {
+  id: string;
+  category: string;
+  subject: string;
+  message: string;
+  callbackMobile: string | null;
+  status: 'OPEN' | 'REVIEWED' | 'RESOLVED';
+  adminReply: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  senderId: string;
+  senderName: string;
+  senderEmail: string;
+  senderPin: string | null;
+  senderEmployeeId: string | null;
+  senderMobile: string | null;
+  senderRole: string;
+  departmentName: string | null;
+  reviewedByName: string | null;
+};
+
 export function Administration({ userId, role = 'ADMIN' }: { userId: string; role?: string }) {
   const { view } = useParams();
   const isTopExec = ['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL'].includes(role);
@@ -817,6 +838,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
     'academic-structure': { title: 'Academic structure', icon: Building2, desc: 'Configure and manage departments, branches, and class sections across the institution.' },
     faculty: { title: 'Faculty & Management', icon: UserPlus, desc: 'Onboard, edit, and manage lecturers, lab technicians, HODs, and management officers.' },
     accounts: { title: 'All User Accounts', icon: Users, desc: 'Create, edit, activate/deactivate, reset passwords, or delete any user account.' },
+    contact: { title: 'Contact Mails', icon: Mail, desc: 'Receive, track, and respond to student and faculty support mails sent from Contact.' },
     storage: { title: 'Storage', icon: HardDrive, desc: 'Monitor Google Drive, Backblaze, or local media capacity and clean up expired reservations.' }
   } as const;
   const activeKey = (view && view in pages ? view : 'academic-structure') as keyof typeof pages;
@@ -826,7 +848,13 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   const client = useQueryClient();
   const structure = useQuery({ queryKey: ['academic-structure'], queryFn: () => api<AcademicDepartment[]>('/admin/academic-structure') });
   const users = useQuery({ queryKey: ['users'], queryFn: () => api<AdminUser[]>('/admin/users') });
+  const contactMessagesQ = useQuery({ queryKey: ['admin-contact-messages'], queryFn: () => api<AdminContactMessage[]>('/admin/contact-messages') });
   const storage = useQuery({ queryKey: ['storage'], queryFn: () => api<StorageUsage>('/storage/usage') });
+
+  const [contactQuery, setContactQuery] = useState('');
+  const [contactStatusFilter, setContactStatusFilter] = useState('');
+  const [contactReplyDrafts, setContactReplyDrafts] = useState<Record<string, string>>({});
+  const [contactBusyId, setContactBusyId] = useState<string | null>(null);
 
   const [facultyQuery, setFacultyQuery] = useState('');
   const [facultyRole, setFacultyRole] = useState('');
@@ -862,7 +890,32 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
     () => allUsers.filter(u => u.roles.some(r => r !== 'STUDENT')),
     [allUsers]
   );
-  const activeAccountsCount = allUsers.filter(u => u.active).length;
+  const openContactCount = (contactMessagesQ.data ?? []).filter(m => m.status === 'OPEN').length;
+  const filteredContactMessages = useMemo(() => {
+    const q = contactQuery.trim().toLowerCase();
+    return (contactMessagesQ.data ?? []).filter(m => {
+      if (contactStatusFilter && m.status !== contactStatusFilter) return false;
+      if (!q) return true;
+      return [
+        m.subject,
+        m.category,
+        m.message,
+        m.senderName,
+        m.senderEmail,
+        m.senderPin ?? '',
+        m.senderEmployeeId ?? '',
+        m.departmentName ?? ''
+      ].join(' ').toLowerCase().includes(q);
+    });
+  }, [contactMessagesQ.data, contactQuery, contactStatusFilter]);
+
+  const badgeForAdminTab = (path: string) => {
+    if (path === 'academic-structure') return `${deptCount} depts`;
+    if (path === 'faculty') return `${facultyUsers.length} staff`;
+    if (path === 'accounts') return `${allUsers.length} users`;
+    if (path === 'contact') return openContactCount > 0 ? `${openContactCount} open` : `${(contactMessagesQ.data ?? []).length} mails`;
+    return storage.data ? `${storagePct}% used` : 'Quota';
+  };
 
   const filteredFaculty = useMemo(() => {
     const q = facultyQuery.trim().toLowerCase();
@@ -914,7 +967,8 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
             <span><Building2 size={14} /> {deptCount} departments · {branchCount} branches</span>
             <span><Layers size={14} /> {sectionCount} class sections</span>
             <span><UserCheck size={14} /> {facultyUsers.length} staff &amp; management</span>
-            <span><Users size={14} /> {activeAccountsCount}/{allUsers.length} active accounts</span>
+            <span><Users size={14} /> {allUsers.filter(u => u.active).length}/{allUsers.length} active accounts</span>
+            <span><Mail size={14} /> {openContactCount} open contact mails</span>
             <span><HardDrive size={14} /> {storage.data ? `${formatBytes(usedBytes)} (${storagePct}%)` : 'Storage loading'}</span>
           </div>
         </div>
@@ -923,16 +977,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
       <nav className="admin-nav-grid" aria-label="Administration sections">
         {Object.entries(pages).map(([path, meta]) => {
           const Icon = meta.icon;
-          const badge =
-            path === 'academic-structure'
-              ? `${deptCount} depts`
-              : path === 'faculty'
-                ? `${facultyUsers.length} staff`
-                : path === 'accounts'
-                  ? `${allUsers.length} users`
-                  : storage.data
-                    ? `${storagePct}% used`
-                    : 'Quota';
+          const badge = badgeForAdminTab(path);
           return (
             <Link
               key={path}
@@ -1416,6 +1461,126 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
               )}
             </section>
           </div>
+        )}
+
+        {activeKey === 'contact' && (
+          <section className="panel stack">
+            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
+              <div className="profile-card-head" style={{ marginBottom: 0 }}>
+                <span className="profile-card-icon"><Mail size={18} /></span>
+                <div>
+                  <h3>Received Contact Mails ({filteredContactMessages.length})</h3>
+                  <small className="muted">Support &amp; inquiry mails submitted from the Contact page.</small>
+                </div>
+              </div>
+              <button type="button" className="secondary" onClick={() => void contactMessagesQ.refetch()}>
+                Refresh Inbox
+              </button>
+            </div>
+
+            <div className="toolbar" style={{ flexWrap: 'wrap' }}>
+              <input
+                type="search"
+                value={contactQuery}
+                onChange={e => setContactQuery(e.target.value)}
+                placeholder="Search subject, sender, PIN, or message…"
+              />
+              <select value={contactStatusFilter} onChange={e => setContactStatusFilter(e.target.value)}>
+                <option value="">All statuses</option>
+                <option value="OPEN">Open</option>
+                <option value="REVIEWED">Reviewed</option>
+                <option value="RESOLVED">Resolved</option>
+              </select>
+            </div>
+
+            <ErrorMessage error={contactMessagesQ.error} />
+            {contactMessagesQ.isPending ? <Loading /> : filteredContactMessages.length ? (
+              <div className="stack">
+                {filteredContactMessages.map(m => {
+                  const replyValue = contactReplyDrafts[m.id] ?? m.adminReply ?? '';
+                  const mobileContact = m.callbackMobile || m.senderMobile;
+                  const updateStatus = async (nextStatus: 'OPEN' | 'REVIEWED' | 'RESOLVED') => {
+                    setContactBusyId(m.id);
+                    try {
+                      await api(`/admin/contact-messages/${m.id}`, 'PATCH', {
+                        status: nextStatus,
+                        adminReply: replyValue.trim() ? replyValue.trim() : null
+                      });
+                      await contactMessagesQ.refetch();
+                    } finally {
+                      setContactBusyId(null);
+                    }
+                  };
+                  return (
+                    <article key={m.id} className="inset stack" style={{ gap: 10 }}>
+                      <div className="panel-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
+                        <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+                          <strong>{m.subject}</strong>
+                          <span className="pill">{m.category}</span>
+                          <span className={m.status === 'RESOLVED' ? 'status-pill status-published' : m.status === 'REVIEWED' ? 'status-pill status-approved' : 'status-pill status-pending_review'}>
+                            {label(m.status)}
+                          </span>
+                        </div>
+                        <small className="muted">{new Date(m.createdAt).toLocaleString()}</small>
+                      </div>
+
+                      <p style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{m.message}</p>
+
+                      <div className="inline" style={{ flexWrap: 'wrap', gap: 12 }}>
+                        <small className="muted">
+                          From <strong>{m.senderName}</strong> ({label(m.senderRole)}
+                          {m.senderPin ? ` · PIN ${m.senderPin}` : m.senderEmployeeId ? ` · ID ${m.senderEmployeeId}` : ''}
+                          {m.departmentName ? ` · ${m.departmentName}` : ''})
+                        </small>
+                        <a className="text-link" href={`mailto:${m.senderEmail}?subject=${encodeURIComponent(`Re: ${m.subject}`)}`}>
+                          <Mail size={14} /> {m.senderEmail}
+                        </a>
+                        {mobileContact && (
+                          <a className="text-link" href={`tel:${mobileContact}`}>
+                            <Phone size={14} /> {mobileContact}
+                          </a>
+                        )}
+                      </div>
+
+                      <div className="form-row" style={{ alignItems: 'end' }}>
+                        <label style={{ flex: 1 }}>
+                          Admin response / note (sent to user notifications)
+                          <input
+                            type="text"
+                            placeholder="Write a brief reply or resolution note…"
+                            value={replyValue}
+                            onChange={e => setContactReplyDrafts(prev => ({ ...prev, [m.id]: e.target.value }))}
+                          />
+                        </label>
+                        <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+                          {m.status !== 'REVIEWED' && (
+                            <button type="button" className="secondary" disabled={contactBusyId === m.id} onClick={() => void updateStatus('REVIEWED')}>
+                              Mark Reviewed
+                            </button>
+                          )}
+                          {m.status !== 'RESOLVED' ? (
+                            <button type="button" className="primary" disabled={contactBusyId === m.id} onClick={() => void updateStatus('RESOLVED')}>
+                              Mark Resolved
+                            </button>
+                          ) : (
+                            <button type="button" className="secondary" disabled={contactBusyId === m.id} onClick={() => void updateStatus('OPEN')}>
+                              Reopen
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {m.reviewedByName && m.reviewedAt && (
+                        <small className="muted">Last updated by {m.reviewedByName} on {new Date(m.reviewedAt).toLocaleString()}</small>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <Empty title="No contact mails received yet" />
+            )}
+          </section>
         )}
 
         {activeKey === 'storage' && (

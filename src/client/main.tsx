@@ -104,7 +104,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.6 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.7 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -176,7 +176,7 @@ function AppUpdatesPage() {
   const latest = versionQ.data;
   const installedCode = updateState?.installedVersionCode ?? null;
   const remoteCode = updateState?.remoteVersionCode ?? latest?.versionCode ?? null;
-  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.6';
+  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.7';
   const hasNewer = Boolean(native && installedCode !== null && remoteCode !== null && remoteCode > installedCode);
   const apkUrl = latest?.apkUrl || 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk';
   const sizeMb = latest?.apkSizeBytes ? `${(latest.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Ready';
@@ -1002,7 +1002,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
     { to: '/notices', name: student ? 'Notifications' : 'Academic notices', icon: Bell },
     ...(execRole ? [{ to: '/admin', name: role === 'ADMIN' ? 'Administration' : 'Users & Controls', icon: Settings }] : []),
     ...(facultyRole ? [{ to: '/students', name: 'Students', icon: UserCircle }, { to: '/students/analytics', name: 'Student analytics', icon: Activity }] : []),
-    { to: '/updates', name: 'App Updates', icon: Download },
+    ...(isNativeApp() ? [{ to: '/updates', name: 'App Updates', icon: Download }] : []),
     { to: '/contact', name: 'Contact', icon: Phone },
     ...(!isNativeApp() ? [{ to: '/download-apk', name: 'Download Android APK', icon: Smartphone }] : []),
     { to: '/profile', name: 'Profile', icon: UserCircle }
@@ -1066,7 +1066,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="/students/:id/profile" element={<StudentAcademicProfilePage/>}/>
       <Route path="/students/analytics" element={facultyRole ? <StudentAnalyticsPage/> : <Navigate to="/" replace/>}/>
       <Route path="/students" element={facultyRole ? <Students administrator={execRole}/> : <Navigate to="/" replace/>}/>
-      <Route path="/updates" element={<AppUpdatesPage/>}/>
+      {isNativeApp() && <Route path="/updates" element={<AppUpdatesPage/>}/>}
       <Route path="/contact" element={<ContactPage user={user}/>}/>
       <Route
         path="/profile"
