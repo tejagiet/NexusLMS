@@ -787,6 +787,8 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     assert.equal(pinProfile.body.pinDetails.branchCode, 'AI');
     assert.equal(pinProfile.body.pinDetails.pinNumber, '001');
     assert.equal(pinProfile.body.mobile, '9876509988');
+    assert.equal(pinProfile.body.totpEnabled, false);
+    await auth(api.post('/api/auth/2fa/setup'), { token: 'Bearer ' + pinStudLogin.body.token }).send({}).expect(403);
 
     // Staff profile mobile update + Google Authenticator TOTP QR setup, verification & 2FA login
     const staffLogin = await api.post('/api/auth/login').send({ identifier: autoStaffRes.body.employeeId, password: 'password123' }).expect(201);
@@ -832,8 +834,8 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
 
     // Mobile auto-update version manifest endpoint
     const mobileVer = await api.get('/api/mobile/version').expect(200);
-    assert.equal(mobileVer.body.versionCode, 9);
-    assert.equal(mobileVer.body.versionName, '1.6.2');
+    assert.equal(mobileVer.body.versionCode, 10);
+    assert.equal(mobileVer.body.versionName, '1.6.3');
     assert.match(mobileVer.body.apkUrl, /\/downloads\/NEXUS-LMS\.apk$/);
 
     // Failed login count clears on successful login instead of triggering spurious 429 later

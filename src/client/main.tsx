@@ -109,7 +109,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.2 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.3 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -446,7 +446,8 @@ function ProfilePage({
     queryFn: () =>
       api<{ enabled: boolean; verifiedAt: string | null; mobile: string | null; employeeId: string | null; pin: string | null }>(
         '/auth/2fa/status'
-      )
+      ),
+    enabled: !isStudent
   });
 
   const studentProfile = useQuery({
@@ -501,9 +502,11 @@ function ProfilePage({
                   <Building2 size={14} /> {cohortText}
                 </span>
               )}
-              <span>
-                <Lock size={14} /> {twoFactorEnabled ? '2FA Protected' : '2FA Optional'}
-              </span>
+              {!isStudent && (
+                <span>
+                  <Lock size={14} /> {twoFactorEnabled ? '2FA Protected' : '2FA Optional'}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -638,104 +641,104 @@ function ProfilePage({
         </section>
       </div>
 
-      <section className="panel stack profile-card">
-        <div className="panel-head" style={{ marginBottom: 0 }}>
-          <div className="profile-card-head" style={{ marginBottom: 0 }}>
-            <span className="profile-card-icon">
-              <ShieldCheck size={20} />
-            </span>
-            <div>
-              <h3>Google Authenticator (TOTP 2FA)</h3>
-              <small className="muted">Generate a QR code for Google Authenticator and require a 6-digit verification code on sign-in.</small>
-            </div>
-          </div>
-          <span className={twoFactorEnabled ? 'status-pill status-published' : 'status-pill status-draft'}>
-            {twoFactorEnabled ? 'Enabled' : 'Not configured'}
-          </span>
-        </div>
-
-        <ErrorMessage error={securityQ.error} />
-        {securityQ.isPending && <Loading />}
-
-        {!securityQ.isPending && !twoFactorEnabled && (
-          <div className="stack">
-            <div className="inline" style={{ flexWrap: 'wrap' }}>
-              <Action
-                run={async () => {
-                  const res = await api<{ secret: string; otpauthUri: string; qrDataUrl: string }>('/auth/2fa/setup', 'POST', {});
-                  setTotpSetup(res);
-                  setTotpVerifyMsg('');
-                }}
-              >
-                {totpSetup ? 'Regenerate QR Code' : 'Generate Google Authenticator QR'}
-              </Action>
-            </div>
-
-            {totpSetup && (
-              <div className="profile-2fa-grid">
-                <div className="profile-qr-box">
-                  <img src={totpSetup.qrDataUrl} alt="Google Authenticator QR code" width={196} height={196} />
-                </div>
-                <div className="stack">
-                  <div>
-                    <strong>1. Scan with Google Authenticator</strong>
-                    <small className="muted" style={{ display: 'block', marginTop: 2 }}>
-                      Or enter setup key manually: <code className="pin-badge">{totpSetup.secret}</code>
-                    </small>
-                  </div>
-                  <Form
-                    text="Verify & Enable 2FA"
-                    submit={async data => {
-                      await api('/auth/2fa/verify', 'POST', { code: String(data.get('code') ?? '') });
-                      setTotpSetup(null);
-                      setTotpVerifyMsg('Google Authenticator two-factor verification enabled.');
-                      await securityQ.refetch();
-                    }}
-                  >
-                    <Field name="code" title="2. Enter 6-digit code to verify" placeholder="123456" />
-                  </Form>
-                </div>
+      {!isStudent && (
+        <section className="panel stack profile-card">
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <div className="profile-card-head" style={{ marginBottom: 0 }}>
+              <span className="profile-card-icon">
+                <ShieldCheck size={20} />
+              </span>
+              <div>
+                <h3>Google Authenticator (TOTP 2FA)</h3>
+                <small className="muted">Generate a QR code for Google Authenticator and require a 6-digit verification code on sign-in.</small>
               </div>
-            )}
-          </div>
-        )}
-
-        {!securityQ.isPending && twoFactorEnabled && (
-          <div className="profile-grid">
-            <div className="inset stack">
-              <strong>Verify current Authenticator code</strong>
-              <Form
-                text="Verify 6-digit code"
-                submit={async data => {
-                  const res = await api<{ valid: boolean }>('/auth/2fa/verify-code', 'POST', {
-                    code: String(data.get('code') ?? '')
-                  });
-                  setTotpVerifyMsg(res.valid ? 'Code verified successfully.' : 'Invalid or expired 6-digit code.');
-                }}
-              >
-                <Field name="code" title="6-digit Authenticator code" placeholder="123456" />
-              </Form>
             </div>
-            <div className="inset stack">
-              <strong>Disable Google Authenticator</strong>
-              <Form
-                text="Disable 2FA"
-                submit={async data => {
-                  await api('/auth/2fa/disable', 'POST', { currentPassword: String(data.get('currentPassword') ?? '') });
-                  setTotpVerifyMsg('Two-factor authentication disabled.');
-                  await securityQ.refetch();
-                }}
-              >
-                <Field name="currentPassword" title="Confirm current password" type="password" />
-              </Form>
-            </div>
+            <span className={twoFactorEnabled ? 'status-pill status-published' : 'status-pill status-draft'}>
+              {twoFactorEnabled ? 'Enabled' : 'Not configured'}
+            </span>
           </div>
-        )}
 
-        {totpVerifyMsg && <small className="success">{totpVerifyMsg}</small>}
-      </section>
+          <ErrorMessage error={securityQ.error} />
+          {securityQ.isPending && <Loading />}
 
-      <MobileBehaviourSettings />
+          {!securityQ.isPending && !twoFactorEnabled && (
+            <div className="stack">
+              <div className="inline" style={{ flexWrap: 'wrap' }}>
+                <Action
+                  run={async () => {
+                    const res = await api<{ secret: string; otpauthUri: string; qrDataUrl: string }>('/auth/2fa/setup', 'POST', {});
+                    setTotpSetup(res);
+                    setTotpVerifyMsg('');
+                  }}
+                >
+                  {totpSetup ? 'Regenerate QR Code' : 'Generate Google Authenticator QR'}
+                </Action>
+              </div>
+
+              {totpSetup && (
+                <div className="profile-2fa-grid">
+                  <div className="profile-qr-box">
+                    <img src={totpSetup.qrDataUrl} alt="Google Authenticator QR code" width={196} height={196} />
+                  </div>
+                  <div className="stack">
+                    <div>
+                      <strong>1. Scan with Google Authenticator</strong>
+                      <small className="muted" style={{ display: 'block', marginTop: 2 }}>
+                        Or enter setup key manually: <code className="pin-badge">{totpSetup.secret}</code>
+                      </small>
+                    </div>
+                    <Form
+                      text="Verify & Enable 2FA"
+                      submit={async data => {
+                        await api('/auth/2fa/verify', 'POST', { code: String(data.get('code') ?? '') });
+                        setTotpSetup(null);
+                        setTotpVerifyMsg('Google Authenticator two-factor verification enabled.');
+                        await securityQ.refetch();
+                      }}
+                    >
+                      <Field name="code" title="2. Enter 6-digit code to verify" placeholder="123456" />
+                    </Form>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!securityQ.isPending && twoFactorEnabled && (
+            <div className="profile-grid">
+              <div className="inset stack">
+                <strong>Verify current Authenticator code</strong>
+                <Form
+                  text="Verify 6-digit code"
+                  submit={async data => {
+                    const res = await api<{ valid: boolean }>('/auth/2fa/verify-code', 'POST', {
+                      code: String(data.get('code') ?? '')
+                    });
+                    setTotpVerifyMsg(res.valid ? 'Code verified successfully.' : 'Invalid or expired 6-digit code.');
+                  }}
+                >
+                  <Field name="code" title="6-digit Authenticator code" placeholder="123456" />
+                </Form>
+              </div>
+              <div className="inset stack">
+                <strong>Disable Google Authenticator</strong>
+                <Form
+                  text="Disable 2FA"
+                  submit={async data => {
+                    await api('/auth/2fa/disable', 'POST', { currentPassword: String(data.get('currentPassword') ?? '') });
+                    setTotpVerifyMsg('Two-factor authentication disabled.');
+                    await securityQ.refetch();
+                  }}
+                >
+                  <Field name="currentPassword" title="Confirm current password" type="password" />
+                </Form>
+              </div>
+            </div>
+          )}
+
+          {totpVerifyMsg && <small className="success">{totpVerifyMsg}</small>}
+        </section>
+      )}
     </div>
   );
 }

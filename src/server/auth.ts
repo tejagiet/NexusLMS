@@ -1,4 +1,4 @@
-import { Body, CanActivate, Controller, ExecutionContext, Get, HttpException, Inject, Injectable, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { Body, CanActivate, Controller, ExecutionContext, ForbiddenException, Get, HttpException, Inject, Injectable, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { hash, verify } from '@node-rs/argon2';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
@@ -43,6 +43,11 @@ function checkOrigin(request: Request) {
 
 const parseRoles = (raw: Role[] | string): Role[] =>
   (Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.replace(/^\{|\}$/g, '').split(',').filter(Boolean) : []) as Role[];
+
+const isStudentOnly = (raw: Role[] | string): boolean => {
+  const list = parseRoles(raw);
+  return list.length > 0 && list.every(r => r === 'STUDENT');
+};
 
 export function createStreamTicket(userId: string, sessionId: string, videoId: string, expiresInSeconds = 3600): string {
   return jwt.sign({ sid: sessionId, vid: videoId }, process.env.JWT_ACCESS_SECRET!, {
@@ -257,7 +262,7 @@ export class AuthController {
       );
       throw new UnauthorizedException('Invalid credentials');
     }
-    if (user.totpEnabled && user.totpSecretEnc) {
+    if (!isStudentOnly(user.roles) && user.totpEnabled && user.totpSecretEnc) {
       if (!data.totpCode?.trim()) {
         const challengeToken = jwt.sign(
           { purpose: '2fa' },
@@ -311,7 +316,7 @@ export class AuthController {
        FROM "User" WHERE "id" = $1 LIMIT 1`,
       [userId]
     );
-    if (!user || !user.active || !user.totpEnabled || !user.totpSecretEnc) {
+    if (!user || !user.active || isStudentOnly(user.roles) || !user.totpEnabled || !user.totpSecretEnc) {
       throw new UnauthorizedException('Invalid 2FA state');
     }
     const secret = decryptSecret(user.totpSecretEnc);
@@ -392,7 +397,7 @@ export class AuthController {
       pin: row.pin,
       pinDetails: row.pin ? parseStudentPin(row.pin) : null,
       mobile: row.mobile,
-      totpEnabled: row.totpEnabled,
+      totpEnabled: isStudentOnly(userFrom(req).roles) ? false : row.totpEnabled,
       department: row.deptName ? { name: row.deptName } : null,
       section: row.secName ? { name: row.secName, semester: row.secSemester!, branch: { name: row.branchName! } } : null
     };
@@ -471,8 +476,9 @@ export class AuthController {
       [actor.id]
     );
     return {
-      enabled: Boolean(row?.totpEnabled),
-      verifiedAt: row?.totpVerifiedAt ?? null,
+      enabled: isStudentOnly(actor.roles) ? false : Boolean(row?.totpEnabled),
+      verifiedAt: isStudentOnly(actor.roles) ? null : (row?.totpVerifiedAt ?? null),
+      available: !isStudentOnly(actor.roles),
       mobile: row?.mobile ?? null,
       employeeId: row?.employeeId ?? null,
       pin: row?.pin ?? null
@@ -483,6 +489,9 @@ export class AuthController {
   @UseGuards(AuthGuard)
   async setupTwoFactor(@Req() req: AuthRequest) {
     const actor = userFrom(req);
+    if (isStudentOnly(actor.roles)) {
+      throw new ForbiddenException('Google Authenticator 2FA is not enabled for student accounts');
+    }
     const secret = generateBase32Secret(20);
     const encrypted = encryptSecret(secret);
     await this.db.execute(
@@ -498,6 +507,9 @@ export class AuthController {
   @UseGuards(AuthGuard)
   async verifyAndEnableTwoFactor(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
+    if (isStudentOnly(actor.roles)) {
+      throw new ForbiddenException('Google Authenticator 2FA is not enabled for student accounts');
+    }
     const { code } = input(z.object({ code: z.string().trim().min(6).max(12) }).strict(), body);
     const user = await this.db.queryOne<{ totpSecretEnc: string | null }>(
       `SELECT "totp_secret_enc" AS "totpSecretEnc" FROM "User" WHERE "id" = $1 LIMIT 1`,
@@ -525,6 +537,9 @@ export class AuthController {
   @UseGuards(AuthGuard)
   async checkTwoFactorCode(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
+    if (isStudentOnly(actor.roles)) {
+      throw new ForbiddenException('Google Authenticator 2FA is not enabled for student accounts');
+    }
     const { code } = input(z.object({ code: z.string().trim().min(6).max(12) }).strict(), body);
     const user = await this.db.queryOne<{ totpEnabled: boolean; totpSecretEnc: string | null }>(
       `SELECT COALESCE("totp_enabled", FALSE) AS "totpEnabled", "totp_secret_enc" AS "totpSecretEnc"
