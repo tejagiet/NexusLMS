@@ -98,10 +98,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 10,
-  versionName: '1.6.3',
+  versionCode: 11,
+  versionName: '1.6.4',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Simplified mobile profile view and streamlined student access.',
+  releaseNotes: 'Added dedicated App Updates and Contact & Support pages inside the app.',
   mandatory: false
 };
 
@@ -159,6 +159,104 @@ export class OperationsController {
       apkUrl: `${publicBase}/downloads/NEXUS-LMS.apk`,
       apkSizeBytes
     };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('contact/directory')
+  async contactDirectory(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    const contacts = await this.db.queryAll<{
+      id: string;
+      name: string;
+      email: string;
+      mobile: string | null;
+      employeeId: string | null;
+      role: string;
+      departmentId: string | null;
+      departmentName: string | null;
+    }>(
+      `SELECT u."id", u."name", u."email", u."mobile", u."employeeId",
+              u."roles"[1]::text AS "role",
+              u."departmentId", d."name" AS "departmentName"
+       FROM "User" u
+       LEFT JOIN "Department" d ON d."id" = u."departmentId"
+       WHERE u."active" = TRUE
+         AND (
+           u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[]
+           OR ('HOD'::"Role" = ANY(u."roles") AND ($1::text IS NULL OR u."departmentId" = $1))
+         )
+       ORDER BY
+         CASE u."roles"[1]::text
+           WHEN 'PRINCIPAL' THEN 1
+           WHEN 'VICE_PRINCIPAL' THEN 2
+           WHEN 'HOD' THEN 3
+           ELSE 4
+         END ASC,
+         u."name" ASC
+       LIMIT 30`,
+      [actor.departmentId ?? null]
+    );
+    return {
+      institution: 'GIET Polytechnic College',
+      portalUrl: 'https://nexusgpoly.in',
+      appId: 'edu.giet.nexuslms',
+      contacts
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('contact/message')
+  async submitContactMessage(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const data = input(z.object({
+      category: z.string().trim().min(2).max(80),
+      subject: z.string().trim().min(3).max(160),
+      message: z.string().trim().min(5).max(2000),
+      mobile: mobileInputSchema
+    }).strict(), body);
+
+    const recipients = await this.db.queryAll<{ id: string }>(
+      `SELECT DISTINCT u."id"
+       FROM "User" u
+       WHERE u."active" = TRUE
+         AND u."id" <> $1
+         AND (
+           u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[]
+           OR ('HOD'::"Role" = ANY(u."roles") AND ($2::text IS NULL OR u."departmentId" = $2))
+         )`,
+      [actor.id, actor.departmentId ?? null]
+    );
+
+    const senderLine = `${actor.name}${data.mobile ? ` (${data.mobile})` : ` (${actor.email})`}`;
+    const fullBody = `[${data.category}] From ${senderLine}: ${data.message}`;
+    const snippet = fullBody.length > 260 ? fullBody.slice(0, 257) + '...' : fullBody;
+    const title = `Support · ${data.subject}`.slice(0, 160);
+
+    await this.db.transaction(async tx => {
+      if (recipients.length) {
+        const ids = recipients.map(() => randomUUID());
+        const userIds = recipients.map(r => r.id);
+        await tx.execute(
+          `INSERT INTO "notifications" ("id", "user_id", "kind", "title", "message", "link", "sender_id")
+           SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])`,
+          [
+            ids,
+            userIds,
+            userIds.map(() => 'SUPPORT_REQUEST'),
+            userIds.map(() => title),
+            userIds.map(() => snippet),
+            userIds.map(() => '/notices'),
+            userIds.map(() => actor.id)
+          ]
+        );
+      }
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CONTACT_SUPPORT', $3)`,
+        [randomUUID(), actor.id, data.subject]
+      );
+    });
+
+    return { ok: true, recipientsNotified: recipients.length };
   }
 
   @UseGuards(AuthGuard)

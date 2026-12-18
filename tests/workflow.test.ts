@@ -834,9 +834,22 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
 
     // Mobile auto-update version manifest endpoint
     const mobileVer = await api.get('/api/mobile/version').expect(200);
-    assert.equal(mobileVer.body.versionCode, 10);
-    assert.equal(mobileVer.body.versionName, '1.6.3');
+    assert.equal(mobileVer.body.versionCode, 11);
+    assert.equal(mobileVer.body.versionName, '1.6.4');
     assert.match(mobileVer.body.apkUrl, /\/downloads\/NEXUS-LMS\.apk$/);
+
+    // Contact directory & support message endpoints
+    const contactDir = await auth(api.get('/api/contact/directory'), { token: 'Bearer ' + pinStudLogin.body.token }).expect(200);
+    assert.equal(contactDir.body.institution, 'GIET Polytechnic College');
+    assert.ok(Array.isArray(contactDir.body.contacts));
+    const contactMsg = await auth(api.post('/api/contact/message'), { token: 'Bearer ' + pinStudLogin.body.token }).send({
+      category: 'Mobile App & Notifications',
+      subject: 'Update check help',
+      message: 'Please confirm automatic APK update rollout status.',
+      mobile: '9876509988'
+    }).expect(201);
+    assert.equal(contactMsg.body.ok, true);
+    assert.ok(contactMsg.body.recipientsNotified >= 1);
 
     // Failed login count clears on successful login instead of triggering spurious 429 later
     for (let i = 0; i < 6; i++) {

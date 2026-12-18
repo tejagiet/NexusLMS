@@ -2,7 +2,7 @@ import { Component, lazy, type ReactNode, StrictMode, Suspense, useEffect, useRe
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowRight, Award, BarChart3, Bell, BookOpen, Building2, CalendarDays, CheckCircle2, ChevronRight, ClipboardCheck, Download, GraduationCap, Layers, LayoutDashboard, Lock, LogOut, Menu, Moon, Plus, Scale, Search, Settings, ShieldCheck, Smartphone, Sun, Trophy, UserCircle, Users, X } from 'lucide-react';
+import { Activity, ArrowRight, Award, BarChart3, Bell, BookOpen, Building2, CalendarDays, CheckCircle2, ChevronRight, ClipboardCheck, Download, Globe, GraduationCap, Layers, LayoutDashboard, Lock, LogOut, Mail, Menu, Moon, Phone, Plus, RefreshCw, Scale, Search, Settings, ShieldCheck, Smartphone, Sun, Trophy, UserCircle, Users, X } from 'lucide-react';
 import { useAcademicContext } from './academic-context';
 import {
   academicDate,
@@ -17,12 +17,8 @@ import {
   login,
   logout,
   minimizeMobileApp,
-  type MobileBackAction,
-  type MobileExitMode,
-  type MobileSensitivity,
   type MobileUpdateState,
   parseClientStudentPin,
-  requestMobileBackgroundActivity,
   requestMobileNotificationPermission,
   restore,
   sendMobileNotification,
@@ -31,7 +27,6 @@ import {
   syncNativeNotificationSession,
   syncNativeSeenNotifications,
   syncNativeStatusBar,
-  updateMobileSettings,
   verifyTwoFactorLogin
 } from './api';
 import type { Viewer } from './api';
@@ -39,7 +34,7 @@ import { CourseCard } from './courses';
 import type { Notice } from './operations';
 import type { Course, Daily, MonitoringSummary } from './types';
 import { Landing } from './landing';
-import { Action, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
+import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
 import './style.css';
 
 const AcademicExplorer = lazy(() => import('./academics').then(m => ({ default: m.AcademicExplorer })));
@@ -109,7 +104,7 @@ function DownloadApkPage() {
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.3 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v1.6.4 · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
             Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
@@ -146,16 +141,27 @@ function DownloadApkPage() {
   );
 }
 
-function MobileBehaviourSettings() {
-  const [settings, setSettings] = useState(() => getMobileSettings());
+function AppUpdatesPage() {
+  const native = isNativeApp();
   const [updateState, setUpdateState] = useState<MobileUpdateState | null>(() => getMobileUpdateState());
-  const [saved, setSaved] = useState(false);
+  const versionQ = useQuery({
+    queryKey: ['mobile-version-manifest'],
+    queryFn: () => api<{
+      appId: string;
+      versionCode: number;
+      versionName: string;
+      apkUrl: string;
+      apkSizeBytes: number | null;
+      releaseNotes?: string;
+      updatedAt?: string;
+    }>('/mobile/version'),
+    staleTime: 60_000
+  });
+
   useEffect(() => {
-    if (!isNativeApp()) return;
-    const refresh = () => {
-      setSettings(getMobileSettings());
-      setUpdateState(getMobileUpdateState());
-    };
+    if (!native) return;
+    const refresh = () => setUpdateState(getMobileUpdateState());
+    refresh();
     const onUpdate = (next: MobileUpdateState) => setUpdateState(next);
     (window as { __nexusOnAppUpdate?: (state: MobileUpdateState) => void }).__nexusOnAppUpdate = onUpdate;
     window.addEventListener('focus', refresh);
@@ -165,147 +171,261 @@ function MobileBehaviourSettings() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, []);
-  if (!isNativeApp()) return null;
+  }, [native]);
 
-  const save = (patch: Partial<{
-    backAction: MobileBackAction;
-    exitMode: MobileExitMode;
-    sensitivity: MobileSensitivity;
-    keepScreenAwake: boolean;
-    hapticFeedback: boolean;
-    textScale: number;
-  }>) => {
-    const next = { ...settings, ...patch };
-    setSettings(next);
-    updateMobileSettings({
-      backAction: next.backAction,
-      exitMode: next.exitMode,
-      sensitivity: next.sensitivity,
-      keepScreenAwake: next.keepScreenAwake,
-      hapticFeedback: next.hapticFeedback,
-      textScale: next.textScale
-    });
-    setSaved(true);
-  };
+  const latest = versionQ.data;
+  const installedCode = updateState?.installedVersionCode ?? null;
+  const remoteCode = updateState?.remoteVersionCode ?? latest?.versionCode ?? null;
+  const remoteName = updateState?.remoteVersionName || latest?.versionName || '1.6.4';
+  const hasNewer = Boolean(native && installedCode !== null && remoteCode !== null && remoteCode > installedCode);
+  const apkUrl = latest?.apkUrl || 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk';
+  const sizeMb = latest?.apkSizeBytes ? `${(latest.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Ready';
 
   return (
-    <section className="panel form-panel stack">
-      <div className="panel-head" style={{ marginBottom: 0 }}>
+    <div className="stack">
+      <PageTitle
+        tag="Mobile Release & OTA"
+        title="App Updates"
+        description="Check the installed NEXUS LMS Android version, download automatic updates, or get the latest installer."
+      />
+
+      <section className="hero">
         <div>
-          <h3>App Controls, Sensitivity &amp; Notifications</h3>
-          <small className="muted">Configure double-swipe to exit/minimize, gesture sensitivity, text zoom, haptics, screen wake, and alerts.</small>
+          <span className="eyebrow">
+            {native
+              ? `Installed v${updateState?.installedVersionName ?? '—'} (Build ${installedCode ?? '—'})`
+              : `Latest APK v${remoteName} · ${sizeMb}`}
+          </span>
+          <h2>
+            {updateState?.downloading
+              ? 'Downloading Latest App Update…'
+              : hasNewer
+                ? `Update Ready: v${remoteName}`
+                : native
+                  ? 'Your App Is Up to Date'
+                  : `NEXUS LMS v${remoteName}`}
+          </h2>
+          <p>
+            {latest?.releaseNotes ||
+              'Automatic background checks keep your mobile app synchronized with nexusgpoly.in releases.'}
+          </p>
+          <div className="inline" style={{ flexWrap: 'wrap', marginTop: 12 }}>
+            {native ? (
+              <>
+                <button
+                  type="button"
+                  className="hero-button"
+                  onClick={() => {
+                    checkMobileAppUpdates(true);
+                    void versionQ.refetch();
+                  }}
+                >
+                  <RefreshCw size={17} /> {updateState?.downloading ? 'Checking for Updates…' : 'Check for Updates'}
+                </button>
+                {(hasNewer || updateState?.downloaded) && (
+                  <button type="button" className="secondary" onClick={() => installMobileAppUpdate()}>
+                    <Download size={16} /> Install v{remoteName} Update
+                  </button>
+                )}
+                <a className="secondary" href={apkUrl} download="NEXUS-LMS.apk">
+                  <Download size={16} /> Download APK
+                </a>
+              </>
+            ) : (
+              <>
+                <a className="hero-button" href={apkUrl} download="NEXUS-LMS.apk">
+                  <Download size={17} /> Download NEXUS-LMS.apk (v{remoteName})
+                </a>
+                <button type="button" className="secondary" onClick={() => void versionQ.refetch()}>
+                  <RefreshCw size={16} /> Refresh Version
+                </button>
+              </>
+            )}
+          </div>
+          {updateState?.lastError && <small className="error" style={{ display: 'block', marginTop: 8 }}>{updateState.lastError}</small>}
         </div>
-        <div className="inline" style={{ flexWrap: 'wrap' }}>
-          <span className="pill">{settings.notificationsGranted ? 'Notifications Allowed' : 'Notifications Off'}</span>
-          <span className="pill">{settings.backgroundAllowed ? 'Background Unrestricted' : 'Background Restricted'}</span>
-        </div>
+        <div className="hero-art"><i /><i /><i /><Smartphone size={82} strokeWidth={1.1} /></div>
+      </section>
+
+      <div className="profile-grid">
+        <section className="panel stack">
+          <h3>Version Status</h3>
+          <ErrorMessage error={versionQ.error} />
+          {versionQ.isPending ? <Loading /> : (
+            <dl className="kv profile-kv">
+              {native && (
+                <div>
+                  <dt>Installed app version</dt>
+                  <dd>v{updateState?.installedVersionName ?? '—'} (Build {installedCode ?? '—'})</dd>
+                </div>
+              )}
+              <div>
+                <dt>Latest server release</dt>
+                <dd>v{remoteName} (Build {latest?.versionCode ?? remoteCode ?? '—'})</dd>
+              </div>
+              <div>
+                <dt>Installer size</dt>
+                <dd>{sizeMb}</dd>
+              </div>
+              <div>
+                <dt>Automatic updates</dt>
+                <dd>{native ? (updateState?.autoUpdateEnabled ? 'Enabled (checks automatically on launch & background sync)' : 'Manual') : 'Enabled inside Android APK'}</dd>
+              </div>
+              {latest?.updatedAt && (
+                <div>
+                  <dt>Release timestamp</dt>
+                  <dd>{new Date(latest.updatedAt).toLocaleString()}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </section>
+
+        <section className="panel stack">
+          <h3>What happens automatically</h3>
+          <ul className="list">
+            <li><CheckCircle2 size={16} /> The Android app automatically checks <code>nexusgpoly.in</code> for newer builds.</li>
+            <li><Download size={16} /> Newer releases download automatically in the background and trigger a system update prompt.</li>
+            <li><Bell size={16} /> When an update finishes downloading while closed, tapping the <strong>Update Ready</strong> notification installs it immediately.</li>
+          </ul>
+        </section>
       </div>
-      <div className="form-row">
-        <label>
-          Back gesture at home screen
-          <select value={settings.backAction} onChange={e => save({ backAction: e.target.value as MobileBackAction })}>
-            <option value="double_back">Double-swipe back to exit / minimize (Recommended)</option>
-            <option value="confirm">Ask before exiting or minimizing</option>
-            <option value="minimize">Single-swipe action on Home screen</option>
-          </select>
-        </label>
-        <label>
-          Exit behavior when triggered
-          <select value={settings.exitMode} onChange={e => save({ exitMode: e.target.value as MobileExitMode })}>
-            <option value="close">Exit / close app</option>
-            <option value="minimize">Minimize to background</option>
-          </select>
-        </label>
-      </div>
-      <div className="form-row">
-        <label>
-          Back swipe sensitivity &amp; double-tap speed
-          <select value={settings.sensitivity} onChange={e => save({ sensitivity: e.target.value as MobileSensitivity })}>
-            <option value="relaxed">Relaxed (450ms edge guard · 2.6s double-swipe window)</option>
-            <option value="standard">Standard (Balanced · 1.8s window)</option>
-            <option value="responsive">Responsive (Immediate · 1.2s window)</option>
-          </select>
-        </label>
-        <label>
-          Display text size (%)
-          <select value={String(settings.textScale)} onChange={e => save({ textScale: Number(e.target.value) })}>
-            <option value="90">Compact (90%)</option>
-            <option value="100">Standard (100%)</option>
-            <option value="110">Large (110%)</option>
-            <option value="120">Extra Large (120%)</option>
-          </select>
-        </label>
-      </div>
-      <label className="check">
-        <input type="checkbox" checked={settings.keepScreenAwake} onChange={e => save({ keepScreenAwake: e.target.checked })} />
-        Keep screen awake during courses &amp; lectures
-      </label>
-      <label className="check">
-        <input type="checkbox" checked={settings.hapticFeedback} onChange={e => save({ hapticFeedback: e.target.checked })} />
-        Haptic vibration feedback on back gesture &amp; drawer navigation
-      </label>
-      <div className="inline" style={{ flexWrap: 'wrap' }}>
-        {!settings.notificationsGranted ? (
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              requestMobileNotificationPermission();
-              setTimeout(() => setSettings(getMobileSettings()), 1200);
+    </div>
+  );
+}
+
+type ContactDirectoryResponse = {
+  institution: string;
+  portalUrl: string;
+  appId: string;
+  contacts: Array<{
+    id: string;
+    name: string;
+    email: string;
+    mobile: string | null;
+    employeeId: string | null;
+    role: string;
+    departmentId: string | null;
+    departmentName: string | null;
+  }>;
+};
+
+function ContactPage({ user }: { user: Viewer }) {
+  const [sentInfo, setSentInfo] = useState('');
+  const dirQ = useQuery({
+    queryKey: ['contact-directory', user.id],
+    queryFn: () => api<ContactDirectoryResponse>('/contact/directory')
+  });
+
+  return (
+    <div className="stack">
+      <PageTitle
+        tag="Campus Helpdesk"
+        title="Contact & Support"
+        description="Reach GIET Polytechnic College coordinators, administration contacts, or send a direct support message."
+      />
+
+      <div className="profile-grid">
+        <section className="panel stack">
+          <div className="profile-card-head">
+            <span className="profile-card-icon">
+              <Building2 size={20} />
+            </span>
+            <div>
+              <h3>{dirQ.data?.institution ?? 'GIET Polytechnic College'}</h3>
+              <small className="muted">Institutional portal &amp; administrative directory</small>
+            </div>
+          </div>
+
+          <dl className="kv profile-kv">
+            <div>
+              <dt>Official web portal</dt>
+              <dd>
+                <a className="text-link" href={dirQ.data?.portalUrl ?? 'https://nexusgpoly.in'} target="_blank" rel="noreferrer">
+                  <Globe size={14} /> {dirQ.data?.portalUrl ?? 'https://nexusgpoly.in'}
+                </a>
+              </dd>
+            </div>
+            <div>
+              <dt>Android package ID</dt>
+              <dd><code>{dirQ.data?.appId ?? 'edu.giet.nexuslms'}</code></dd>
+            </div>
+          </dl>
+
+          <h4 style={{ marginTop: 6, marginBottom: 4 }}>Administration &amp; Department Coordinators</h4>
+          <ErrorMessage error={dirQ.error} />
+          {dirQ.isPending ? <Loading /> : (
+            <div className="stack">
+              {(dirQ.data?.contacts ?? []).length ? (
+                (dirQ.data?.contacts ?? []).map(c => (
+                  <div key={c.id} className="inset stack" style={{ gap: 6 }}>
+                    <div className="panel-head" style={{ marginBottom: 0 }}>
+                      <strong>{c.name}</strong>
+                      <span className="pill">{portal[c.role] ?? label(c.role)}</span>
+                    </div>
+                    <small className="muted">
+                      {c.departmentName ? `${c.departmentName}${c.employeeId ? ` · ID ${c.employeeId}` : ''}` : (c.employeeId ? `ID ${c.employeeId}` : 'Institutional Administration')}
+                    </small>
+                    <div className="inline" style={{ flexWrap: 'wrap', gap: 12 }}>
+                      <a className="text-link" href={`mailto:${c.email}`}>
+                        <Mail size={14} /> {c.email}
+                      </a>
+                      {c.mobile && (
+                        <a className="text-link" href={`tel:${c.mobile}`}>
+                          <Phone size={14} /> {c.mobile}
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <p className="muted">No active coordinator contacts listed yet. Use the support form to message Administration.</p>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className="panel stack">
+          <div className="profile-card-head">
+            <span className="profile-card-icon">
+              <Mail size={20} />
+            </span>
+            <div>
+              <h3>Send a support message</h3>
+              <small className="muted">Delivered directly to your department HOD and system administrators.</small>
+            </div>
+          </div>
+
+          <Form
+            text="Send Message"
+            submit={async data => {
+              const res = await api<{ ok: boolean; recipientsNotified: number }>('/contact/message', 'POST', {
+                category: String(data.get('category') ?? 'General Inquiry'),
+                subject: String(data.get('subject') ?? ''),
+                message: String(data.get('message') ?? ''),
+                mobile: String(data.get('mobile') ?? '') || null
+              });
+              setSentInfo(`Support message sent (${res.recipientsNotified} coordinator${res.recipientsNotified === 1 ? '' : 's'} notified).`);
             }}
           >
-            Allow Notifications
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => sendMobileNotification('NEXUS LMS', 'Device notifications are active for updates, academic notices, and verification alerts.')}
-          >
-            Test Notification
-          </button>
-        )}
-        {!settings.backgroundAllowed && (
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              requestMobileBackgroundActivity();
-              setTimeout(() => setSettings(getMobileSettings()), 1200);
-            }}
-          >
-            Allow Background Activity
-          </button>
-        )}
-        <button type="button" className="secondary" onClick={() => checkMobileAppUpdates(true)}>
-          <Download size={14} /> {updateState?.downloading ? 'Checking for updates…' : 'Check App Updates'}
-        </button>
-        {updateState?.updateAvailable && (
-          <button type="button" className="primary" onClick={() => installMobileAppUpdate()}>
-            Install v{updateState.remoteVersionName} Update
-          </button>
-        )}
-        <button type="button" className="secondary" onClick={() => minimizeMobileApp()}>
-          Minimize App
-        </button>
-        <button type="button" className="secondary" onClick={() => exitMobileApp()}>
-          Exit App
-        </button>
+            <label>
+              Topic
+              <select name="category" defaultValue="Account & Login Help">
+                <option value="Account & Login Help">Account &amp; Login Help</option>
+                <option value="Course & Video Playback">Course &amp; Video Playback</option>
+                <option value="Physical Notebook Verification">Physical Notebook Verification</option>
+                <option value="Mobile App & Notifications">Mobile App &amp; Notifications</option>
+                <option value="General Inquiry">General Inquiry</option>
+              </select>
+            </label>
+            <Field name="subject" title="Subject" placeholder="Briefly describe your request" />
+            <Field name="mobile" title="Callback mobile number (optional)" type="tel" placeholder="+919876543210" required={false} />
+            <Area name="message" title="Message" />
+          </Form>
+          {sentInfo && <small className="success">{sentInfo}</small>}
+        </section>
       </div>
-      {updateState && (
-        <small className="muted">
-          Installed v{updateState.installedVersionName} (build {updateState.installedVersionCode}) ·{' '}
-          {updateState.downloading
-            ? 'Checking / downloading latest mobile release automatically…'
-            : updateState.updateAvailable
-              ? `Update v${updateState.remoteVersionName} ready${updateState.releaseNotes ? `: ${updateState.releaseNotes}` : ''}`
-              : 'Auto-updates enabled · App is up to date.'}
-          {updateState.lastError ? ` (${updateState.lastError})` : ''}
-        </small>
-      )}
-      {saved && <small className="success">Mobile control settings updated.</small>}
-    </section>
+    </div>
   );
 }
 
@@ -882,6 +1002,8 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
     { to: '/notices', name: student ? 'Notifications' : 'Academic notices', icon: Bell },
     ...(execRole ? [{ to: '/admin', name: role === 'ADMIN' ? 'Administration' : 'Users & Controls', icon: Settings }] : []),
     ...(facultyRole ? [{ to: '/students', name: 'Students', icon: UserCircle }, { to: '/students/analytics', name: 'Student analytics', icon: Activity }] : []),
+    { to: '/updates', name: 'App Updates', icon: Download },
+    { to: '/contact', name: 'Contact', icon: Phone },
     ...(!isNativeApp() ? [{ to: '/download-apk', name: 'Download Android APK', icon: Smartphone }] : []),
     { to: '/profile', name: 'Profile', icon: UserCircle }
   ];
@@ -944,6 +1066,8 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="/students/:id/profile" element={<StudentAcademicProfilePage/>}/>
       <Route path="/students/analytics" element={facultyRole ? <StudentAnalyticsPage/> : <Navigate to="/" replace/>}/>
       <Route path="/students" element={facultyRole ? <Students administrator={execRole}/> : <Navigate to="/" replace/>}/>
+      <Route path="/updates" element={<AppUpdatesPage/>}/>
+      <Route path="/contact" element={<ContactPage user={user}/>}/>
       <Route
         path="/profile"
         element={

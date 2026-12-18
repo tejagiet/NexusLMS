@@ -1,9 +1,9 @@
 {
   "appId": "edu.giet.nexuslms",
-  "versionCode": 10,
-  "versionName": "1.6.3",
+  "versionCode": 11,
+  "versionName": "1.6.4",
   "apkUrl": "https://nexusgpoly.in/downloads/NEXUS-LMS.apk",
-  "releaseNotes": "Simplified mobile profile view and streamlined student access.",
+  "releaseNotes": "Added dedicated App Updates and Contact & Support pages inside the app.",
   "mandatory": false,
-  "updatedAt": "2026-12-18T20:47:00+05:30"
+  "updatedAt": "2026-12-18T21:00:00+05:30"
 }
