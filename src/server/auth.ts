@@ -36,7 +36,7 @@ function readRefresh(request: Request) {
 }
 
 function checkOrigin(request: Request) {
-  if (request.headers.origin && !isPermittedOrigin(request.headers.origin)) {
+  if (request.headers.origin && !isPermittedOrigin(request.headers.origin, request.headers)) {
     throw new UnauthorizedException('Origin is not permitted');
   }
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { academicDate, allowedOrigins, dateInput, scope } from '../src/server/core';
+import { academicDate, allowedOrigins, dateInput, isPermittedOrigin, scope } from '../src/server/core';
 import { csvCell, dailyStatus, isDailyAcademicCompleted, learningStatusLabel, mergeCoverage, physicalStatusLabel, videoCompletionPercent } from '../src/server/rules';
 
 test('academic date rolls over at midnight in Kolkata', () => {
@@ -59,6 +59,10 @@ test('allowedOrigins permits loopback sibling only outside production', () => {
     assert.deepEqual(allowedOrigins(), ['http://127.0.0.1:5173', 'http://localhost:5173']);
     process.env.NODE_ENV = 'production';
     assert.deepEqual(allowedOrigins(), ['http://127.0.0.1:5173']);
+    assert.equal(isPermittedOrigin('https://nexusgpoly.in'), true);
+    assert.equal(isPermittedOrigin('https://www.nexusgpoly.in'), true);
+    assert.equal(isPermittedOrigin('https://custom.nexus.example', { host: 'custom.nexus.example' }), true);
+    assert.equal(isPermittedOrigin('https://evil.example', { host: 'nexusgpoly.in' }), false);
   } finally {
     process.env.FRONTEND_URL = prevUrl;
     process.env.NODE_ENV = prevEnv;

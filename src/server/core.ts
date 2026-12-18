@@ -140,16 +140,44 @@ export function allowedOrigins(): string[] {
   return [...new Set(origins)];
 }
 
-export function permittedOrigins(): string[] {
-  const base = allowedOrigins();
-  const extra = (process.env.CORS_EXTRA_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean);
-  const mobile = ['http://localhost', 'https://localhost', 'capacitor://localhost'];
-  return [...new Set([...base, ...extra, ...mobile])];
+function expandHostSiblings(origin: string): string[] {
+  const result = [origin];
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'https:' && parsed.hostname.includes('.')) {
+      const sibling = parsed.hostname.startsWith('www.') ? parsed.hostname.slice(4) : `www.${parsed.hostname}`;
+      result.push(`https://${sibling}${parsed.port ? `:${parsed.port}` : ''}`);
+    }
+  } catch {}
+  return result;
 }
 
-export function isPermittedOrigin(origin?: string): boolean {
+function firstHeaderValue(value: string | string[] | undefined): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return raw ? raw.split(',')[0].trim() : '';
+}
+
+export function permittedOrigins(): string[] {
+  const base = allowedOrigins().flatMap(expandHostSiblings);
+  const extra = (process.env.CORS_EXTRA_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean).flatMap(expandHostSiblings);
+  const domains = ['https://nexusgpoly.in', 'https://www.nexusgpoly.in'];
+  const mobile = ['http://localhost', 'https://localhost', 'capacitor://localhost'];
+  return [...new Set([...base, ...extra, ...domains, ...mobile])];
+}
+
+export function isPermittedOrigin(origin?: string, requestHeaders?: Record<string, string | string[] | undefined>): boolean {
   if (!origin) return true;
   if (permittedOrigins().includes(origin)) return true;
+  if (requestHeaders) {
+    const reqHost = (firstHeaderValue(requestHeaders['x-forwarded-host']) || firstHeaderValue(requestHeaders.host)).toLowerCase();
+    if (reqHost) {
+      try {
+        const parsed = new URL(origin);
+        const protoOk = parsed.protocol === 'https:' || (process.env.NODE_ENV !== 'production' && parsed.protocol === 'http:');
+        if (protoOk && parsed.host.toLowerCase() === reqHost) return true;
+      } catch {}
+    }
+  }
   if (process.env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
     return true;
   }

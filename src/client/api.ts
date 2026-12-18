@@ -1,4 +1,4 @@
-const DEFAULT_MOBILE_SERVER = 'https://lms.gietpoly.in';
+const DEFAULT_MOBILE_SERVER = 'https://nexusgpoly.in';
 
 try {
   if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {

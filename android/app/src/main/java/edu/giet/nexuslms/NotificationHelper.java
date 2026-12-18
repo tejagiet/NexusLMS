@@ -44,7 +44,7 @@ final class NotificationHelper {
     private static final String KEY_TOKEN = "notifToken";
     private static final String KEY_API_BASE = "notifApiBase";
     private static final String KEY_SEEN_IDS = "notifSeenIds";
-    private static final String DEFAULT_API_BASE = "https://lms.gietpoly.in/api";
+    private static final String DEFAULT_API_BASE = "https://nexusgpoly.in/api";
     private static final long ALARM_INTERVAL_MS = 120_000L;
     private static final int ALARM_REQ_CODE = 4401;
 

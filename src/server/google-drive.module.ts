@@ -74,7 +74,7 @@ function resolveBrowserOrigin(req: AuthRequest): string | undefined {
   const xfProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].split(',')[0].trim() : 'https';
   if (xfHost) candidates.push(`${xfProto}://${xfHost}`);
   for (const c of candidates) {
-    if (c && isPermittedOrigin(c)) return c;
+    if (c && isPermittedOrigin(c, req.headers)) return c;
   }
   return undefined;
 }
@@ -144,7 +144,9 @@ function oauthConfig(requestOrigin?: string) {
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   const configuredRedirect = process.env.GOOGLE_REDIRECT_URI?.trim();
   const fallbackOrigin = requestOrigin || process.env.FRONTEND_URL?.trim();
-  const redirectUri = configuredRedirect || (process.env.VERCEL && fallbackOrigin ? `${fallbackOrigin.replace(/\/+$/, '')}/auth/callback` : 'http://localhost:3000/auth/callback');
+  const staleLegacyRedirect = Boolean(configuredRedirect && /^https:\/\/lms\.gietpoly\.in\b/i.test(configuredRedirect));
+  const redirectUri = (!staleLegacyRedirect && configuredRedirect)
+    || (process.env.VERCEL && fallbackOrigin ? `${fallbackOrigin.replace(/\/+$/, '')}/auth/callback` : configuredRedirect || 'http://localhost:3000/auth/callback');
   if (!clientId || !clientSecret) {
     throw new ServiceUnavailableException('Google Drive OAuth credentials are not configured on the server.');
   }
