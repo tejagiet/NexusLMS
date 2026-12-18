@@ -1,0 +1,18 @@
+User-agent: *
+Allow: /
+Allow: /login
+Allow: /download-apk
+Allow: /contact
+
+Disallow: /api/
+Disallow: /admin/
+Disallow: /sections/
+Disallow: /courses/
+Disallow: /students/
+Disallow: /monitoring
+Disallow: /daily
+Disallow: /profile
+Disallow: /notices
+Disallow: /updates
+
+Sitemap: https://nexusgpoly.in/sitemap.xml

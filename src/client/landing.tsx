@@ -22,6 +22,7 @@ import {
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { syncNativeStatusBar } from './api';
+import { usePageSeo } from './seo';
 
 const HIERARCHY_CHAIN = [
   'GIET Polytechnic College',
@@ -37,9 +38,9 @@ const HERO_PREVIEWS = [
   {
     id: 'student',
     label: 'Student View',
-    context: 'CME · Semester 3 · Section A',
-    badge: 'Active Context',
-    footer: 'Students cannot self-verify notebooks or alter PINs',
+    context: '24295-AI-001 · Semester 3 · Section A',
+    badge: 'PIN Verified',
+    footer: 'Student PINs encode joined year, college code, branch, and serial with locked official names',
     rows: [
       {
         icon: BookOpen,
@@ -178,16 +179,16 @@ const WORKFLOW_CARDS = [
   },
   {
     icon: Trophy,
-    tag: 'Cohort Standings',
-    title: 'Competition RANK() & Privacy',
-    body: 'Calculate tie-aware ranks across Section, Class, Branch and Department cohorts with opt-in student leaderboards.',
+    tag: 'Identity & Security',
+    title: 'Structured PINs, Auto IDs & 2FA',
+    body: 'Parse student PINs (24295-AI-001), auto-generate role Employee IDs (GIET-LEC-001), encrypt user records with AES-256-GCM, and protect staff with Google Authenticator.',
     featured: false
   },
   {
     icon: BookOpen,
-    tag: 'Media Delivery',
-    title: 'Private Streaming & PDF Notes',
-    body: 'HTTP 206 Byte-Range video playback and in-app PDF notes streaming link watched progress directly to daily learning requirements.',
+    tag: 'Media & Campus Desk',
+    title: 'Private Streaming & Contact Inbox',
+    body: 'HTTP 206 Byte-Range video playback, in-app Drive PDF notes, and direct Contact & Support mails routed into the Administration inbox.',
     featured: false
   }
 ];
@@ -196,12 +197,12 @@ const PORTAL_ROLES = [
   {
     role: 'Students',
     badge: 'PIN Roster',
-    points: ['My Results & Consolidated Ranks', 'Daily Video & PDF Notes Viewer', 'Physical Notebook Remarks & Certificates']
+    points: ['My Results & Consolidated Ranks', 'Daily Video & PDF Notes Viewer', 'Physical Notebook Remarks & Direct Support']
   },
   {
     role: 'Lecturers & Class Teachers',
     badge: 'My Classes & Subjects',
-    points: ['Spreadsheet Evaluation & Marks Registers', 'Individual & Bulk Physical Verification', 'Class Teacher Section Reports']
+    points: ['Spreadsheet Evaluation & Marks Registers', 'Individual & Bulk Physical Verification', 'Google Authenticator 2FA & Section Reports']
   },
   {
     role: 'Laboratory Technicians',
@@ -211,13 +212,20 @@ const PORTAL_ROLES = [
   {
     role: 'HOD, VP & Principal',
     badge: 'Executive Oversight',
-    points: ['Department Comparison Analytics', 'Approved Result Correction Queue', 'CSV & A4 PDF Academic Registers']
+    points: ['Department Comparison Analytics', 'Approved Result Correction Queue', 'Administration Contact Mails & CSV/PDF Exports']
   }
 ];
 
 export function Landing() {
   const [dark, setDark] = useState(() => localStorage.getItem('nexus-theme') === 'dark');
   const [activeTab, setActiveTab] = useState<(typeof HERO_PREVIEWS)[number]['id']>('student');
+
+  usePageSeo({
+    title: 'NEXUS LMS — GIET Polytechnic College | Academic & Learning Platform',
+    description:
+      'NEXUS LMS unifies courses, private video lectures, handwritten notebook verification, evaluation marks, and cohort rankings for GIET Polytechnic College.',
+    path: '/'
+  });
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -233,7 +241,7 @@ export function Landing() {
         <div className="landing-container landing-nav-inner">
           <Link to="/" className="brand">
             <span className="brand-mark">
-              <img src="/nexus-logo.png" alt="NEXUS LMS" />
+              <img src="/nexus-logo.png" alt="NEXUS LMS" width={40} height={40} />
             </span>
             <div>
               <strong>
@@ -247,6 +255,7 @@ export function Landing() {
             <a href="#architecture">Hierarchy</a>
             <a href="#workflows">Capabilities</a>
             <a href="#portals">Portals</a>
+            <Link to="/contact">Contact</Link>
           </nav>
 
           <div className="landing-nav-actions">
@@ -468,6 +477,9 @@ export function Landing() {
               <Link className="landing-v2-ghost-cta" to="/download-apk">
                 <Download size={16} /> Get Android APK
               </Link>
+              <Link className="landing-v2-ghost-cta" to="/contact">
+                <ShieldCheck size={16} /> Contact Support
+              </Link>
             </div>
           </div>
         </section>
@@ -478,9 +490,13 @@ export function Landing() {
           <div className="row">
             <Layers size={16} />
             <strong>NEXUS LMS</strong>
-            <span>· GIET Polytechnic College</span>
+            <span>· GIET Polytechnic College · nexusgpoly.in</span>
           </div>
-          <span>React · NestJS · Neon PostgreSQL · Google Drive &amp; Backblaze B2</span>
+          <div className="inline" style={{ flexWrap: 'wrap', gap: 16 }}>
+            <Link className="text-link" to="/login">Portal Sign in</Link>
+            <Link className="text-link" to="/download-apk">Android App (.apk)</Link>
+            <Link className="text-link" to="/contact">Contact &amp; Support</Link>
+          </div>
         </div>
       </footer>
     </div>

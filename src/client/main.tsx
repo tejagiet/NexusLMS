@@ -34,6 +34,7 @@ import { CourseCard } from './courses';
 import type { Notice } from './operations';
 import type { Course, Daily, MonitoringSummary } from './types';
 import { Landing } from './landing';
+import { usePageSeo } from './seo';
 import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
 import './style.css';
 
@@ -77,7 +78,7 @@ function Brand() {
   return (
     <div className="brand">
       <span className="brand-mark">
-        <img src="/nexus-logo.png" alt="NEXUS LMS" />
+        <img src="/nexus-logo.png" alt="NEXUS LMS" width={40} height={40} />
       </span>
       <div>
         <strong>NEXUS<span> LMS</span></strong>
@@ -88,30 +89,61 @@ function Brand() {
 }
 
 function DownloadApkPage() {
+  usePageSeo({
+    title: 'Download NEXUS LMS Android App (.apk) — GIET Polytechnic College',
+    description:
+      'Download the official release-signed NEXUS LMS Android APK for nexusgpoly.in with push academic notices, course streaming, and notebook tracking.',
+    path: '/download-apk'
+  });
   useEffect(() => { syncNativeStatusBar('LIGHT'); }, []);
+  const versionQ = useQuery({
+    queryKey: ['public-mobile-version'],
+    queryFn: () => api<{
+      appId: string;
+      versionCode: number;
+      versionName: string;
+      apkUrl: string;
+      apkSizeBytes: number | null;
+      releaseNotes?: string;
+      updatedAt?: string;
+    }>('/mobile/version'),
+    staleTime: 60_000
+  });
+  const meta = versionQ.data;
+  const ver = meta?.versionName || '1.6.7';
+  const buildNo = meta?.versionCode ?? 14;
+  const sizeText = meta?.apkSizeBytes ? `${(meta.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Verified APK';
   return (
-    <main className="content" style={{ maxWidth: 880, margin: '0 auto' }}>
+    <main className="content" style={{ maxWidth: 920, margin: '0 auto' }}>
       <div className="section-head" style={{ marginBottom: 16 }}>
         <PageTitle
           tag="Mobile Application"
           title="Download NEXUS LMS for Android (.apk)"
-          description="Install the official Android app with real-time notifications, gesture controls, and course video streaming."
+          description="Install the release-signed Android app connected to nexusgpoly.in with push notifications and course streaming."
         />
-        <Link className="secondary" to="/login">
-          Open Portal <ArrowRight size={16} />
-        </Link>
+        <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <Link className="secondary" to="/">
+            Home
+          </Link>
+          <Link className="secondary" to="/contact">
+            Contact
+          </Link>
+          <Link className="primary" to="/login">
+            Open Portal <ArrowRight size={16} />
+          </Link>
+        </div>
       </div>
 
       <section className="hero" style={{ marginBottom: 18 }}>
         <div>
-          <span className="eyebrow">v1.6.7 · Android 8.0 – 17 · edu.giet.nexuslms</span>
+          <span className="eyebrow">v{ver} (Build {buildNo}) · {sizeText} · Android 8.0 – 17 · edu.giet.nexuslms</span>
           <h2>NEXUS LMS Mobile App</h2>
           <p>
-            Official mobile workspace opening straight into your institutional portal after sign-in—with push academic alerts,
-            automatic background app updates, physical notebook verification tracking, and customizable swipe sensitivity.
+            {meta?.releaseNotes ||
+              'Official release-signed mobile workspace opening directly into your institutional portal at nexusgpoly.in with push academic alerts, in-app updates, and contact support.'}
           </p>
           <a className="hero-button" href="/downloads/NEXUS-LMS.apk" download="NEXUS-LMS.apk">
-            <Download size={18} /> Download NEXUS-LMS.apk
+            <Download size={18} /> Download NEXUS-LMS.apk (v{ver})
           </a>
         </div>
         <div className="hero-art"><i /><i /><i /><Smartphone size={82} strokeWidth={1.1} /></div>
@@ -121,20 +153,96 @@ function DownloadApkPage() {
         <section className="panel stack">
           <h3><CheckCircle2 size={17} /> Included mobile features</h3>
           <ul className="list">
-            <li><ShieldCheck size={16} /> Direct sign-in into your NEXUS LMS workspace</li>
-            <li><Download size={16} /> In-app App Updates &amp; automatic update notifications</li>
-            <li><Bell size={16} /> High-priority heads-up push alerts for academic notices &amp; verification</li>
-            <li><Settings size={16} /> Swipe double-to-exit / minimize guard, edge sensitivity, haptics &amp; text scale</li>
-            <li><Lock size={16} /> Fixed locked bottom navigation bar &amp; persistent keep-screen-awake option</li>
+            <li><ShieldCheck size={16} /> Release-signed HTTPS-only connection to <code>nexusgpoly.in</code></li>
+            <li><Download size={16} /> Built-in App Updates page &amp; release notifications</li>
+            <li><Bell size={16} /> High-priority push alerts for academic notices, results &amp; notebook verification</li>
+            <li><Phone size={16} /> Direct Contact &amp; Support page delivered to Administration Contact Mails</li>
+            <li><Lock size={16} /> Locked bottom navigation bar &amp; persistent session restore</li>
           </ul>
         </section>
         <section className="panel stack">
           <h3>How to install on Android</h3>
           <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 8, color: 'var(--muted)' }}>
-            <li>Tap <strong>Download NEXUS-LMS.apk</strong> above to save the installer to your phone.</li>
-            <li>Open the downloaded <code>NEXUS-LMS.apk</code> and allow installs from your browser if prompted.</li>
-            <li>Sign in with your PIN, Employee ID, or Email and tap <strong>Allow</strong> on Notifications.</li>
+            <li>Tap <strong>Download NEXUS-LMS.apk</strong> above to save the signed installer ({sizeText}).</li>
+            <li>Open the downloaded <code>NEXUS-LMS.apk</code> and allow installs from your browser when prompted.</li>
+            <li>Sign in with your Student PIN (e.g. <code>24295-AI-001</code>), Employee ID, or Email and tap <strong>Allow</strong> on Notifications.</li>
           </ol>
+        </section>
+      </div>
+    </main>
+  );
+}
+
+function PublicContactPage() {
+  usePageSeo({
+    title: 'Contact & Support — NEXUS LMS | GIET Polytechnic College',
+    description:
+      'Contact GIET Polytechnic College academic coordinators, department HODs, and NEXUS LMS portal administration at nexusgpoly.in.',
+    path: '/contact'
+  });
+  useEffect(() => { syncNativeStatusBar('LIGHT'); }, []);
+  return (
+    <main className="content" style={{ maxWidth: 900, margin: '0 auto' }}>
+      <div className="section-head" style={{ marginBottom: 16 }}>
+        <PageTitle
+          tag="Campus Helpdesk"
+          title="Contact & Support — GIET Polytechnic College"
+          description="Reach institutional coordinators or sign in to deliver a support mail straight to Administration."
+        />
+        <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <Link className="secondary" to="/">
+            Home
+          </Link>
+          <Link className="secondary" to="/download-apk">
+            Android APK
+          </Link>
+          <Link className="primary" to="/login">
+            Sign in <ArrowRight size={16} />
+          </Link>
+        </div>
+      </div>
+
+      <div className="split">
+        <section className="panel stack">
+          <div className="profile-card-head">
+            <span className="profile-card-icon"><Building2 size={20} /></span>
+            <div>
+              <h3>Institutional Portal</h3>
+              <small className="muted">GIET Polytechnic College · NEXUS LMS</small>
+            </div>
+          </div>
+          <dl className="kv profile-kv">
+            <div>
+              <dt>Official web portal</dt>
+              <dd><a className="text-link" href="https://nexusgpoly.in">https://nexusgpoly.in</a></dd>
+            </div>
+            <div>
+              <dt>Android package ID</dt>
+              <dd><code>edu.giet.nexuslms</code></dd>
+            </div>
+            <div>
+              <dt>Account help</dt>
+              <dd>Sign in with your Student PIN (<code>24295-AI-001</code>), Employee ID, or institutional email.</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section className="panel stack">
+          <div className="profile-card-head">
+            <span className="profile-card-icon"><Mail size={20} /></span>
+            <div>
+              <h3>Send Contact Mail to Administration</h3>
+              <small className="muted">Verified students and faculty can message Principals, HODs, and Administrators directly inside the portal.</small>
+            </div>
+          </div>
+          <p className="muted" style={{ margin: 0 }}>
+            Once signed in, open <strong>Contact</strong> from the navigation menu to view your department coordinators and send a tracked support mail to Administration.
+          </p>
+          <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <Link className="hero-button" to="/login">
+              Sign in to Send Support Mail <ArrowRight size={16} />
+            </Link>
+          </div>
         </section>
       </div>
     </main>
@@ -430,6 +538,12 @@ function ContactPage({ user }: { user: Viewer }) {
 }
 
 function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
+  usePageSeo({
+    title: 'Sign In — NEXUS LMS | GIET Polytechnic College',
+    description:
+      'Sign in to GIET Polytechnic College NEXUS LMS using your Student PIN (24295-AI-001), Employee ID, or institutional email.',
+    path: '/login'
+  });
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<{
     challengeToken: string;
     user: { id: string; name: string; email: string };
@@ -490,14 +604,16 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
                   onLogin(result.user);
                 }}
               >
-                <Field name="identifier" title="Email, student PIN or employee ID" />
+                <Field name="identifier" title="Email, student PIN or employee ID" placeholder="24295-AI-001, GIET-LEC-001, or email" />
                 <Field name="password" title="Password" type="password" />
               </Form>
             </>
           )}
           {!isNativeApp() && (
-            <div className="signin-apk-link">
-              <Link className="text-link" to="/download-apk"><Smartphone size={15} /> Download NEXUS Android App (.apk)</Link>
+            <div className="signin-apk-link" style={{ display: 'flex', flexWrap: 'wrap', gap: 14, justifyContent: 'space-between' }}>
+              <Link className="text-link" to="/download-apk"><Smartphone size={15} /> Download Android App (.apk)</Link>
+              <Link className="text-link" to="/contact"><Phone size={14} /> Contact Support</Link>
+              <Link className="text-link" to="/">Home</Link>
             </div>
           )}
         </div>
@@ -870,6 +986,12 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
   const ctx = useAcademicContext();
   const navigate = useNavigate();
   const location = useLocation();
+  usePageSeo({
+    title: `${portal[role] ?? 'Workspace'} — NEXUS LMS`,
+    description: 'NEXUS LMS authenticated institutional workspace for GIET Polytechnic College.',
+    path: location.pathname,
+    noIndex: true
+  });
   const drawerRef = useRef(drawer);
   const pathRef = useRef(location.pathname);
   drawerRef.current = drawer;
@@ -1142,6 +1264,7 @@ function App() {
   }, []);
   if (user === undefined) return <div className="boot-loading"><Loading/></div>;
   if (!user && location.pathname === '/download-apk' && !isNativeApp()) return <DownloadApkPage/>;
+  if (!user && location.pathname === '/contact' && !isNativeApp()) return <PublicContactPage/>;
   return user ? <Workspace user={user} onProfile={setNormalizedUser} onLogout={() => { client.clear(); setUser(null); }}/> : (location.pathname === '/' && !isNativeApp()) ? <Landing/> : <SignIn onLogin={setNormalizedUser}/>;
 }
 
