@@ -1016,7 +1016,7 @@ export class OperationsController {
         });
       }
       if (credsToSend.length) {
-        void this.mailer.sendBulkCredentials(credsToSend).catch(() => undefined);
+        await this.mailer.sendBulkCredentials(credsToSend).catch(() => undefined);
       }
     }
     return created;
