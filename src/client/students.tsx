@@ -774,18 +774,29 @@ export function Students({ administrator }: { administrator: boolean }) {
                 });
                 const skipped = Math.max(0, rows.length - created.length);
                 setBulkResultMsg(
-                  `Registered ${created.length} student${created.length === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}.`
+                  `Registered ${created.length} student${created.length === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}. Welcome & verification emails sent via SMTP when configured.`
                 );
                 setSheetPreview(null);
                 setSheetError(null);
                 await Promise.all([students.refetch(), departments.refetch()]);
                 return;
               }
-              await api('/students', 'POST', { ...Object.fromEntries(form), sendCredentials: true });
+              const singleRes = await api<{ emailSent?: boolean; emailError?: string }>('/students', 'POST', {
+                ...Object.fromEntries(form),
+                sendCredentials: true
+              });
+              setBulkResultMsg(
+                singleRes.emailSent
+                  ? 'Student registered and credentials + verification email sent.'
+                  : singleRes.emailError
+                    ? `Student registered, but email could not be sent: ${singleRes.emailError}`
+                    : 'Student registered.'
+              );
               setSinglePin('');
               await students.refetch();
             }}
           >
+            {!bulk && bulkResultMsg && <small className="success">{bulkResultMsg}</small>}
             {bulk ? (
               <div className="stack">
                 {bulkResultMsg && <small className="success">{bulkResultMsg}</small>}

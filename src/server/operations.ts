@@ -950,7 +950,7 @@ export class OperationsController {
     const actor = userFrom(req);
     const restriction = this.studentScope(actor);
     const raw = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
-    const sendCredentials = Boolean(raw.sendCredentials);
+    const sendCredentials = raw.sendCredentials !== false;
     const data = input(studentRegistration, body);
     const created = (await this.registerStudents(actor, restriction, [{ ...data, mobile: data.mobile ?? null }]))[0];
     if (sendCredentials && created && this.mailer.isConfigured()) {
@@ -978,7 +978,7 @@ export class OperationsController {
     const payload = input(z.object({
       departmentId: z.union([identifier, z.literal('')]).optional(),
       sectionId: z.union([identifier, z.literal('')]).optional(),
-      sendCredentials: z.boolean().optional().default(false),
+      sendCredentials: z.boolean().optional().default(true),
       students: z.array(studentRegistration).min(1).max(500)
     }), body);
     const students = payload.students.map(s => ({
@@ -2109,7 +2109,7 @@ export class OperationsController {
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
       active: z.boolean().optional().default(true),
-      sendCredentials: z.boolean().optional().default(false)
+      sendCredentials: z.boolean().optional().default(true)
     }), body);
 
     const assignedRoles = [...new Set(data.roles?.length ? data.roles : data.role ? [data.role] : ['STUDENT' as const])] as Role[];
@@ -2258,7 +2258,7 @@ export class OperationsController {
       active: z.boolean().optional().default(true)
     });
     const { users: rows, sendCredentials } = input(z.object({
-      sendCredentials: z.boolean().optional().default(false),
+      sendCredentials: z.boolean().optional().default(true),
       users: z.array(bulkUserSchema).min(1).max(500)
     }), body);
 
