@@ -1,4 +1,4 @@
-import { Body, CanActivate, Controller, ExecutionContext, ForbiddenException, Get, HttpException, Inject, Injectable, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { Body, CanActivate, Controller, ExecutionContext, ForbiddenException, Get, HttpException, Inject, Injectable, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { hash, verify } from '@node-rs/argon2';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
@@ -6,6 +6,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { Db, input, isPermittedOrigin, type QueryClient, userFrom } from './core';
 import type { Actor } from './core';
+import { defaultWebsiteUrl, MailerService } from './mailer';
 import {
   buildOtpAuthUri,
   decryptSecret,
@@ -191,7 +192,10 @@ export class AuthGuard implements CanActivate {
 @Controller('auth')
 export class AuthController {
   private readonly dummyPassword = hash(randomBytes(32).toString('hex'));
-  constructor(@Inject(Db) private readonly db: Db) {}
+  constructor(
+    @Inject(Db) private readonly db: Db,
+    @Inject(MailerService) private readonly mailer: MailerService
+  ) {}
 
   private async issueLoginSession(
     response: Response,
@@ -611,6 +615,85 @@ export class AuthController {
   @UseGuards(AuthGuard)
   me(@Req() request: AuthRequest) {
     return userFrom(request);
+  }
+
+  @Get('verify-email')
+  async verifyEmailGet(@Query('token') rawToken?: string) {
+    return this.confirmEmailVerification(rawToken || '');
+  }
+
+  @Post('verify-email')
+  async verifyEmailPost(@Body() body: unknown) {
+    const data = input(z.object({ token: z.string().trim().min(16).max(256) }), body);
+    return this.confirmEmailVerification(data.token);
+  }
+
+  private async confirmEmailVerification(rawToken: string) {
+    const cleanToken = rawToken.trim();
+    if (!cleanToken || cleanToken.length < 16) {
+      throw new ForbiddenException('Invalid or missing verification token');
+    }
+    const row = await this.db.queryOne<{
+      id: string; name: string; email: string; pin: string | null; emailVerified: boolean; expiresAt: string | null;
+    }>(
+      `SELECT "id", "name", "email", "pin",
+              "email_verified" AS "emailVerified",
+              "email_verify_expires_at" AS "expiresAt"
+       FROM "User"
+       WHERE "email_verify_token" = $1
+       LIMIT 1`,
+      [cleanToken]
+    );
+    if (!row) {
+      throw new ForbiddenException('This verification link is invalid or has already been used.');
+    }
+    if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) {
+      throw new ForbiddenException('This verification link has expired. Please sign in and request a new one.');
+    }
+    await this.db.execute(
+      `UPDATE "User"
+       SET "email_verified" = TRUE,
+           "email_verified_at" = NOW(),
+           "email_verify_token" = NULL,
+           "email_verify_expires_at" = NULL
+       WHERE "id" = $1`,
+      [row.id]
+    );
+    return { verified: true, name: row.name, email: row.email, pin: row.pin, websiteUrl: defaultWebsiteUrl() };
+  }
+
+  @Post('resend-verification')
+  @UseGuards(AuthGuard)
+  async resendVerification(@Req() request: AuthRequest) {
+    const actor = userFrom(request);
+    const user = await this.db.queryOne<{ id: string; name: string; email: string; pin: string | null; employeeId: string | null; emailVerified: boolean }>(
+      `SELECT "id", "name", "email", "pin", "employeeId", "email_verified" AS "emailVerified" FROM "User" WHERE "id" = $1`,
+      [actor.id]
+    );
+    if (!user) throw new UnauthorizedException();
+    if (user.emailVerified) return { sent: false, alreadyVerified: true };
+    if (!this.mailer.isConfigured()) {
+      throw new ForbiddenException('SMTP server is not configured yet. Please contact your administrator.');
+    }
+    const verifyToken = randomBytes(32).toString('hex');
+    await this.db.execute(
+      `UPDATE "User"
+       SET "email_verify_token" = $2,
+           "email_verify_expires_at" = NOW() + interval '7 days'
+       WHERE "id" = $1`,
+      [user.id, verifyToken]
+    );
+    const websiteUrl = defaultWebsiteUrl();
+    const mail = await this.mailer.sendVerificationEmail({
+      to: user.email,
+      name: user.name,
+      pin: user.pin,
+      employeeId: user.employeeId,
+      websiteUrl,
+      verifyUrl: `${websiteUrl}/verify-email?token=${encodeURIComponent(verifyToken)}`
+    });
+    if (!mail.sent) throw new ForbiddenException(mail.error || 'Failed to send verification email');
+    return { sent: true, to: user.email };
   }
 
   @Get('notification-token')

@@ -768,7 +768,10 @@ export function Students({ administrator }: { administrator: boolean }) {
                   throw new Error('Choose a CSV sheet file up to 1 MB');
                 }
                 const rows = parseStudentCsv(await file.text());
-                const created = await api<{ id: string }[]>('/students/bulk', 'POST', { students: rows });
+                const created = await api<{ id: string }[]>('/students/bulk', 'POST', {
+                  students: rows,
+                  sendCredentials: true
+                });
                 const skipped = Math.max(0, rows.length - created.length);
                 setBulkResultMsg(
                   `Registered ${created.length} student${created.length === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}.`
@@ -778,7 +781,7 @@ export function Students({ administrator }: { administrator: boolean }) {
                 await Promise.all([students.refetch(), departments.refetch()]);
                 return;
               }
-              await api('/students', 'POST', Object.fromEntries(form));
+              await api('/students', 'POST', { ...Object.fromEntries(form), sendCredentials: true });
               setSinglePin('');
               await students.refetch();
             }}

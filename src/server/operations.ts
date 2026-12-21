@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hash } from '@node-rs/argon2';
@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { authenticateNotificationPoll, AuthGuard, AuthRequest, invalidateSessionCache } from './auth';
 import { academicDate, actorColumns, canCreate, courseAccess, dateInput, Db, deadline, has, identifier, input, institution, type QueryClient, scopeSql, userFrom } from './core';
 import { queryMonitoringRows } from './learning';
+import { defaultWebsiteUrl, MailerService } from './mailer';
 import {
   EMPLOYEE_ROLE_PREFIX,
   encryptUserProfilePayload,
@@ -52,6 +53,22 @@ const assertManageAuthority = (actor: ReturnType<typeof userFrom>) => {
   if (isTopManagement(actor)) return { top: true as const, departmentId: null as string | null };
   if (has(actor, 'HOD') && actor.departmentId) return { top: false as const, departmentId: actor.departmentId };
   throw new ForbiddenException();
+};
+const formatRoleLabel = (role: Role): string => ({
+  STUDENT: 'Student',
+  LECTURER: 'Lecturer',
+  LAB_TECHNICIAN: 'Lab Technician',
+  HOD: 'Head of Department',
+  VICE_PRINCIPAL: 'Vice Principal',
+  PRINCIPAL: 'Principal',
+  ADMIN: 'System Administrator'
+}[role] ?? role);
+const generateTemporaryPassword = (): string => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#';
+  const bytes = randomBytes(12);
+  let out = 'Nx';
+  for (let i = 0; i < 10; i++) out += chars[bytes[i] % chars.length];
+  return out;
 };
 
 const NOTICE_TYPES = [
@@ -107,7 +124,26 @@ const DEFAULT_MOBILE_RELEASE = {
 
 @Controller()
 export class OperationsController {
-  constructor(@Inject(Db) private readonly db: Db) {}
+  constructor(
+    @Inject(Db) private readonly db: Db,
+    @Inject(MailerService) private readonly mailer: MailerService
+  ) {}
+
+  private async issueEmailVerifyUrl(userId: string): Promise<{ websiteUrl: string; verifyUrl: string }> {
+    const verifyToken = randomBytes(32).toString('hex');
+    await this.db.execute(
+      `UPDATE "User"
+       SET "email_verify_token" = $2,
+           "email_verify_expires_at" = NOW() + interval '7 days'
+       WHERE "id" = $1`,
+      [userId, verifyToken]
+    );
+    const websiteUrl = defaultWebsiteUrl();
+    return {
+      websiteUrl,
+      verifyUrl: `${websiteUrl}/verify-email?token=${encodeURIComponent(verifyToken)}`
+    };
+  }
 
   @Get('health')
   async health() {
@@ -913,8 +949,25 @@ export class OperationsController {
   async registerStudent(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     const restriction = this.studentScope(actor);
+    const raw = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
+    const sendCredentials = Boolean(raw.sendCredentials);
     const data = input(studentRegistration, body);
-    return (await this.registerStudents(actor, restriction, [{ ...data, mobile: data.mobile ?? null }]))[0];
+    const created = (await this.registerStudents(actor, restriction, [{ ...data, mobile: data.mobile ?? null }]))[0];
+    if (sendCredentials && created && this.mailer.isConfigured()) {
+      const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(created.id);
+      const mail = await this.mailer.sendCredentialEmail({
+        to: data.email,
+        name: data.name,
+        roleLabel: 'Student',
+        loginIdentifier: data.pin,
+        pin: data.pin,
+        password: data.password,
+        websiteUrl,
+        verifyUrl
+      });
+      return { ...created, emailSent: mail.sent, emailError: mail.error };
+    }
+    return created;
   }
 
   @UseGuards(AuthGuard)
@@ -925,6 +978,7 @@ export class OperationsController {
     const payload = input(z.object({
       departmentId: z.union([identifier, z.literal('')]).optional(),
       sectionId: z.union([identifier, z.literal('')]).optional(),
+      sendCredentials: z.boolean().optional().default(false),
       students: z.array(studentRegistration).min(1).max(500)
     }), body);
     const students = payload.students.map(s => ({
@@ -933,7 +987,39 @@ export class OperationsController {
       departmentId: s.departmentId || payload.departmentId || undefined,
       sectionId: s.sectionId || (!s.branch && !s.section && !s.semester ? payload.sectionId : undefined) || undefined
     }));
-    return this.registerStudents(actor, restriction, students, { skipDuplicates: true });
+    const created = await this.registerStudents(actor, restriction, students, { skipDuplicates: true });
+    if (payload.sendCredentials && created.length && this.mailer.isConfigured()) {
+      const createdIds = created.map(c => c.id);
+      const createdRows = await this.db.queryAll<{ id: string; name: string; email: string; pin: string | null }>(
+        `SELECT "id", "name", "email", "pin" FROM "User" WHERE "id" = ANY($1::text[])`,
+        [createdIds]
+      );
+      const pwByEmail = new Map(students.map(s => [s.email.toLowerCase(), s.password]));
+      const pwByPin = new Map(students.map(s => [s.pin.toLowerCase(), s.password]));
+      const credsToSend: Array<{
+        to: string; name: string; roleLabel: string; loginIdentifier: string;
+        pin: string | null; password: string; websiteUrl: string; verifyUrl: string;
+      }> = [];
+      for (const row of createdRows) {
+        const password = pwByEmail.get(row.email.toLowerCase()) || (row.pin ? pwByPin.get(row.pin.toLowerCase()) : undefined);
+        if (!password) continue;
+        const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(row.id);
+        credsToSend.push({
+          to: row.email,
+          name: row.name,
+          roleLabel: 'Student',
+          loginIdentifier: row.pin || row.email,
+          pin: row.pin,
+          password,
+          websiteUrl,
+          verifyUrl
+        });
+      }
+      if (credsToSend.length) {
+        void this.mailer.sendBulkCredentials(credsToSend).catch(() => undefined);
+      }
+    }
+    return created;
   }
 
   private parseSemesterNumber(raw?: string): number | null {
@@ -2022,7 +2108,8 @@ export class OperationsController {
       mobile: mobileInputSchema,
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
-      active: z.boolean().optional().default(true)
+      active: z.boolean().optional().default(true),
+      sendCredentials: z.boolean().optional().default(false)
     }), body);
 
     const assignedRoles = [...new Set(data.roles?.length ? data.roles : data.role ? [data.role] : ['STUDENT' as const])] as Role[];
@@ -2059,7 +2146,7 @@ export class OperationsController {
     const mobile = data.mobile ?? null;
     const passwordHash = await hash(data.password);
 
-    return this.db.transaction(async tx => {
+    const result = await this.db.transaction(async tx => {
       const primaryStaffRole = assignedRoles.find(r => r !== 'STUDENT');
       const employeeId = data.employeeId?.trim() || (primaryStaffRole ? await nextEmployeeIdForRole(tx, primaryStaffRole) : null);
       const encryptedProfile = encryptUserProfilePayload({
@@ -2133,6 +2220,24 @@ export class OperationsController {
       );
       return created;
     });
+
+    if (data.sendCredentials && result && this.mailer.isConfigured()) {
+      const primaryRole = assignedRoles[0] ?? 'LECTURER';
+      const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(result.id);
+      const mail = await this.mailer.sendCredentialEmail({
+        to: result.email,
+        name: result.name,
+        roleLabel: formatRoleLabel(primaryRole),
+        loginIdentifier: result.employeeId || result.pin || result.email,
+        employeeId: result.employeeId,
+        pin: result.pin,
+        password: data.password,
+        websiteUrl,
+        verifyUrl
+      });
+      return { ...result, emailSent: mail.sent, emailError: mail.error };
+    }
+    return result;
   }
 
   @UseGuards(AuthGuard)
@@ -2152,7 +2257,10 @@ export class OperationsController {
       department: z.string().trim().max(120).optional(),
       active: z.boolean().optional().default(true)
     });
-    const { users: rows } = input(z.object({ users: z.array(bulkUserSchema).min(1).max(500) }), body);
+    const { users: rows, sendCredentials } = input(z.object({
+      sendCredentials: z.boolean().optional().default(false),
+      users: z.array(bulkUserSchema).min(1).max(500)
+    }), body);
 
     const seenEmails = new Set<string>();
     const seenEmpIds = new Set<string>();
@@ -2226,7 +2334,7 @@ export class OperationsController {
 
     const passwordHashes = await Promise.all(rowsToInsert.map(r => hash(r.password)));
 
-    return this.db.transaction(async tx => {
+    const result = await this.db.transaction(async tx => {
       const txConflicts = await tx.queryAll<{ email: string; employeeId: string | null; pin: string | null }>(
         `SELECT "email", "employeeId", "pin" FROM "User"
          WHERE LOWER("email") = ANY($1::text[])
@@ -2371,6 +2479,123 @@ export class OperationsController {
 
       return { createdCount: created.length, skippedCount, users: created };
     });
+
+    let emailSentCount = 0;
+    let emailFailedCount = 0;
+    if (sendCredentials && result.users.length && this.mailer.isConfigured()) {
+      const pwByEmail = new Map(normalizedRows.map(r => [r.email.toLowerCase(), r.password]));
+      const items: Array<{
+        to: string; name: string; roleLabel: string; loginIdentifier: string;
+        employeeId: string | null; pin: string | null; password: string;
+        websiteUrl: string; verifyUrl: string;
+      }> = [];
+      for (const u of result.users) {
+        const password = pwByEmail.get(u.email.toLowerCase());
+        if (!password) continue;
+        const primaryRole = u.roles[0] ?? 'LECTURER';
+        const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(u.id);
+        items.push({
+          to: u.email,
+          name: u.name,
+          roleLabel: formatRoleLabel(primaryRole),
+          loginIdentifier: u.employeeId || u.pin || u.email,
+          employeeId: u.employeeId,
+          pin: u.pin,
+          password,
+          websiteUrl,
+          verifyUrl
+        });
+      }
+      if (items.length) {
+        const mailSummary = await this.mailer.sendBulkCredentials(items);
+        emailSentCount = mailSummary.sentCount;
+        emailFailedCount = mailSummary.failedCount;
+      }
+    }
+    return { ...result, emailSentCount, emailFailedCount };
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('admin/smtp/status')
+  async getSmtpStatus(@Req() req: AuthRequest) {
+    const actor = userFrom(req);
+    if (!isTopManagement(actor)) throw new ForbiddenException('Only administration and leadership can view SMTP settings');
+    return this.mailer.getStatus();
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('admin/smtp/test')
+  async testSmtp(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    if (!isTopManagement(actor)) throw new ForbiddenException('Only administration and leadership can test SMTP settings');
+    const data = input(z.object({
+      to: z.union([z.string().trim().email().max(254).toLowerCase(), z.literal('')]).optional()
+    }), body ?? {});
+    if (!this.mailer.isConfigured()) {
+      return { ok: false, configured: false, sent: false, error: 'SMTP is not configured. Set SMTP_HOST, SMTP_USER, and SMTP_PASS in your environment.' };
+    }
+    const verify = await this.mailer.verify();
+    if (!verify.ok) {
+      return { ok: false, configured: true, sent: false, error: verify.error };
+    }
+    const targetEmail = data.to || actor.email;
+    const sent = await this.mailer.sendTestEmail(targetEmail, actor.name);
+    return { ok: sent.sent, configured: true, sent: sent.sent, to: targetEmail, messageId: sent.messageId, error: sent.error };
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('admin/users/:id/send-credentials')
+  async sendUserCredentials(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const cleanId = input(identifier, id);
+    const data = input(z.object({
+      password: z.string().min(8).max(256).optional()
+    }), body ?? {});
+    if (!this.mailer.isConfigured()) {
+      throw new BadRequestException('SMTP server is not configured. Set SMTP_HOST, SMTP_USER, and SMTP_PASS first.');
+    }
+    const target = await this.db.queryOne<{
+      id: string; name: string; email: string; employeeId: string | null; pin: string | null;
+      departmentId: string | null; roles: Role[]; active: boolean;
+    }>(
+      `SELECT "id", "name", "email", "employeeId", "pin", "departmentId", "active", "roles"::text[] AS "roles"
+       FROM "User" WHERE "id" = $1`,
+      [cleanId]
+    );
+    if (!target) throw new NotFoundException('User not found');
+    if (!scopeAuth.top) {
+      if (target.departmentId !== scopeAuth.departmentId || target.roles.some(r => !HOD_MANAGEABLE_ROLES.has(r))) {
+        throw new ForbiddenException('You can only share credentials for students, lecturers, and lab technicians in your department');
+      }
+    }
+    const tempPassword = data.password || generateTemporaryPassword();
+    if (!data.password) {
+      const passwordHash = await hash(tempPassword);
+      await this.db.execute(`UPDATE "User" SET "password" = $2 WHERE "id" = $1`, [target.id, passwordHash]);
+      invalidateSessionCache({ userId: target.id });
+    }
+    const primaryRole = target.roles[0] ?? 'STUDENT';
+    const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(target.id);
+    const mail = await this.mailer.sendCredentialEmail({
+      to: target.email,
+      name: target.name,
+      roleLabel: formatRoleLabel(primaryRole),
+      loginIdentifier: target.employeeId || target.pin || target.email,
+      employeeId: target.employeeId,
+      pin: target.pin,
+      password: tempPassword,
+      websiteUrl,
+      verifyUrl
+    });
+    if (!mail.sent) {
+      throw new BadRequestException(mail.error || 'Failed to send credentials email');
+    }
+    await this.db.execute(
+      `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'SEND_CREDENTIALS', $3)`,
+      [randomUUID(), actor.id, target.id]
+    );
+    return { sent: true, to: target.email, messageId: mail.messageId, passwordReset: !data.password };
   }
 
   @UseGuards(AuthGuard)

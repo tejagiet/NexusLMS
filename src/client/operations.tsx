@@ -848,8 +848,29 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   const client = useQueryClient();
   const structure = useQuery({ queryKey: ['academic-structure'], queryFn: () => api<AcademicDepartment[]>('/admin/academic-structure') });
   const users = useQuery({ queryKey: ['users'], queryFn: () => api<AdminUser[]>('/admin/users') });
+  const smtpStatus = useQuery({
+    queryKey: ['admin-smtp-status'],
+    queryFn: () => api<{
+      configured: boolean;
+      enabled: boolean;
+      host: string | null;
+      port: number | null;
+      secure: boolean;
+      from: string | null;
+      replyTo: string | null;
+      user: string | null;
+    }>('/admin/smtp/status'),
+    enabled: isTopExec
+  });
   const contactMessagesQ = useQuery({ queryKey: ['admin-contact-messages'], queryFn: () => api<AdminContactMessage[]>('/admin/contact-messages') });
   const storage = useQuery({ queryKey: ['storage'], queryFn: () => api<StorageUsage>('/storage/usage') });
+
+  const [smtpTestTo, setSmtpTestTo] = useState('');
+  const [smtpTestMsg, setSmtpTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [smtpTestBusy, setSmtpTestBusy] = useState(false);
+  const [credShareMsg, setCredShareMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [facultySendCreds, setFacultySendCreds] = useState(true);
+  const [accountSendCreds, setAccountSendCreds] = useState(true);
 
   const [contactQuery, setContactQuery] = useState('');
   const [contactStatusFilter, setContactStatusFilter] = useState('');
@@ -1054,25 +1075,37 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                       throw new Error('Choose a CSV sheet file up to 1 MB');
                     }
                     const rows = parseFacultyCsv(await file.text());
-                    const res = await api<{ createdCount: number; skippedCount?: number }>('/admin/users/bulk', 'POST', { users: rows });
+                    const res = await api<{ createdCount: number; skippedCount?: number; emailSentCount?: number; emailFailedCount?: number }>('/admin/users/bulk', 'POST', {
+                      users: rows,
+                      sendCredentials: Boolean(facultySendCreds && smtpStatus.data?.configured)
+                    });
                     setFacultySheetPreview(null);
                     setFacultySheetError(null);
                     const skipped = res.skippedCount ?? 0;
+                    const emailed = res.emailSentCount ?? 0;
+                    const emailFailed = res.emailFailedCount ?? 0;
+                    const emailPart = facultySendCreds && smtpStatus.data?.configured && res.createdCount > 0
+                      ? ` · Credentials emailed: ${emailed}${emailFailed ? `, failed: ${emailFailed}` : ''}`
+                      : '';
                     setFacultyBulkMsg(
-                      `Created ${res.createdCount} staff account${res.createdCount === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}.`
+                      `Created ${res.createdCount} staff account${res.createdCount === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}${emailPart}.`
                     );
                     await Promise.all([refreshUsers(), structure.refetch()]);
                     return;
                   }
-                  await api('/admin/users', 'POST', {
+                  const created = await api<{ emailSent?: boolean; emailError?: string }>('/admin/users', 'POST', {
                     name: String(form.get('name') ?? '').trim(),
                     email: String(form.get('email') ?? '').trim(),
                     employeeId: String(form.get('employeeId') ?? '').trim() || null,
                     mobile: String(form.get('mobile') ?? '').trim() || null,
                     role: String(form.get('role') ?? 'LECTURER'),
                     departmentId: String(form.get('departmentId') ?? '').trim() || null,
-                    password: String(form.get('password') ?? '')
+                    password: String(form.get('password') ?? ''),
+                    sendCredentials: Boolean(facultySendCreds && smtpStatus.data?.configured)
                   });
+                  if (facultySendCreds && smtpStatus.data?.configured) {
+                    setFacultyBulkMsg(created.emailSent ? 'Account created and credentials emailed via SMTP.' : `Account created, but email failed: ${created.emailError || 'SMTP error'}`);
+                  }
                   await Promise.all([refreshUsers(), nextEmpIdQ.refetch()]);
                 }}
               >
@@ -1159,6 +1192,16 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                     </div>
                     <Field name="password" title="Initial password (min 8 chars)" type="password" />
                   </>
+                )}
+                {smtpStatus.data?.configured && (
+                  <label className="inline" style={{ gap: 8, marginTop: 8, fontWeight: 500, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={facultySendCreds}
+                      onChange={e => setFacultySendCreds(e.target.checked)}
+                    />
+                    <span>Email login credentials via SMTP</span>
+                  </label>
                 )}
               </Form>
             </section>
@@ -1284,7 +1327,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
               <Form
                 text="Create user"
                 submit={async form => {
-                  await api('/admin/users', 'POST', {
+                  const created = await api<{ emailSent?: boolean; emailError?: string }>('/admin/users', 'POST', {
                     name: String(form.get('name') ?? '').trim(),
                     email: String(form.get('email') ?? '').trim(),
                     role: newUserRole,
@@ -1293,8 +1336,16 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                     mobile: String(form.get('mobile') ?? '').trim() || null,
                     departmentId: String(form.get('departmentId') ?? '').trim() || null,
                     sectionId: String(form.get('sectionId') ?? '').trim() || null,
-                    password: String(form.get('password') ?? '')
+                    password: String(form.get('password') ?? ''),
+                    sendCredentials: Boolean(accountSendCreds && smtpStatus.data?.configured)
                   });
+                  if (accountSendCreds && smtpStatus.data?.configured) {
+                    setCredShareMsg(
+                      created.emailSent
+                        ? { ok: true, text: 'User created and login credentials emailed via SMTP.' }
+                        : { ok: false, text: `User created, but email failed: ${created.emailError || 'SMTP error'}` }
+                    );
+                  }
                   await refreshUsers();
                 }}
               >
@@ -1335,6 +1386,19 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                     </select>
                   </label>
                 </div>
+                {smtpStatus.data?.configured && (
+                  <label className="inline" style={{ gap: 8, marginTop: 8, fontWeight: 500, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={accountSendCreds}
+                      onChange={e => setAccountSendCreds(e.target.checked)}
+                    />
+                    <span>Email login credentials via SMTP</span>
+                  </label>
+                )}
+                {credShareMsg && (
+                  <small className={credShareMsg.ok ? 'success' : 'error'}>{credShareMsg.text}</small>
+                )}
               </Form>
             </section>
 
@@ -1425,6 +1489,18 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                                 <button type="button" className="ghost" onClick={() => setEditingUser(user)}>
                                   <Edit3 size={14} /> Edit
                                 </button>
+                                {smtpStatus.data?.configured && (
+                                  <Action
+                                    className="ghost"
+                                    run={async () => {
+                                      if (!window.confirm(`Reset password and email new login credentials to ${user.email}?`)) return;
+                                      const res = await api<{ sent: boolean; to: string }>(`/admin/users/${user.id}/send-credentials`, 'POST', {});
+                                      setCredShareMsg({ ok: res.sent, text: `Credentials emailed to ${res.to}.` });
+                                    }}
+                                  >
+                                    <Mail size={14} /> Email creds
+                                  </Action>
+                                )}
                                 {user.id !== userId ? (
                                   <>
                                     <Action
@@ -1467,7 +1543,72 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
         )}
 
         {activeKey === 'contact' && (
-          <section className="panel stack">
+          <div className="stack">
+            {isTopExec && (
+              <section className="panel stack">
+                <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
+                  <div className="profile-card-head" style={{ marginBottom: 0 }}>
+                    <span className="profile-card-icon"><Mail size={18} /></span>
+                    <div>
+                      <h3>SMTP Mail Server (Credential Sharing)</h3>
+                      <small className="muted">Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` in your environment to email account credentials.</small>
+                    </div>
+                  </div>
+                  <span className={`pill ${smtpStatus.data?.configured ? 'done' : 'pending'}`}>
+                    {smtpStatus.data?.configured ? 'Connected' : 'Not configured'}
+                  </span>
+                </div>
+                {smtpStatus.data?.configured ? (
+                  <div className="stack" style={{ gap: 10 }}>
+                    <div className="inline" style={{ flexWrap: 'wrap', gap: 16 }}>
+                      <small className="muted"><strong>Host:</strong> {smtpStatus.data.host}:{smtpStatus.data.port} ({smtpStatus.data.secure ? 'SSL/TLS' : 'STARTTLS'})</small>
+                      <small className="muted"><strong>From:</strong> {smtpStatus.data.from}</small>
+                      <small className="muted"><strong>User:</strong> {smtpStatus.data.user}</small>
+                    </div>
+                    <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <input
+                        type="email"
+                        placeholder="Recipient email for test (defaults to your email)"
+                        value={smtpTestTo}
+                        onChange={e => setSmtpTestTo(e.target.value)}
+                        style={{ minWidth: 260, flex: '1 1 260px' }}
+                      />
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={smtpTestBusy}
+                        onClick={async () => {
+                          setSmtpTestBusy(true);
+                          setSmtpTestMsg(null);
+                          try {
+                            const res = await api<{ ok: boolean; sent: boolean; to?: string; error?: string }>('/admin/smtp/test', 'POST', { to: smtpTestTo.trim() });
+                            setSmtpTestMsg(
+                              res.ok && res.sent
+                                ? { ok: true, text: `Test email sent successfully to ${res.to}.` }
+                                : { ok: false, text: res.error || 'SMTP test failed' }
+                            );
+                          } catch (err) {
+                            setSmtpTestMsg({ ok: false, text: err instanceof Error ? err.message : 'SMTP test failed' });
+                          } finally {
+                            setSmtpTestBusy(false);
+                          }
+                        }}
+                      >
+                        {smtpTestBusy ? 'Testing…' : 'Send Test Email'}
+                      </button>
+                    </div>
+                    {smtpTestMsg && (
+                      <small className={smtpTestMsg.ok ? 'success' : 'error'}>{smtpTestMsg.text}</small>
+                    )}
+                  </div>
+                ) : (
+                  <small className="muted">
+                    Add <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>, and <code>SMTP_FROM</code> to <code>.env</code> (and Vercel Environment Variables), then restart the server.
+                  </small>
+                )}
+              </section>
+            )}
+            <section className="panel stack">
             <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
               <div className="profile-card-head" style={{ marginBottom: 0 }}>
                 <span className="profile-card-icon"><Mail size={18} /></span>
@@ -1584,6 +1725,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
               <Empty title="No contact mails received yet" />
             )}
           </section>
+          </div>
         )}
 
         {activeKey === 'storage' && (

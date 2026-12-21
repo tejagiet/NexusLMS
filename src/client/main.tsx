@@ -1176,6 +1176,7 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="/students" element={facultyRole ? <Students administrator={execRole}/> : <Navigate to="/" replace/>}/>
       {isNativeApp() && <Route path="/updates" element={<AppUpdatesPage/>}/>}
       <Route path="/contact" element={<ContactPage user={user}/>}/>
+      <Route path="/verify-email" element={<VerifyEmailPage/>}/>
       <Route
         path="/profile"
         element={
@@ -1193,6 +1194,60 @@ function Workspace({ user, onLogout, onProfile }: { user: Viewer; onProfile: (us
       <Route path="*" element={<Navigate to="/" replace/>}/>
     </Routes></Suspense></main></div>
     <nav className="mobile-tabbar" aria-label="Bottom navigation">{mobileTabs.map(({ to, name, icon: Icon }) => <NavLink to={to} end={to === '/'} key={to} onClick={() => setDrawer(false)}><Icon size={20}/><span>{name}</span></NavLink>)}</nav></div>;
+}
+
+function VerifyEmailPage() {
+  const location = useLocation();
+  const token = new URLSearchParams(location.search).get('token')?.trim() || '';
+  const [state, setState] = useState<{ status: 'loading' | 'ok' | 'error'; message: string; email?: string; pin?: string | null; websiteUrl?: string }>({
+    status: token ? 'loading' : 'error',
+    message: token ? 'Verifying your email address…' : 'Verification token is missing from the link.'
+  });
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    api<{ verified: boolean; name: string; email: string; pin?: string | null; websiteUrl?: string }>('/auth/verify-email', 'POST', { token })
+      .then(res => {
+        if (!active) return;
+        setState({
+          status: 'ok',
+          message: `Your email (${res.email}) has been verified successfully.`,
+          email: res.email,
+          pin: res.pin,
+          websiteUrl: res.websiteUrl || 'https://nexusgpoly.in'
+        });
+      })
+      .catch(err => {
+        if (!active) return;
+        setState({
+          status: 'error',
+          message: err instanceof Error ? err.message : 'This verification link is invalid or expired.'
+        });
+      });
+    return () => { active = false; };
+  }, [token]);
+
+  return (
+    <main className="content" style={{ maxWidth: 520, margin: '4rem auto', padding: '0 16px' }}>
+      <section className="panel stack" style={{ textAlign: 'center', padding: '2rem 1.5rem' }}>
+        <div className="inline" style={{ justifyContent: 'center', marginBottom: 8 }}>
+          <span className="profile-card-icon"><Mail size={22} /></span>
+        </div>
+        <h2>{state.status === 'ok' ? 'Email Verified' : state.status === 'error' ? 'Verification Failed' : 'Verifying Email'}</h2>
+        <p className={state.status === 'ok' ? 'success' : state.status === 'error' ? 'error' : 'muted'}>{state.message}</p>
+        {state.pin && (
+          <small className="muted">Student PIN: <strong>{state.pin}</strong></small>
+        )}
+        <small className="muted">
+          Website: <a href={state.websiteUrl || 'https://nexusgpoly.in'} className="text-link">{state.websiteUrl || 'https://nexusgpoly.in'}</a>
+        </small>
+        <div className="inline" style={{ justifyContent: 'center', gap: 10, marginTop: 8 }}>
+          <Link className="primary" to="/login">Sign in to NEXUS LMS</Link>
+        </div>
+      </section>
+    </main>
+  );
 }
 
 function normalizeRoles(raw: unknown): string[] {
@@ -1251,6 +1306,7 @@ function App() {
   if (user === undefined) return <div className="boot-loading"><Loading/></div>;
   if (!user && location.pathname === '/download-apk' && !isNativeApp()) return <DownloadApkPage/>;
   if (!user && location.pathname === '/contact' && !isNativeApp()) return <PublicContactPage/>;
+  if (location.pathname === '/verify-email') return <VerifyEmailPage/>;
   return user ? <Workspace user={user} onProfile={setNormalizedUser} onLogout={() => { client.clear(); setUser(null); }}/> : (location.pathname === '/' && !isNativeApp()) ? <Landing/> : <SignIn onLogin={setNormalizedUser}/>;
 }
 

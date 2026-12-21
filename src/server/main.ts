@@ -15,6 +15,7 @@ import { CoursesController } from './courses';
 import { EvaluationModule } from './evaluation.module';
 import { GoogleDriveModule } from './google-drive.module';
 import { LearningController } from './learning';
+import { MailerService } from './mailer';
 import { MediaController, Storage, StorageController } from './media';
 import { OperationsController } from './operations';
 
@@ -60,7 +61,7 @@ export class DatabaseErrors implements ExceptionFilter {
 }
 
 @Global()
-@Module({ providers: [Db], exports: [Db] })
+@Module({ providers: [Db, MailerService], exports: [Db, MailerService] })
 class DatabaseModule {}
 
 @Module({
