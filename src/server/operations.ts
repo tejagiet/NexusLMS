@@ -950,8 +950,9 @@ export class OperationsController {
     const actor = userFrom(req);
     const restriction = this.studentScope(actor);
     const raw = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
-    const sendCredentials = raw.sendCredentials !== false;
-    const data = input(studentRegistration, body);
+    const { sendCredentials: sendCredsRaw, ...studentBody } = raw;
+    const sendCredentials = sendCredsRaw !== false;
+    const data = input(studentRegistration, studentBody);
     const created = (await this.registerStudents(actor, restriction, [{ ...data, mobile: data.mobile ?? null }]))[0];
     if (sendCredentials && created && this.mailer.isConfigured()) {
       const { websiteUrl, verifyUrl } = await this.issueEmailVerifyUrl(created.id);
