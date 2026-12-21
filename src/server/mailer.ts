@@ -86,7 +86,18 @@ export function readSmtpConfig(): SmtpConfig | null {
 }
 
 export function defaultWebsiteUrl(): string {
-  return (process.env.FRONTEND_URL?.trim() || 'https://nexusgpoly.in').replace(/\/+$/, '');
+  const explicit = (process.env.PUBLIC_WEBSITE_URL?.trim() || process.env.FRONTEND_URL?.trim() || '').replace(/\/+$/, '');
+  if (!explicit) return 'https://nexusgpoly.in';
+  const lower = explicit.toLowerCase();
+  if (
+    lower.includes('lms.gietpoly.in') ||
+    lower.includes('localhost') ||
+    lower.includes('127.0.0.1') ||
+    lower.includes('.vercel.app')
+  ) {
+    return 'https://nexusgpoly.in';
+  }
+  return explicit;
 }
 
 export function defaultLoginUrl(): string {
