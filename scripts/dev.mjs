@@ -37,4 +37,5 @@ if (cloud) {
 } else {
   start('api', [tsxCli, 'watch', '--tsconfig', 'tsconfig.server.json', 'src/server/main.ts']);
 }
-start('web', [viteCli, '--port', '5173', '--strictPort']);
+const webPort = process.env.WEB_PORT || '5173';
+start('web', [viteCli, '--host', '--port', webPort, '--strictPort']);

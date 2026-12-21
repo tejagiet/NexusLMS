@@ -851,16 +851,6 @@ export function Students({ administrator }: { administrator: boolean }) {
                       value={singlePin}
                       onChange={e => setSinglePin(e.target.value)}
                     />
-                    {(() => {
-                      const parsed = parseClientStudentPin(singlePin);
-                      return parsed ? (
-                        <small className="muted">
-                          Joined {parsed.joinedYear} · College {parsed.collegeCode} · Branch {parsed.branchCode} · PIN {parsed.pinNumber}
-                        </small>
-                      ) : (
-                        <small className="muted">Format: YY + CollegeCode + Branch + PIN (24=Year, 295=College, AI=Branch, 001=PIN)</small>
-                      );
-                    })()}
                   </label>
                   <Field name="email" title="Registered email" type="email" />
                   <Field name="password" title="Initial password (8 characters minimum)" type="password" />

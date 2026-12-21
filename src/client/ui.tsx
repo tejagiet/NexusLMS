@@ -1,4 +1,4 @@
-import { BookOpen, CircleAlert, LoaderCircle } from 'lucide-react';
+import { BookOpen, CircleAlert, Eye, EyeOff, LoaderCircle } from 'lucide-react';
 import type { FormEvent, ReactNode } from 'react';
 import { useState } from 'react';
 
@@ -33,7 +33,36 @@ export function Form({ children, text, submit, reset = true }: { children: React
   return <form className="fields" onSubmit={onSubmit}>{children}<button className="primary" disabled={busy}>{busy ? 'Working…' : text}</button><ErrorMessage error={error}/>{done && <p className="success" role="status">Saved successfully.</p>}</form>;
 }
 export function Field({ name, title, type = 'text', defaultValue, min, required = true, placeholder }: { name: string; title: string; type?: string; defaultValue?: string | number; min?: number; required?: boolean; placeholder?: string }) {
-  return <label>{title}<input required={required} name={name} type={type} defaultValue={defaultValue} min={min} placeholder={placeholder}/></label>;
+  const [showPassword, setShowPassword] = useState(false);
+  const isPassword = type === 'password';
+  return (
+    <label>
+      {title}
+      {isPassword ? (
+        <span className="password-field">
+          <input
+            required={required}
+            name={name}
+            type={showPassword ? 'text' : 'password'}
+            defaultValue={defaultValue}
+            min={min}
+            placeholder={placeholder}
+          />
+          <button
+            type="button"
+            className="password-toggle"
+            aria-label={showPassword ? `Hide ${title}` : `Show ${title}`}
+            title={showPassword ? 'Hide password' : 'Show password'}
+            onClick={() => setShowPassword(visible => !visible)}
+          >
+            {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </span>
+      ) : (
+        <input required={required} name={name} type={type} defaultValue={defaultValue} min={min} placeholder={placeholder}/>
+      )}
+    </label>
+  );
 }
 export function Area({ name, title, defaultValue }: { name: string; title: string; defaultValue?: string }) {
   return <label>{title}<textarea required name={name} defaultValue={defaultValue} rows={4}/></label>;

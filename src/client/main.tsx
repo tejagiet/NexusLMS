@@ -18,7 +18,6 @@ import {
   logout,
   minimizeMobileApp,
   type MobileUpdateState,
-  parseClientStudentPin,
   requestMobileNotificationPermission,
   restore,
   sendMobileNotification,
@@ -460,7 +459,7 @@ function ContactPage({ user }: { user: Viewer }) {
             </div>
           </dl>
 
-          <h4 style={{ marginTop: 6, marginBottom: 4 }}>Administration &amp; Department Coordinators</h4>
+          <h4 style={{ marginTop: 6, marginBottom: 4 }}>Department HOD Contact</h4>
           <ErrorMessage error={dirQ.error} />
           {dirQ.isPending ? <Loading /> : (
             <div className="stack">
@@ -700,7 +699,6 @@ function ProfilePage({
   });
 
   const sp = studentProfile.data;
-  const parsedPin = sp?.pinDetails?.structured ? sp.pinDetails : parseClientStudentPin(sp?.pin ?? securityQ.data?.pin);
   const cohortText = sp
     ? [sp.department?.name, sp.section?.branch.name, sp.section?.semester, sp.section?.name].filter(Boolean).join(' · ')
     : '';
@@ -790,34 +788,22 @@ function ProfilePage({
                   <dt>College PIN</dt>
                   <dd>{sp?.pin ? <span className="pin-badge">{sp.pin}</span> : 'Unassigned'}</dd>
                 </div>
-                {parsedPin && (
-                  <div>
-                    <dt>PIN breakdown</dt>
-                    <dd>
-                      Joined {parsedPin.joinedYear} · College {parsedPin.collegeCode} · Branch {parsedPin.branchCode} · Serial {parsedPin.pinNumber}
-                    </dd>
-                  </div>
-                )}
+                <div>
+                  <dt>Mobile number</dt>
+                  <dd>{sp?.mobile || 'Not assigned'}</dd>
+                </div>
                 <div>
                   <dt>Department &amp; section</dt>
                   <dd>{cohortText || 'Not assigned to a section yet'}</dd>
                 </div>
               </dl>
-              {sp && (
-                <Form
-                  text="Save mobile number"
-                  reset={false}
-                  submit={async data => {
-                    await api('/auth/student-contact', 'POST', { mobile: data.get('mobile') });
-                    await Promise.all([studentProfile.refetch(), securityQ.refetch()]);
-                  }}
-                >
-                  <label>
-                    Mobile number
-                    <input type="tel" name="mobile" autoComplete="tel" placeholder="+919876543210" defaultValue={sp.mobile ?? ''} />
-                  </label>
-                </Form>
-              )}
+              <div className="inset profile-security-note">
+                <Lock size={16} />
+                <small className="muted">
+                  Your name, PIN, email, mobile number, and section placement are locked and managed by Administration.
+                  Use <Link className="text-link" to="/contact">Contact</Link> if any record needs correction.
+                </small>
+              </div>
             </div>
           ) : (
             <Form

@@ -59,10 +59,13 @@ test('allowedOrigins permits loopback sibling only outside production', () => {
     assert.deepEqual(allowedOrigins(), ['http://127.0.0.1:5173', 'http://localhost:5173']);
     process.env.NODE_ENV = 'production';
     assert.deepEqual(allowedOrigins(), ['http://127.0.0.1:5173']);
+    assert.equal(isPermittedOrigin('http://192.168.1.35:5173'), false);
     assert.equal(isPermittedOrigin('https://nexusgpoly.in'), true);
     assert.equal(isPermittedOrigin('https://www.nexusgpoly.in'), true);
     assert.equal(isPermittedOrigin('https://custom.nexus.example', { host: 'custom.nexus.example' }), true);
     assert.equal(isPermittedOrigin('https://evil.example', { host: 'nexusgpoly.in' }), false);
+    process.env.NODE_ENV = 'development';
+    assert.equal(isPermittedOrigin('http://192.168.1.35:5173'), true);
   } finally {
     process.env.FRONTEND_URL = prevUrl;
     process.env.NODE_ENV = prevEnv;

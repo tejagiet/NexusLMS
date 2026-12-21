@@ -181,18 +181,10 @@ export class OperationsController {
        FROM "User" u
        LEFT JOIN "Department" d ON d."id" = u."departmentId"
        WHERE u."active" = TRUE
-         AND (
-           u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[]
-           OR ('HOD'::"Role" = ANY(u."roles") AND ($1::text IS NULL OR u."departmentId" = $1))
-         )
-       ORDER BY
-         CASE u."roles"[1]::text
-           WHEN 'PRINCIPAL' THEN 1
-           WHEN 'VICE_PRINCIPAL' THEN 2
-           WHEN 'HOD' THEN 3
-           ELSE 4
-         END ASC,
-         u."name" ASC
+         AND 'HOD'::"Role" = ANY(u."roles")
+         AND NOT ('ADMIN'::"Role" = ANY(u."roles"))
+         AND ($1::text IS NULL OR u."departmentId" = $1)
+       ORDER BY d."name" ASC NULLS LAST, u."name" ASC
        LIMIT 30`,
       [actor.departmentId ?? null]
     );

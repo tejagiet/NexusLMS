@@ -406,8 +406,11 @@ export class AuthController {
   @Post('student-contact')
   @UseGuards(AuthGuard)
   async studentContact(@Req() req: AuthRequest, @Body() body: unknown) {
-    const { mobile } = input(z.object({ mobile: mobileInputSchema }).strict(), body);
     const actor = userFrom(req);
+    if (actor.roles.includes('STUDENT')) {
+      throw new ForbiddenException('Student mobile number is locked and can only be updated by Administration');
+    }
+    const { mobile } = input(z.object({ mobile: mobileInputSchema }).strict(), body);
     const current = await this.db.queryOne<{ name: string; email: string; pin: string | null; employeeId: string | null }>(
       `SELECT "name", "email", "pin", "employeeId" FROM "User" WHERE "id" = $1`,
       [actor.id]

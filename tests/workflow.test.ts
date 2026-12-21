@@ -65,7 +65,7 @@ test('course publication, private media, enrollment, physical notes verification
     const csvAccount = { token: 'Bearer ' + csvLogin.body.token };
     const profile = await auth(api.get('/api/auth/student-profile'), csvAccount).expect(200);
     assert.equal(profile.body.section.branch.name, 'Software');
-    await auth(api.post('/api/auth/student-contact'), csvAccount).send({ mobile: '+919999999999' }).expect(201);
+    await auth(api.post('/api/auth/student-contact'), csvAccount).send({ mobile: '+919999999999' }).expect(403);
     const rankings = await auth(api.get('/api/rankings'), csvAccount).expect(200);
     assert.equal(rankings.body.section.id, section.id);
     assert.deepEqual(rankings.body.rankings, []);
@@ -842,6 +842,7 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     const contactDir = await auth(api.get('/api/contact/directory'), { token: 'Bearer ' + pinStudLogin.body.token }).expect(200);
     assert.equal(contactDir.body.institution, 'GIET Polytechnic College');
     assert.ok(Array.isArray(contactDir.body.contacts));
+    assert.ok(contactDir.body.contacts.every((c: { role: string }) => c.role === 'HOD'));
     const contactMsg = await auth(api.post('/api/contact/message'), { token: 'Bearer ' + pinStudLogin.body.token }).send({
       category: 'Mobile App & Notifications',
       subject: 'Update check help',
