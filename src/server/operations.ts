@@ -933,7 +933,7 @@ export class OperationsController {
       departmentId: s.departmentId || payload.departmentId || undefined,
       sectionId: s.sectionId || (!s.branch && !s.section && !s.semester ? payload.sectionId : undefined) || undefined
     }));
-    return this.registerStudents(actor, restriction, students);
+    return this.registerStudents(actor, restriction, students, { skipDuplicates: true });
   }
 
   private parseSemesterNumber(raw?: string): number | null {
@@ -955,37 +955,85 @@ export class OperationsController {
   private async registerStudents(
     actor: ReturnType<typeof userFrom>,
     restriction: { departmentId?: string },
-    students: z.infer<typeof studentRegistration>[]
+    students: z.infer<typeof studentRegistration>[],
+    options?: { skipDuplicates?: boolean }
   ) {
+    const skipDuplicates = Boolean(options?.skipDuplicates);
     const seenEmails = new Set<string>();
     const seenPins = new Set<string>();
+    const dedupedStudents: z.infer<typeof studentRegistration>[] = [];
     for (let i = 0; i < students.length; i++) {
       const s = students[i];
-      const emailKey = s.email.toLowerCase();
-      const pinKey = s.pin.trim().toLowerCase();
-      if (seenEmails.has(emailKey)) throw new ConflictException(`Row ${i + 1}: duplicate email "${s.email}" inside sheet`);
-      if (seenPins.has(pinKey)) throw new ConflictException(`Row ${i + 1}: duplicate PIN "${s.pin}" inside sheet`);
-      seenEmails.add(emailKey);
-      seenPins.add(pinKey);
       if (s.departmentId && restriction.departmentId && s.departmentId !== restriction.departmentId) {
         throw new ForbiddenException();
       }
+      const emailKey = s.email.toLowerCase();
+      const pinKey = s.pin.trim().toLowerCase();
+      if (seenEmails.has(emailKey)) {
+        if (skipDuplicates) continue;
+        throw new ConflictException(`Row ${i + 1}: duplicate email "${s.email}" inside sheet`);
+      }
+      if (seenPins.has(pinKey)) {
+        if (skipDuplicates) continue;
+        throw new ConflictException(`Row ${i + 1}: duplicate PIN "${s.pin}" inside sheet`);
+      }
+      seenEmails.add(emailKey);
+      seenPins.add(pinKey);
+      dedupedStudents.push(s);
     }
 
-    const passwordHashes = await Promise.all(students.map(data => hash(data.password)));
+    if (!dedupedStudents.length) return [];
+
+    const existingConflicts = await this.db.queryAll<{ email: string; pin: string | null }>(
+      `SELECT "email", "pin" FROM "User"
+       WHERE LOWER("email") = ANY($1::text[])
+          OR LOWER(COALESCE("pin", '')) = ANY($2::text[])`,
+      [[...seenEmails], [...seenPins]]
+    );
+    const existingEmails = new Set(existingConflicts.map(c => c.email.toLowerCase()));
+    const existingPins = new Set(existingConflicts.map(c => c.pin?.trim().toLowerCase()).filter(Boolean) as string[]);
+
+    if (existingConflicts.length && !skipDuplicates) {
+      const first = existingConflicts[0];
+      const reason = seenEmails.has(first.email.toLowerCase()) ? `email "${first.email}"` : `PIN "${first.pin}"`;
+      throw new ConflictException(`A user with ${reason} is already registered`);
+    }
+
+    const toInsert = skipDuplicates
+      ? dedupedStudents.filter(s => !existingEmails.has(s.email.toLowerCase()) && !existingPins.has(s.pin.trim().toLowerCase()))
+      : dedupedStudents;
+
+    if (!toInsert.length) return [];
+
+    const passwordHashes = await Promise.all(toInsert.map(data => hash(data.password)));
 
     return this.db.transaction(async tx => {
       const conflicts = await tx.queryAll<{ email: string; pin: string | null }>(
         `SELECT "email", "pin" FROM "User"
          WHERE LOWER("email") = ANY($1::text[])
             OR LOWER(COALESCE("pin", '')) = ANY($2::text[])`,
-        [[...seenEmails], [...seenPins]]
+        [toInsert.map(s => s.email.toLowerCase()), toInsert.map(s => s.pin.trim().toLowerCase())]
       );
-      if (conflicts.length) {
+      if (conflicts.length && !skipDuplicates) {
         const first = conflicts[0];
-        const reason = seenEmails.has(first.email.toLowerCase()) ? `email "${first.email}"` : `PIN "${first.pin}"`;
+        const reason = toInsert.some(s => s.email.toLowerCase() === first.email.toLowerCase()) ? `email "${first.email}"` : `PIN "${first.pin}"`;
         throw new ConflictException(`A user with ${reason} is already registered`);
       }
+      const txExistingEmails = new Set(conflicts.map(c => c.email.toLowerCase()));
+      const txExistingPins = new Set(conflicts.map(c => c.pin?.trim().toLowerCase()).filter(Boolean) as string[]);
+      const finalRows: { record: z.infer<typeof studentRegistration>; passwordHash: string }[] = [];
+      for (let i = 0; i < toInsert.length; i++) {
+        const s = toInsert[i];
+        if (skipDuplicates && (txExistingEmails.has(s.email.toLowerCase()) || txExistingPins.has(s.pin.trim().toLowerCase()))) {
+          continue;
+        }
+        finalRows.push({ record: s, passwordHash: passwordHashes[i] });
+      }
+      if (!finalRows.length) return [];
+      students = finalRows.map(r => r.record);
+      const finalHashes = finalRows.map(r => r.passwordHash);
+      passwordHashes.length = 0;
+      passwordHashes.push(...finalHashes);
 
       const actorDept = restriction.departmentId
         ? await tx.queryOne<{ id: string; code: string; name: string }>(
@@ -2109,7 +2157,14 @@ export class OperationsController {
     const seenEmails = new Set<string>();
     const seenEmpIds = new Set<string>();
     const seenPins = new Set<string>();
-    const normalizedRows = rows.map((row, idx) => {
+    let skippedCount = 0;
+    const normalizedRows: Array<{
+      name: string; email: string; password: string; role?: string; employeeId?: string | null;
+      pin?: string | null; mobile?: string | null; departmentId?: string | null; department?: string;
+      active: boolean; assignedRole: Role; empId: string | null; pinVal: string | null; mobileVal: string | null;
+    }> = [];
+    for (let idx = 0; idx < rows.length; idx++) {
+      const row = rows[idx];
       const assignedRole = normalizeManagedRole(row.role, 'LECTURER');
       if (!scopeAuth.top && !HOD_MANAGEABLE_ROLES.has(assignedRole)) {
         throw new ForbiddenException(`Row ${idx + 1}: HOD can create Student, Lecturer, and Lab Technician accounts in their department`);
@@ -2124,41 +2179,89 @@ export class OperationsController {
       const pinVal = row.pin?.trim() || null;
       const pinKey = pinVal?.toLowerCase() ?? null;
 
-      if (seenEmails.has(emailKey)) throw new ConflictException(`Row ${idx + 1}: duplicate email "${row.email}" inside sheet`);
-      if (empKey && seenEmpIds.has(empKey)) throw new ConflictException(`Row ${idx + 1}: duplicate employee ID "${empId}" inside sheet`);
-      if (pinKey && seenPins.has(pinKey)) throw new ConflictException(`Row ${idx + 1}: duplicate PIN "${pinVal}" inside sheet`);
+      if (seenEmails.has(emailKey) || (empKey && seenEmpIds.has(empKey)) || (pinKey && seenPins.has(pinKey))) {
+        skippedCount += 1;
+        continue;
+      }
       seenEmails.add(emailKey);
       if (empKey) seenEmpIds.add(empKey);
       if (pinKey) seenPins.add(pinKey);
 
-      return {
+      normalizedRows.push({
         ...row,
+        active: row.active ?? true,
         assignedRole,
         empId,
         pinVal,
         mobileVal: row.mobile?.trim() || null
-      };
+      });
+    }
+
+    if (!normalizedRows.length) {
+      return { createdCount: 0, skippedCount, users: [] };
+    }
+
+    const preConflicts = await this.db.queryAll<{ email: string; employeeId: string | null; pin: string | null }>(
+      `SELECT "email", "employeeId", "pin" FROM "User"
+       WHERE LOWER("email") = ANY($1::text[])
+          OR ($2::text[] <> '{}'::text[] AND LOWER(COALESCE("employeeId", '')) = ANY($2::text[]))
+          OR ($3::text[] <> '{}'::text[] AND LOWER(COALESCE("pin", '')) = ANY($3::text[]))`,
+      [[...seenEmails], [...seenEmpIds], [...seenPins]]
+    );
+    const existingEmails = new Set(preConflicts.map(c => c.email.toLowerCase()));
+    const existingEmpIds = new Set(preConflicts.map(c => c.employeeId?.trim().toLowerCase()).filter(Boolean) as string[]);
+    const existingPins = new Set(preConflicts.map(c => c.pin?.trim().toLowerCase()).filter(Boolean) as string[]);
+
+    const rowsToInsert = normalizedRows.filter(r => {
+      const dup = existingEmails.has(r.email.toLowerCase())
+        || (r.empId && existingEmpIds.has(r.empId.toLowerCase()))
+        || (r.pinVal && existingPins.has(r.pinVal.toLowerCase()));
+      if (dup) skippedCount += 1;
+      return !dup;
     });
 
-    const passwordHashes = await Promise.all(normalizedRows.map(r => hash(r.password)));
+    if (!rowsToInsert.length) {
+      return { createdCount: 0, skippedCount, users: [] };
+    }
+
+    const passwordHashes = await Promise.all(rowsToInsert.map(r => hash(r.password)));
 
     return this.db.transaction(async tx => {
-      const conflicts = await tx.queryAll<{ email: string; employeeId: string | null; pin: string | null }>(
+      const txConflicts = await tx.queryAll<{ email: string; employeeId: string | null; pin: string | null }>(
         `SELECT "email", "employeeId", "pin" FROM "User"
          WHERE LOWER("email") = ANY($1::text[])
             OR ($2::text[] <> '{}'::text[] AND LOWER(COALESCE("employeeId", '')) = ANY($2::text[]))
             OR ($3::text[] <> '{}'::text[] AND LOWER(COALESCE("pin", '')) = ANY($3::text[]))`,
-        [[...seenEmails], [...seenEmpIds], [...seenPins]]
+        [
+          rowsToInsert.map(r => r.email.toLowerCase()),
+          rowsToInsert.map(r => r.empId?.toLowerCase()).filter(Boolean) as string[],
+          rowsToInsert.map(r => r.pinVal?.toLowerCase()).filter(Boolean) as string[]
+        ]
       );
-      if (conflicts.length) {
-        const first = conflicts[0];
-        const reason = seenEmails.has(first.email.toLowerCase())
-          ? `email "${first.email}"`
-          : first.employeeId && seenEmpIds.has(first.employeeId.toLowerCase())
-            ? `employee ID "${first.employeeId}"`
-            : `PIN "${first.pin}"`;
-        throw new ConflictException(`A user with ${reason} is already registered`);
+      const txExistingEmails = new Set(txConflicts.map(c => c.email.toLowerCase()));
+      const txExistingEmpIds = new Set(txConflicts.map(c => c.employeeId?.trim().toLowerCase()).filter(Boolean) as string[]);
+      const txExistingPins = new Set(txConflicts.map(c => c.pin?.trim().toLowerCase()).filter(Boolean) as string[]);
+      const filteredRows: typeof rowsToInsert = [];
+      const filteredHashes: string[] = [];
+      for (let i = 0; i < rowsToInsert.length; i++) {
+        const r = rowsToInsert[i];
+        const dup = txExistingEmails.has(r.email.toLowerCase())
+          || (r.empId && txExistingEmpIds.has(r.empId.toLowerCase()))
+          || (r.pinVal && txExistingPins.has(r.pinVal.toLowerCase()));
+        if (dup) {
+          skippedCount += 1;
+          continue;
+        }
+        filteredRows.push(r);
+        filteredHashes.push(passwordHashes[i]);
       }
+      if (!filteredRows.length) {
+        return { createdCount: 0, skippedCount, users: [] };
+      }
+      normalizedRows.length = 0;
+      normalizedRows.push(...filteredRows);
+      passwordHashes.length = 0;
+      passwordHashes.push(...filteredHashes);
 
       const actorDept = scopeAuth.departmentId
         ? await tx.queryOne<{ id: string; code: string; name: string }>(
@@ -2266,7 +2369,7 @@ export class OperationsController {
         );
       }
 
-      return { createdCount: created.length, users: created };
+      return { createdCount: created.length, skippedCount, users: created };
     });
   }
 

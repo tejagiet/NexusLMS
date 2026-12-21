@@ -572,9 +572,11 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
       ]
     }).expect(201);
     assert.equal(bulkFacultyRes.body.createdCount, 2);
-    await auth(api.post('/api/admin/users/bulk'), principal).send({
+    const dupBulkFacultyRes = await auth(api.post('/api/admin/users/bulk'), principal).send({
       users: [{ name: 'Dup Emp', email: 'dup-emp@giet.invalid', employeeId: 'EMP-BULK-1', role: 'LECTURER', department: 'CS', password: 'password123' }]
-    }).expect(409);
+    }).expect(201);
+    assert.equal(dupBulkFacultyRes.body.createdCount, 0);
+    assert.equal(dupBulkFacultyRes.body.skippedCount, 1);
     const bulkFacultyLogin = await api.post('/api/auth/login').send({ identifier: 'EMP-BULK-1', password: 'password123' }).expect(201);
     assert.ok(bulkFacultyLogin.body.token);
     const updatedVp = await auth(api.patch(`/api/admin/users/${vpCreated.body.id}`), admin).send({
@@ -861,6 +863,26 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
     }).expect(200);
     assert.equal(resolvedMail.body.status, 'RESOLVED');
     assert.equal(resolvedMail.body.adminReply, 'Release v1.6.7 is active and verified.');
+
+    // Bulk registration skips both in-sheet and already-registered duplicates cleanly
+    const dedupStudBatch = await auth(api.post('/api/students/bulk'), principal).send({
+      students: [
+        { name: 'Kiranmai Naidu', pin: '24295-ai-001', email: 'kiranmai@giet.invalid', password: 'password123', department: 'CS', semester: 'Semester 3', section: 'A' },
+        { name: 'Fresh Student', pin: '24295-ai-099', email: 'fresh-dup@giet.invalid', password: 'password123', department: 'CS', semester: 'Semester 3', section: 'A' },
+        { name: 'Fresh Student Dup', pin: '24295-ai-099', email: 'fresh-dup2@giet.invalid', password: 'password123', department: 'CS', semester: 'Semester 3', section: 'A' }
+      ]
+    }).expect(201);
+    assert.equal(dedupStudBatch.body.length, 1);
+
+    const dedupStaffBatch = await auth(api.post('/api/admin/users/bulk'), principal).send({
+      users: [
+        { name: 'Ramesh Babu', email: 'ramesh@giet.invalid', role: 'Lab Technician', department: 'CS', password: 'password123' },
+        { name: 'New Faculty', email: 'new-faculty-dedup@giet.invalid', role: 'LECTURER', department: 'CS', password: 'password123' },
+        { name: 'New Faculty Dup', email: 'new-faculty-dedup@giet.invalid', role: 'LECTURER', department: 'CS', password: 'password123' }
+      ]
+    }).expect(201);
+    assert.equal(dedupStaffBatch.body.createdCount, 1);
+    assert.equal(dedupStaffBatch.body.skippedCount, 2);
 
     // Failed login count clears on successful login instead of triggering spurious 429 later
     for (let i = 0; i < 6; i++) {

@@ -1054,10 +1054,13 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                       throw new Error('Choose a CSV sheet file up to 1 MB');
                     }
                     const rows = parseFacultyCsv(await file.text());
-                    const res = await api<{ createdCount: number }>('/admin/users/bulk', 'POST', { users: rows });
+                    const res = await api<{ createdCount: number; skippedCount?: number }>('/admin/users/bulk', 'POST', { users: rows });
                     setFacultySheetPreview(null);
                     setFacultySheetError(null);
-                    setFacultyBulkMsg(`Created ${res.createdCount} staff account${res.createdCount === 1 ? '' : 's'} from sheet.`);
+                    const skipped = res.skippedCount ?? 0;
+                    setFacultyBulkMsg(
+                      `Created ${res.createdCount} staff account${res.createdCount === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}.`
+                    );
                     await Promise.all([refreshUsers(), structure.refetch()]);
                     return;
                   }

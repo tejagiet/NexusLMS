@@ -630,6 +630,7 @@ export function Students({ administrator }: { administrator: boolean }) {
   const [branchId, setBranchId] = useState('');
   const [singlePin, setSinglePin] = useState('');
   const [bulk, setBulk] = useState(false);
+  const [bulkResultMsg, setBulkResultMsg] = useState('');
   const [sheetPreview, setSheetPreview] = useState<{ fileName: string; rows: ParsedStudentSheetRow[] } | null>(null);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [filterSection, setFilterSection] = useState('');
@@ -767,7 +768,11 @@ export function Students({ administrator }: { administrator: boolean }) {
                   throw new Error('Choose a CSV sheet file up to 1 MB');
                 }
                 const rows = parseStudentCsv(await file.text());
-                await api('/students/bulk', 'POST', { students: rows });
+                const created = await api<{ id: string }[]>('/students/bulk', 'POST', { students: rows });
+                const skipped = Math.max(0, rows.length - created.length);
+                setBulkResultMsg(
+                  `Registered ${created.length} student${created.length === 1 ? '' : 's'}${skipped ? ` (skipped ${skipped} duplicate${skipped === 1 ? '' : 's'})` : ''}.`
+                );
                 setSheetPreview(null);
                 setSheetError(null);
                 await Promise.all([students.refetch(), departments.refetch()]);
@@ -780,6 +785,7 @@ export function Students({ administrator }: { administrator: boolean }) {
           >
             {bulk ? (
               <div className="stack">
+                {bulkResultMsg && <small className="success">{bulkResultMsg}</small>}
                 <label>
                   Student CSV sheet (up to 500 students — department, branch, semester & section taken from sheet)
                   <input
