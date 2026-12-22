@@ -1181,21 +1181,16 @@ export function GoogleDriveVideoPlayer({
       {playbackQ.isPending && !embedUrl && <Loading />}
 
       {showEmbed ? (
-        <div className="stack" style={{ gap: 6 }}>
-          <div style={{ position: 'relative', width: '100%', paddingTop: '56.25%', borderRadius: 10, overflow: 'hidden', background: '#0b1220' }}>
-            <iframe
-              key={embedUrl}
-              src={embedUrl}
-              title={lessonTitle || video.title || 'Course video'}
-              allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-              allowFullScreen
-              referrerPolicy="strict-origin-when-cross-origin"
-              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0 }}
-            />
-          </div>
-          <small className="muted">
-            Playing directly from Google Drive. After watching, click <strong>Mark completed</strong> below. If Google Drive asks for permission, tap <strong>Use fallback stream</strong>.
-          </small>
+        <div style={{ position: 'relative', width: '100%', paddingTop: '56.25%', borderRadius: 10, overflow: 'hidden', background: '#0b1220' }}>
+          <iframe
+            key={embedUrl}
+            src={embedUrl}
+            title={lessonTitle || video.title || 'Course video'}
+            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0 }}
+          />
         </div>
       ) : streamUrl ? (
         <>
