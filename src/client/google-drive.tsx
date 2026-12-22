@@ -1188,8 +1188,23 @@ export function GoogleDriveVideoPlayer({
             title={lessonTitle || video.title || 'Course video'}
             allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
             allowFullScreen
+            sandbox="allow-scripts allow-same-origin allow-presentation"
             referrerPolicy="strict-origin-when-cross-origin"
             style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0 }}
+          />
+          {/* Mask and block the top-right Google Drive pop-out / share icon */}
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              width: 60,
+              height: 56,
+              zIndex: 2,
+              background: '#0b1220',
+              cursor: 'default'
+            }}
           />
         </div>
       ) : streamUrl ? (
