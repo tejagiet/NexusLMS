@@ -173,6 +173,7 @@ function DownloadApkPage() {
 }
 
 function PublicContactPage() {
+  const [sentInfo, setSentInfo] = useState('');
   usePageSeo({
     title: 'Contact & Support — NEXUS LMS | GIET Polytechnic College',
     description:
@@ -186,7 +187,7 @@ function PublicContactPage() {
         <PageTitle
           tag="Campus Helpdesk"
           title="Contact & Support — GIET Polytechnic College"
-          description="Reach institutional coordinators or sign in to deliver a support mail straight to Administration."
+          description="Send a message directly to Administration — no sign-in required."
         />
         <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
           <Link className="secondary" to="/">
@@ -231,17 +232,46 @@ function PublicContactPage() {
             <span className="profile-card-icon"><Mail size={20} /></span>
             <div>
               <h3>Send Contact Mail to Administration</h3>
-              <small className="muted">Verified students and faculty can message Principals, HODs, and Administrators directly inside the portal.</small>
+              <small className="muted">Anyone can send a support message — delivered straight to the Administration inbox.</small>
             </div>
           </div>
-          <p className="muted" style={{ margin: 0 }}>
-            Once signed in, open <strong>Contact</strong> from the navigation menu to view your department coordinators and send a tracked support mail to Administration.
-          </p>
-          <div className="inline" style={{ flexWrap: 'wrap', gap: 10 }}>
-            <Link className="hero-button" to="/login">
-              Sign in to Send Support Mail <ArrowRight size={16} />
-            </Link>
-          </div>
+          {sentInfo && <small className="success">{sentInfo}</small>}
+          <Form
+            text="Send message"
+            submit={async form => {
+              const res = await api<{ ok: boolean; recipientsNotified: number }>('/contact/message', 'POST', {
+                senderName: String(form.get('senderName') ?? '').trim(),
+                senderEmail: String(form.get('senderEmail') ?? '').trim(),
+                mobile: String(form.get('mobile') ?? '').trim() || undefined,
+                category: String(form.get('category') ?? 'General Help'),
+                subject: String(form.get('subject') ?? '').trim(),
+                message: String(form.get('message') ?? '').trim()
+              });
+              if (res.ok) {
+                setSentInfo('Message sent successfully to Administration.');
+              }
+            }}
+          >
+            <div className="form-row">
+              <Field name="senderName" title="Your full name" placeholder="Enter your name" />
+              <Field name="senderEmail" title="Your email address" type="email" placeholder="you@gmail.com" />
+            </div>
+            <div className="form-row">
+              <label>Category
+                <select name="category" defaultValue="General Help">
+                  <option>General Help</option>
+                  <option>Account / Login Issue</option>
+                  <option>Course / Video Issue</option>
+                  <option>Technical Support</option>
+                </select>
+              </label>
+              <Field name="mobile" title="Callback mobile (optional)" type="tel" placeholder="+919876543210" required={false} />
+            </div>
+            <Field name="subject" title="Subject" placeholder="Briefly describe your issue" />
+            <label>Message
+              <textarea name="message" rows={4} minLength={5} maxLength={2000} required placeholder="Write your message for Administration…" />
+            </label>
+          </Form>
         </section>
       </div>
     </main>

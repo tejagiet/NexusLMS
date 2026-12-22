@@ -1,9 +1,9 @@
 {
   "appId": "edu.giet.nexuslms",
-  "versionCode": 15,
-  "versionName": "1.7.0",
+  "versionCode": 16,
+  "versionName": "1.7.1",
   "apkUrl": "https://nexusgpoly.in/downloads/NEXUS-LMS.apk",
-  "releaseNotes": "Connected directly to Oracle Cloud API (api.nexusgpoly.in), added direct Google Drive embedded playback with fallback stream, simple lesson completion, and latest UI improvements (v1.7.0).",
+  "releaseNotes": "Public Contact form (no sign-in required), 4-digit OTP Forgot Password, notice email delivery, Oracle API, and Google Drive embedded playback (v1.7.1).",
   "mandatory": false,
-  "updatedAt": "2026-12-22T21:18:00+05:30"
+  "updatedAt": "2026-12-22T21:40:00+05:30"
 }

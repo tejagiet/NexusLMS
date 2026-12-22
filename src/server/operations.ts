@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import jwt from 'jsonwebtoken';
 import { hash } from '@node-rs/argon2';
 import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
@@ -115,10 +116,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 15,
-  versionName: '1.7.0',
+  versionCode: 16,
+  versionName: '1.7.1',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Connected directly to Oracle Cloud API (api.nexusgpoly.in), added direct Google Drive embedded playback with fallback stream, simple lesson completion, and latest UI improvements (v1.7.0).',
+  releaseNotes: 'Public Contact form (no sign-in required), 4-digit OTP Forgot Password, notice email delivery, Oracle API, and Google Drive embedded playback (v1.7.1).',
   mandatory: false
 };
 
@@ -232,30 +233,54 @@ export class OperationsController {
     };
   }
 
-  @UseGuards(AuthGuard)
   @Post('contact/message')
   async submitContactMessage(@Req() req: AuthRequest, @Body() body: unknown) {
-    const actor = userFrom(req);
+    // Optionally resolve signed-in actor without requiring auth.
+    let actor: { id: string; name: string; email: string; departmentId: string | null } | null = null;
+    try {
+      const authHeader = req.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        const verified = jwt.verify(authHeader.slice(7), process.env.JWT_ACCESS_SECRET!, {
+          issuer: 'nexus-lms',
+          algorithms: ['HS256']
+        });
+        if (typeof verified !== 'string' && typeof verified.sub === 'string') {
+          actor = await this.db.queryOne<{ id: string; name: string; email: string; departmentId: string | null }>(
+            `SELECT "id", "name", "email", "departmentId" FROM "User" WHERE "id" = $1 AND "active" = TRUE`,
+            [verified.sub]
+          );
+        }
+      }
+    } catch {}
+
     const data = input(z.object({
       category: z.string().trim().min(2).max(80),
       subject: z.string().trim().min(3).max(160),
       message: z.string().trim().min(5).max(2000),
-      mobile: mobileInputSchema
+      mobile: mobileInputSchema,
+      senderName: z.string().trim().min(2).max(120).optional(),
+      senderEmail: z.string().trim().email().max(254).toLowerCase().optional()
     }).strict(), body);
+
+    const senderName = actor?.name || data.senderName?.trim() || '';
+    const senderEmail = actor?.email || data.senderEmail?.trim() || '';
+    if (!actor && (!senderName || !senderEmail)) {
+      throw new BadRequestException('Please provide your name and email address to send a message.');
+    }
 
     const recipients = await this.db.queryAll<{ id: string }>(
       `SELECT DISTINCT u."id"
        FROM "User" u
        WHERE u."active" = TRUE
-         AND u."id" <> $1
+         AND ($1::text IS NULL OR u."id" <> $1)
          AND (
            u."roles" && ARRAY['ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL']::"Role"[]
            OR ('HOD'::"Role" = ANY(u."roles") AND ($2::text IS NULL OR u."departmentId" = $2))
          )`,
-      [actor.id, actor.departmentId ?? null]
+      [actor?.id ?? null, actor?.departmentId ?? null]
     );
 
-    const senderLine = `${actor.name}${data.mobile ? ` (${data.mobile})` : ` (${actor.email})`}`;
+    const senderLine = `${senderName}${data.mobile ? ` (${data.mobile})` : ` (${senderEmail})`}`;
     const fullBody = `[${data.category}] From ${senderLine}: ${data.message}`;
     const snippet = fullBody.length > 260 ? fullBody.slice(0, 257) + '...' : fullBody;
     const title = `Support · ${data.subject}`.slice(0, 160);
@@ -263,9 +288,19 @@ export class OperationsController {
 
     await this.db.transaction(async tx => {
       await tx.execute(
-        `INSERT INTO "contact_messages" ("id", "sender_id", "department_id", "category", "subject", "message", "callback_mobile", "status")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN')`,
-        [contactId, actor.id, actor.departmentId ?? null, data.category, data.subject, data.message, data.mobile ?? null]
+        `INSERT INTO "contact_messages" ("id", "sender_id", "sender_name", "sender_email", "department_id", "category", "subject", "message", "callback_mobile", "status")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'OPEN')`,
+        [
+          contactId,
+          actor?.id ?? null,
+          senderName,
+          senderEmail,
+          actor?.departmentId ?? null,
+          data.category,
+          data.subject,
+          data.message,
+          data.mobile ?? null
+        ]
       );
       if (recipients.length) {
         const ids = recipients.map(() => randomUUID());
@@ -280,14 +315,16 @@ export class OperationsController {
             userIds.map(() => title),
             userIds.map(() => snippet),
             userIds.map(() => '/admin/contact'),
-            userIds.map(() => actor.id)
+            userIds.map(() => actor?.id ?? null)
           ]
         );
       }
-      await tx.execute(
-        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CONTACT_SUPPORT', $3)`,
-        [randomUUID(), actor.id, data.subject]
-      );
+      if (actor) {
+        await tx.execute(
+          `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'CONTACT_SUPPORT', $3)`,
+          [randomUUID(), actor.id, data.subject]
+        );
+      }
     });
 
     return { ok: true, id: contactId, recipientsNotified: recipients.length };
@@ -322,13 +359,16 @@ export class OperationsController {
       `SELECT cm."id", cm."category", cm."subject", cm."message",
               cm."callback_mobile" AS "callbackMobile", cm."status",
               cm."admin_reply" AS "adminReply", cm."reviewed_at" AS "reviewedAt", cm."created_at" AS "createdAt",
-              cm."sender_id" AS "senderId", u."name" AS "senderName", u."email" AS "senderEmail",
-              u."pin" AS "senderPin", u."employeeId" AS "senderEmployeeId", u."mobile" AS "senderMobile",
-              u."roles"[1]::text AS "senderRole",
+              cm."sender_id" AS "senderId",
+              COALESCE(u."name", cm."sender_name", 'Guest') AS "senderName",
+              COALESCE(u."email", cm."sender_email", '') AS "senderEmail",
+              u."pin" AS "senderPin", u."employeeId" AS "senderEmployeeId",
+              COALESCE(u."mobile", cm."callback_mobile") AS "senderMobile",
+              COALESCE(u."roles"[1]::text, 'GUEST') AS "senderRole",
               d."name" AS "departmentName",
               r."name" AS "reviewedByName"
        FROM "contact_messages" cm
-       JOIN "User" u ON u."id" = cm."sender_id"
+       LEFT JOIN "User" u ON u."id" = cm."sender_id"
        LEFT JOIN "Department" d ON d."id" = COALESCE(cm."department_id", u."departmentId")
        LEFT JOIN "User" r ON r."id" = cm."reviewed_by"
        ${whereClause}
