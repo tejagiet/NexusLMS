@@ -115,10 +115,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 14,
-  versionName: '1.6.7',
+  versionCode: 15,
+  versionName: '1.7.0',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Added Administration Contact Mails inbox and refined web/mobile navigation (v1.6.7).',
+  releaseNotes: 'Connected directly to Oracle Cloud API (api.nexusgpoly.in), added direct Google Drive embedded playback with fallback stream, simple lesson completion, and latest UI improvements (v1.7.0).',
   mandatory: false
 };
 
