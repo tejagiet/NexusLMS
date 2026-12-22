@@ -547,6 +547,10 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
     challengeToken: string;
     user: { id: string; name: string; email: string };
   } | null>(null);
+  const [forgotStep, setForgotStep] = useState<'none' | 'request' | 'verify' | 'reset'>('none');
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotResetToken, setForgotResetToken] = useState('');
+  const [forgotMsg, setForgotMsg] = useState('');
   useEffect(() => { syncNativeStatusBar('DARK'); }, []);
   return (
     <main className="signin">
@@ -587,14 +591,106 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
                 </button>
               </div>
             </>
+          ) : forgotStep === 'request' ? (
+            <>
+              <PageTitle
+                title="Forgot Password"
+                description="Enter your Email, Student PIN, or Employee ID to receive a 4-digit OTP."
+              />
+              {forgotMsg && <small className="success">{forgotMsg}</small>}
+              <Form
+                key="forgot-request"
+                reset={false}
+                text="Send 4-digit OTP"
+                submit={async data => {
+                  const idVal = String(data.get('identifier') ?? '').trim();
+                  const res = await api<{ ok: boolean; message?: string }>('/auth/forgot-password', 'POST', { identifier: idVal });
+                  setForgotIdentifier(idVal);
+                  setForgotMsg(res.message || 'If an account matches, a 4-digit OTP has been sent to the registered email.');
+                  setForgotStep('verify');
+                }}
+              >
+                <Field name="identifier" title="Email, student PIN or employee ID" placeholder="24295-AI-001, GIET-LEC-001, or email" />
+              </Form>
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="ghost" onClick={() => { setForgotStep('none'); setForgotMsg(''); }}>
+                  Back to Sign in
+                </button>
+              </div>
+            </>
+          ) : forgotStep === 'verify' ? (
+            <>
+              <PageTitle
+                title="Enter 4-Digit OTP"
+                description={forgotMsg || `Check your email for the 4-digit verification code for ${forgotIdentifier}.`}
+              />
+              <Form
+                key="forgot-verify"
+                reset={false}
+                text="Verify OTP"
+                submit={async data => {
+                  const otp = String(data.get('otp') ?? '').replace(/\D/g, '').slice(0, 4);
+                  if (otp.length !== 4) throw new Error('Enter the 4-digit OTP sent to your email.');
+                  const res = await api<{ ok: boolean; resetToken: string }>('/auth/forgot-password/verify', 'POST', {
+                    identifier: forgotIdentifier,
+                    otp
+                  });
+                  setForgotResetToken(res.resetToken);
+                  setForgotMsg('OTP verified. Set your new password below.');
+                  setForgotStep('reset');
+                }}
+              >
+                <Field name="otp" title="4-digit OTP" placeholder="1234" />
+              </Form>
+              <div className="inline" style={{ marginTop: 10, justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <button type="button" className="ghost" onClick={() => setForgotStep('request')}>
+                  Resend / Change ID
+                </button>
+                <button type="button" className="ghost" onClick={() => { setForgotStep('none'); setForgotMsg(''); }}>
+                  Back to Sign in
+                </button>
+              </div>
+            </>
+          ) : forgotStep === 'reset' ? (
+            <>
+              <PageTitle title="Set New Password" description={forgotMsg || 'Choose a strong password (minimum 8 characters).'} />
+              <Form
+                key="forgot-reset"
+                reset={false}
+                text="Reset password"
+                submit={async data => {
+                  const newPassword = String(data.get('newPassword') ?? '');
+                  const confirmPassword = String(data.get('confirmPassword') ?? '');
+                  if (newPassword !== confirmPassword) throw new Error('Passwords do not match.');
+                  const res = await api<{ ok: boolean; message?: string }>('/auth/forgot-password/reset', 'POST', {
+                    resetToken: forgotResetToken,
+                    newPassword
+                  });
+                  setForgotResetToken('');
+                  setForgotIdentifier('');
+                  setForgotStep('none');
+                  setForgotMsg(res.message || 'Password reset successfully. You can now sign in.');
+                }}
+              >
+                <Field name="newPassword" title="New password (min 8 chars)" type="password" />
+                <Field name="confirmPassword" title="Confirm new password" type="password" />
+              </Form>
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="ghost" onClick={() => { setForgotStep('none'); setForgotResetToken(''); }}>
+                  Cancel
+                </button>
+              </div>
+            </>
           ) : (
             <>
               <PageTitle title="Sign in to NEXUS" description="Use your institutional account to open your portal." />
+              {forgotMsg && <small className="success" style={{ display: 'block', marginBottom: 8 }}>{forgotMsg}</small>}
               <Form
                 key="password-login"
                 reset={false}
                 text="Sign in"
                 submit={async data => {
+                  setForgotMsg('');
                   const result = await login(String(data.get('identifier')), String(data.get('password')));
                   if (result.requiresTwoFactor) {
                     setTwoFactorChallenge({ challengeToken: result.challengeToken, user: result.user });
@@ -606,6 +702,18 @@ function SignIn({ onLogin }: { onLogin: (user: Viewer) => void }) {
                 <Field name="identifier" title="Email, student PIN or employee ID" placeholder="24295-AI-001, GIET-LEC-001, or email" />
                 <Field name="password" title="Password" type="password" />
               </Form>
+              <div style={{ marginTop: 10, textAlign: 'right' }}>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    setForgotMsg('');
+                    setForgotStep('request');
+                  }}
+                >
+                  Forgot password?
+                </button>
+              </div>
             </>
           )}
           {!isNativeApp() && (

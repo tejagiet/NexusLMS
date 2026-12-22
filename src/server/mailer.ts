@@ -45,6 +45,23 @@ export interface VerificationEmailInput {
   websiteUrl?: string;
 }
 
+export interface PasswordResetOtpInput {
+  to: string;
+  name: string;
+  otp: string;
+  websiteUrl?: string;
+}
+
+export interface NoticeEmailInput {
+  to: string;
+  name: string;
+  noticeType: string;
+  title: string;
+  body: string;
+  linkPath?: string;
+  websiteUrl?: string;
+}
+
 export interface MailSendResult {
   sent: boolean;
   messageId?: string;
@@ -402,6 +419,154 @@ export class MailerService {
     } catch (error) {
       return { sent: false, error: error instanceof Error ? error.message : 'Failed to send verification email' };
     }
+  }
+
+  async sendPasswordResetOtpEmail(input: PasswordResetOtpInput): Promise<MailSendResult> {
+    if (!this.isConfigured()) {
+      return { sent: false, error: 'SMTP server is not configured' };
+    }
+    const websiteUrl = (input.websiteUrl || defaultWebsiteUrl()).replace(/\/+$/, '');
+    const subject = `${input.otp} is your NEXUS LMS Password Reset OTP`;
+    const text = [
+      `Hello ${input.name},`,
+      '',
+      `Use this 4-digit OTP to reset your NEXUS LMS password:`,
+      '',
+      `OTP: ${input.otp}`,
+      '',
+      `This OTP is valid for 10 minutes. Do not share this code with anyone.`,
+      `If you did not request a password reset, you can safely ignore this email.`,
+      '',
+      `Website: ${websiteUrl}`,
+      '— NEXUS LMS Team'
+    ].join('\n');
+    const html = `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+    <tr>
+      <td style="background:#0f5132;padding:20px 24px;color:#ffffff;">
+        <div style="font-size:18px;font-weight:700;">NEXUS LMS</div>
+        <div style="font-size:12px;opacity:0.9;">GIET Polytechnic College · Password Reset</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:26px;text-align:center;">
+        <p style="margin:0 0 12px;font-size:15px;text-align:left;">Hello <strong>${escapeHtml(input.name)}</strong>,</p>
+        <p style="margin:0 0 20px;font-size:14px;color:#334155;text-align:left;line-height:1.5;">
+          Enter the 4-digit verification code below to reset your password. This code expires in <strong>10 minutes</strong>.
+        </p>
+        <div style="display:inline-block;background:#ecfdf5;border:2px dashed #0f5132;border-radius:12px;padding:16px 34px;font-size:34px;font-weight:800;letter-spacing:10px;color:#065f46;font-family:'Segoe UI',Roboto,monospace;">
+          ${escapeHtml(input.otp)}
+        </div>
+        <p style="margin:20px 0 8px;font-size:12px;color:#64748b;text-align:left;">
+          Never share this OTP with anyone. If you did not request a password reset, ignore this email.
+        </p>
+        <p style="margin:0;font-size:12px;color:#64748b;text-align:left;">
+          Website: <a href="${escapeHtml(websiteUrl)}" style="color:#0f5132;font-weight:600;text-decoration:none;">${escapeHtml(websiteUrl)}</a>
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    try {
+      const { transporter, config } = this.getTransporter();
+      const info = await transporter.sendMail({
+        from: config.from,
+        to: input.to,
+        replyTo: config.replyTo,
+        subject,
+        text,
+        html
+      });
+      return { sent: true, messageId: info.messageId };
+    } catch (error) {
+      return { sent: false, error: error instanceof Error ? error.message : 'Failed to send OTP email' };
+    }
+  }
+
+  async sendNoticeEmail(input: NoticeEmailInput): Promise<MailSendResult> {
+    if (!this.isConfigured()) {
+      return { sent: false, error: 'SMTP server is not configured' };
+    }
+    const websiteUrl = (input.websiteUrl || defaultWebsiteUrl()).replace(/\/+$/, '');
+    const targetUrl = `${websiteUrl}${input.linkPath?.startsWith('/') ? input.linkPath : '/notices'}`;
+    const typeLabel = input.noticeType.replace(/_/g, ' ');
+    const subject = `[NEXUS LMS · ${typeLabel}] ${input.title}`;
+    const text = [
+      `Hello ${input.name},`,
+      '',
+      `New ${typeLabel} on NEXUS LMS:`,
+      `${input.title}`,
+      '',
+      input.body,
+      '',
+      `Open notice: ${targetUrl}`,
+      `Website: ${websiteUrl}`,
+      '',
+      '— NEXUS LMS Team'
+    ].join('\n');
+    const html = `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+    <tr>
+      <td style="background:#0f5132;padding:18px 24px;color:#ffffff;">
+        <div style="font-size:18px;font-weight:700;">NEXUS LMS</div>
+        <div style="font-size:12px;opacity:0.9;">GIET Polytechnic College · ${escapeHtml(typeLabel)}</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <p style="margin:0 0 8px;font-size:14px;color:#475569;">Hello <strong>${escapeHtml(input.name)}</strong>,</p>
+        <h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">${escapeHtml(input.title)}</h2>
+        <div style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#334155;white-space:pre-line;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;">${escapeHtml(input.body)}</div>
+        <div style="text-align:center;margin:18px 0;">
+          <a href="${escapeHtml(targetUrl)}" style="display:inline-block;background:#0f5132;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:11px 22px;border-radius:8px;">
+            View on NEXUS LMS
+          </a>
+        </div>
+        <p style="margin:0;font-size:12px;color:#64748b;text-align:center;">
+          Website: <a href="${escapeHtml(websiteUrl)}" style="color:#0f5132;font-weight:600;text-decoration:none;">${escapeHtml(websiteUrl)}</a>
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    try {
+      const { transporter, config } = this.getTransporter();
+      const info = await transporter.sendMail({
+        from: config.from,
+        to: input.to,
+        replyTo: config.replyTo,
+        subject,
+        text,
+        html
+      });
+      return { sent: true, messageId: info.messageId };
+    } catch (error) {
+      return { sent: false, error: error instanceof Error ? error.message : 'Failed to send notice email' };
+    }
+  }
+
+  async sendBulkNoticeEmails(items: NoticeEmailInput[]): Promise<BulkMailSummary> {
+    if (!items.length || !this.isConfigured()) {
+      return { sentCount: 0, failedCount: 0, skippedCount: items.length, errors: [] };
+    }
+    let sentCount = 0;
+    let failedCount = 0;
+    const errors: Array<{ to: string; error: string }> = [];
+    for (const item of items) {
+      const res = await this.sendNoticeEmail(item);
+      if (res.sent) sentCount += 1;
+      else {
+        failedCount += 1;
+        if (errors.length < 10) errors.push({ to: item.to, error: res.error || 'Unknown error' });
+      }
+    }
+    return { sentCount, failedCount, skippedCount: 0, errors };
   }
 
   async sendTestEmail(to: string, actorName: string): Promise<MailSendResult> {

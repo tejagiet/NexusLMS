@@ -1,6 +1,6 @@
 import { Body, CanActivate, Controller, ExecutionContext, ForbiddenException, Get, HttpException, Inject, Injectable, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { hash, verify } from '@node-rs/argon2';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
@@ -615,6 +615,157 @@ export class AuthController {
   @UseGuards(AuthGuard)
   me(@Req() request: AuthRequest) {
     return userFrom(request);
+  }
+
+  @Post('forgot-password')
+  async forgotPassword(@Body() body: unknown, @Req() request: Request) {
+    checkOrigin(request);
+    const data = input(z.object({ identifier: z.string().trim().min(1).max(254) }), body);
+    const identity = data.identifier.toLowerCase();
+    const user = await this.db.queryOne<{
+      id: string; name: string; email: string; active: boolean; sentAt: Date | null;
+    }>(
+      `SELECT "id", "name", "email", "active", "password_reset_otp_sent_at" AS "sentAt"
+       FROM "User"
+       WHERE LOWER("email") = $1
+          OR LOWER(COALESCE("pin", '')) = $1
+          OR LOWER(COALESCE("employeeId", '')) = $1
+       LIMIT 1`,
+      [identity]
+    );
+    if (!user || !user.active) {
+      return { ok: true, message: 'If an account matches, a 4-digit OTP has been sent to the registered email.' };
+    }
+    if (!this.mailer.isConfigured()) {
+      throw new ForbiddenException('Email service is not configured yet. Please contact your department HOD.');
+    }
+    if (user.sentAt && Date.now() - new Date(user.sentAt).getTime() < 60_000) {
+      throw new HttpException('Please wait 60 seconds before requesting another OTP.', 429);
+    }
+    const otp = String(randomInt(1000, 10000));
+    const otpHash = digest(`pw-reset:${user.id}:${otp}`);
+    await this.db.execute(
+      `UPDATE "User"
+       SET "password_reset_otp_hash" = $2,
+           "password_reset_otp_expires_at" = NOW() + interval '10 minutes',
+           "password_reset_otp_attempts" = 0,
+           "password_reset_otp_sent_at" = NOW()
+       WHERE "id" = $1`,
+      [user.id, otpHash]
+    );
+    const mail = await this.mailer.sendPasswordResetOtpEmail({
+      to: user.email,
+      name: user.name,
+      otp,
+      websiteUrl: defaultWebsiteUrl()
+    });
+    if (!mail.sent) {
+      throw new ForbiddenException(mail.error || 'Failed to send OTP email. Please try again.');
+    }
+    const at = user.email.indexOf('@');
+    const maskedEmail = at > 1 ? `${user.email.slice(0, Math.min(2, at))}***${user.email.slice(at)}` : '***';
+    return {
+      ok: true,
+      maskedEmail,
+      message: `A 4-digit OTP has been sent to ${maskedEmail}.`
+    };
+  }
+
+  @Post('forgot-password/verify')
+  async verifyForgotPasswordOtp(@Body() body: unknown, @Req() request: Request) {
+    checkOrigin(request);
+    const data = input(z.object({
+      identifier: z.string().trim().min(1).max(254),
+      otp: z.string().trim().regex(/^\d{4}$/, 'Enter the 4-digit OTP')
+    }), body);
+    const identity = data.identifier.toLowerCase();
+    const user = await this.db.queryOne<{
+      id: string; email: string; active: boolean;
+      otpHash: string | null; expiresAt: Date | null; attempts: number;
+    }>(
+      `SELECT "id", "email", "active",
+              "password_reset_otp_hash" AS "otpHash",
+              "password_reset_otp_expires_at" AS "expiresAt",
+              "password_reset_otp_attempts" AS "attempts"
+       FROM "User"
+       WHERE LOWER("email") = $1
+          OR LOWER(COALESCE("pin", '')) = $1
+          OR LOWER(COALESCE("employeeId", '')) = $1
+       LIMIT 1`,
+      [identity]
+    );
+    if (!user || !user.active || !user.otpHash || !user.expiresAt) {
+      throw new UnauthorizedException('Invalid or expired OTP. Please request a new code.');
+    }
+    if (new Date(user.expiresAt).getTime() < Date.now()) {
+      throw new UnauthorizedException('OTP has expired. Please request a new 4-digit code.');
+    }
+    if (user.attempts >= 5) {
+      await this.db.execute(
+        `UPDATE "User" SET "password_reset_otp_hash" = NULL, "password_reset_otp_expires_at" = NULL WHERE "id" = $1`,
+        [user.id]
+      );
+      throw new UnauthorizedException('Too many invalid OTP attempts. Please request a new code.');
+    }
+    const expected = Buffer.from(user.otpHash, 'utf8');
+    const actual = Buffer.from(digest(`pw-reset:${user.id}:${data.otp}`), 'utf8');
+    const matches = expected.length === actual.length && timingSafeEqual(expected, actual);
+    if (!matches) {
+      await this.db.execute(
+        `UPDATE "User" SET "password_reset_otp_attempts" = "password_reset_otp_attempts" + 1 WHERE "id" = $1`,
+        [user.id]
+      );
+      throw new UnauthorizedException('Incorrect 4-digit OTP. Please try again.');
+    }
+    const resetToken = jwt.sign(
+      { sub: user.id, purpose: 'pw_reset' },
+      process.env.JWT_ACCESS_SECRET!,
+      { issuer: 'nexus-lms', audience: 'nexus-pw-reset', expiresIn: '10m', algorithm: 'HS256' }
+    );
+    return { ok: true, resetToken };
+  }
+
+  @Post('forgot-password/reset')
+  async resetForgotPassword(@Body() body: unknown, @Req() request: Request, @Res({ passthrough: true }) res: Response) {
+    checkOrigin(request);
+    const data = input(z.object({
+      resetToken: z.string().trim().min(16).max(2048),
+      newPassword: z.string().min(8).max(256)
+    }), body);
+    let userId: string;
+    try {
+      const verified = jwt.verify(data.resetToken, process.env.JWT_ACCESS_SECRET!, {
+        issuer: 'nexus-lms',
+        audience: 'nexus-pw-reset',
+        algorithms: ['HS256']
+      });
+      if (typeof verified === 'string' || verified.purpose !== 'pw_reset' || !verified.sub) {
+        throw new Error('Invalid token');
+      }
+      userId = verified.sub;
+    } catch {
+      throw new UnauthorizedException('Reset session expired. Please request a new OTP.');
+    }
+    const newHash = await hash(data.newPassword);
+    await this.db.transaction(async tx => {
+      await tx.execute(
+        `UPDATE "User"
+         SET "password" = $2,
+             "password_reset_otp_hash" = NULL,
+             "password_reset_otp_expires_at" = NULL,
+             "password_reset_otp_attempts" = 0
+         WHERE "id" = $1`,
+        [userId, newHash]
+      );
+      await tx.execute(`DELETE FROM "Session" WHERE "userId" = $1`, [userId]);
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'PASSWORD_RESET_OTP', $3)`,
+        [randomUUID(), userId, userId]
+      );
+    });
+    invalidateSessionCache({ userId });
+    res.clearCookie(refreshCookie, cookieOptions());
+    return { ok: true, message: 'Password reset successfully. You can now sign in.' };
   }
 
   @Get('verify-email')

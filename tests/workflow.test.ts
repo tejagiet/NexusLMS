@@ -836,8 +836,8 @@ test('academic hierarchy, class teacher boundaries, evaluation register, marks, 
 
     // Mobile auto-update version manifest endpoint
     const mobileVer = await api.get('/api/mobile/version').expect(200);
-    assert.equal(mobileVer.body.versionCode, 14);
-    assert.equal(mobileVer.body.versionName, '1.6.7');
+    assert.equal(mobileVer.body.versionCode, 15);
+    assert.equal(mobileVer.body.versionName, '1.7.0');
     assert.match(mobileVer.body.apkUrl, /\/downloads\/NEXUS-LMS\.apk$/);
 
     // Contact directory & support message endpoints + Administration inbox

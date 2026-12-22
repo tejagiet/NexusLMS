@@ -1477,8 +1477,8 @@ export class OperationsController {
       );
     }
 
-    const recipients = await client.queryAll<{ id: string }>(
-      `SELECT DISTINCT u."id"
+    const recipients = await client.queryAll<{ id: string; name: string; email: string }>(
+      `SELECT DISTINCT u."id", u."name", u."email"
        FROM "User" u
        WHERE ${clauses.join(' AND ')}
          AND NOT EXISTS (
@@ -1492,7 +1492,7 @@ export class OperationsController {
     const snippet = notice.body.length > 260 ? notice.body.slice(0, 257) + '...' : notice.body;
     const ids = recipients.map(() => randomUUID());
     const userIds = recipients.map(r => r.id);
-    return client.execute(
+    const insertedCount = await client.execute(
       `INSERT INTO "notifications" ("id", "user_id", "kind", "title", "message", "link", "sender_id", "notice_id")
        SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])`,
       [
@@ -1506,6 +1506,26 @@ export class OperationsController {
         userIds.map(() => notice.id)
       ]
     );
+
+    if (insertedCount > 0 && this.mailer.isConfigured()) {
+      const websiteUrl = defaultWebsiteUrl();
+      const emailItems = recipients
+        .filter(r => Boolean(r.email))
+        .map(r => ({
+          to: r.email,
+          name: r.name,
+          noticeType: notice.noticeType,
+          title: notice.title,
+          body: notice.body,
+          linkPath: link,
+          websiteUrl
+        }));
+      if (emailItems.length) {
+        void this.mailer.sendBulkNoticeEmails(emailItems).catch(() => undefined);
+      }
+    }
+
+    return insertedCount;
   }
 
   @UseGuards(AuthGuard)
