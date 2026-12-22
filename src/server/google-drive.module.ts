@@ -55,7 +55,7 @@ function extractDriveFileId(rawInput: string): string | null {
   } catch {}
   return null;
 }
-const CHUNK_SIZE_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 64 * 1024 * 1024; // 64 MB Node relay chunks, 3 MB Vercel serverless cap
+const CHUNK_SIZE_BYTES = 64 * 1024 * 1024; // 64 MB Node relay chunks
 const DIRECT_CHUNK_SIZE_BYTES = 128 * 1024 * 1024; // 128 MB aligned to 256 KB for full-line-speed direct streaming
 const METADATA_CACHE_TTL_MS = 60_000;
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 10));
@@ -146,7 +146,7 @@ function oauthConfig(requestOrigin?: string) {
   const fallbackOrigin = requestOrigin || process.env.FRONTEND_URL?.trim();
   const staleLegacyRedirect = Boolean(configuredRedirect && /^https:\/\/lms\.gietpoly\.in\b/i.test(configuredRedirect));
   const redirectUri = (!staleLegacyRedirect && configuredRedirect)
-    || (process.env.VERCEL && fallbackOrigin ? `${fallbackOrigin.replace(/\/+$/, '')}/auth/callback` : configuredRedirect || 'http://localhost:3000/auth/callback');
+    || (fallbackOrigin ? `${fallbackOrigin.replace(/\/+$/, '')}/auth/callback` : 'http://localhost:3000/auth/callback');
   if (!clientId || !clientSecret) {
     throw new ServiceUnavailableException('Google Drive OAuth credentials are not configured on the server.');
   }
@@ -780,14 +780,7 @@ export class GoogleDriveService {
     this.activePlaybackSessions += 1;
     try {
       const headers: Record<string, string> = {};
-      if (process.env.VERCEL) {
-        const MAX_SERVERLESS_CHUNK = 3 * 1024 * 1024;
-        const m = rangeHeader?.match(/bytes=(\d+)-(\d*)/i);
-        const start = m ? Number(m[1]) : 0;
-        const reqEnd = m && m[2] ? Number(m[2]) : start + MAX_SERVERLESS_CHUNK - 1;
-        const cappedEnd = Math.min(reqEnd, start + MAX_SERVERLESS_CHUNK - 1);
-        headers['Range'] = `bytes=${start}-${cappedEnd}`;
-      } else if (rangeHeader) {
+      if (rangeHeader) {
         headers['Range'] = rangeHeader;
       }
       const upstream = await this.driveFetch(

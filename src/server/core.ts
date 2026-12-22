@@ -120,9 +120,6 @@ export function allowedOrigins(): string[] {
   const origins: string[] = [];
   const base = process.env.FRONTEND_URL;
   if (base) origins.push(base);
-  for (const host of [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]) {
-    if (host?.trim()) origins.push(`https://${host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
-  }
   if (process.env.NODE_ENV !== 'production') {
     if (base) {
       try {

@@ -1603,7 +1603,7 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                   </div>
                 ) : (
                   <small className="muted">
-                    Add <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>, and <code>SMTP_FROM</code> to <code>.env</code> (and Vercel Environment Variables), then restart the server.
+                    Add <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>, and <code>SMTP_FROM</code> to <code>.env</code> (and your production server environment variables), then restart the server.
                   </small>
                 )}
               </section>

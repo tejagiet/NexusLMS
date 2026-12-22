@@ -72,24 +72,6 @@ class DatabaseModule {}
 export class AppModule {}
 
 function validateEnvironment() {
-  if (process.env.VERCEL) {
-    const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
-    if (!process.env.FRONTEND_URL?.trim() && vercelHost?.trim()) {
-      process.env.FRONTEND_URL = `https://${vercelHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
-    }
-    if (!process.env.DIRECT_DATABASE_URL?.trim() && process.env.DATABASE_URL?.trim()) {
-      process.env.DIRECT_DATABASE_URL = process.env.DATABASE_URL;
-    }
-    if (!process.env.STORAGE_PROVIDER?.trim()) {
-      process.env.STORAGE_PROVIDER = 'local';
-    }
-    if (process.env.STORAGE_PROVIDER === 'local') {
-      if (!process.env.LOCAL_STORAGE_PATH?.trim()) process.env.LOCAL_STORAGE_PATH = '/tmp/nexus-media';
-      if (!process.env.MEDIA_SERVER_URL?.trim() && process.env.FRONTEND_URL?.trim()) {
-        process.env.MEDIA_SERVER_URL = process.env.FRONTEND_URL.trim();
-      }
-    }
-  }
   const config = z.object({
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     FRONTEND_URL: z.string().url().default('http://localhost:5173'),
@@ -163,28 +145,9 @@ export async function createServerApp() {
   app.useGlobalFilters(new DatabaseErrors());
   app.enableShutdownHooks();
   await connectWithRetry(app.get(Db));
-  if (!process.env.VERCEL) {
-    const swagger = new DocumentBuilder().setTitle('NEXUS LMS').setVersion('0.1').addBearerAuth().build();
-    SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
-  }
+  const swagger = new DocumentBuilder().setTitle('NEXUS LMS').setVersion('0.1').addBearerAuth().build();
+  SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
   return { app, config };
-}
-
-let vercelHandlerPromise: Promise<(req: Request, res: Response) => unknown> | undefined;
-
-export function getVercelHandler() {
-  if (!vercelHandlerPromise) {
-    vercelHandlerPromise = createServerApp()
-      .then(async ({ app }) => {
-        await app.init();
-        return app.getHttpAdapter().getInstance() as (req: Request, res: Response) => unknown;
-      })
-      .catch(error => {
-        vercelHandlerPromise = undefined;
-        throw error;
-      });
-  }
-  return vercelHandlerPromise;
 }
 
 async function bootstrap() {
