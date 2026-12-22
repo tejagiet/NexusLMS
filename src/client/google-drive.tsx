@@ -1192,18 +1192,20 @@ export function GoogleDriveVideoPlayer({
             referrerPolicy="strict-origin-when-cross-origin"
             style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0 }}
           />
-          {/* Mask and block the top-right Google Drive pop-out / share icon */}
+          {/* Subtle translucent shield over the top-right Google Drive pop-out icon */}
           <div
             aria-hidden="true"
             style={{
               position: 'absolute',
-              top: 0,
-              right: 0,
-              width: 84,
-              height: 64,
+              top: 6,
+              right: 6,
+              width: 48,
+              height: 48,
               zIndex: 2,
-              background: '#0b1220',
-              borderBottomLeftRadius: 8,
+              background: 'rgba(255, 255, 255, 0.08)',
+              backdropFilter: 'blur(14px)',
+              WebkitBackdropFilter: 'blur(14px)',
+              borderRadius: 10,
               cursor: 'default'
             }}
           />
