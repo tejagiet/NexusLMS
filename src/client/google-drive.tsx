@@ -1199,10 +1199,11 @@ export function GoogleDriveVideoPlayer({
               position: 'absolute',
               top: 0,
               right: 0,
-              width: 60,
-              height: 56,
+              width: 84,
+              height: 64,
               zIndex: 2,
               background: '#0b1220',
+              borderBottomLeftRadius: 8,
               cursor: 'default'
             }}
           />
