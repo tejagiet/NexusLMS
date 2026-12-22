@@ -1032,7 +1032,7 @@ function Video({ media, captions, lesson, student, courseId }: { media: Media; c
     queryKey: ['playback', media.id],
     queryFn: () => api<{ url: string; expiresIn: number }>('/media/' + media.id + '/playback-url'),
     refetchOnWindowFocus: false,
-    refetchInterval: q => (q.state.data ? Math.max(500, (q.state.data.expiresIn - 20) * 1000) : false)
+    refetchInterval: q => (q.state.data ? Math.max(60_000, (q.state.data.expiresIn - 20) * 1000) : false)
   });
   const tracks = useQuery({
     queryKey: ['playback', captions?.id],
@@ -1040,40 +1040,29 @@ function Video({ media, captions, lesson, student, courseId }: { media: Media; c
     enabled: Boolean(captions),
     refetchOnWindowFocus: false
   });
-  const position = useRef(lesson.progress[0]?.position ?? 0);
-  const from = useRef<number | undefined>(undefined);
-  const lastTick = useRef<number | undefined>(undefined);
-  const pending = useRef(Promise.resolve());
   const [progressError, setProgressError] = useState<unknown>();
   const [streamError, setStreamError] = useState('');
 
-  function save(value: number, flush: boolean) {
-    position.current = Math.floor(value);
-    if (!student) return;
-    if (from.current === undefined) from.current = position.current;
-    if (!flush && position.current - from.current < 8) return;
-    const start = from.current;
-    const end = position.current;
-    from.current = end;
-    pending.current = pending.current.then(async () => {
-      try {
-        const progress = await api<{ position: number; completed: boolean }>('/learning/progress', 'POST', {
-          lessonId: lesson.id,
-          position: end,
-          from: start,
-          to: end
-        });
-        client.setQueryData<CourseDetail>(['course', courseId], course =>
-          course && {
-            ...course,
-            lessons: course.lessons.map(item => (item.id === lesson.id ? { ...item, progress: [progress] } : item))
-          }
-        );
-        setProgressError(undefined);
-      } catch (error) {
-        setProgressError(error);
-      }
-    });
+  async function markCompletedOnEnd(duration: number) {
+    if (!student || lesson.progress[0]?.completed) return;
+    try {
+      const end = Math.max(0, Math.floor(duration || 0));
+      const progress = await api<{ position: number; completed: boolean }>('/learning/progress', 'POST', {
+        lessonId: lesson.id,
+        position: end,
+        from: 0,
+        to: end
+      });
+      client.setQueryData<CourseDetail>(['course', courseId], course =>
+        course && {
+          ...course,
+          lessons: course.lessons.map(item => (item.id === lesson.id ? { ...item, progress: [progress] } : item))
+        }
+      );
+      setProgressError(undefined);
+    } catch (error) {
+      setProgressError(error);
+    }
   }
 
   return (
@@ -1085,36 +1074,12 @@ function Video({ media, captions, lesson, student, courseId }: { media: Media; c
           aria-label={lesson.title}
           controls
           playsInline
-          controlsList="nodownload noplaybackrate"
-          disablePictureInPicture
+          controlsList="nodownload"
           preload="metadata"
           crossOrigin={captions ? 'anonymous' : undefined}
           src={resolveMediaUrl(query.data.url)}
-          onLoadedMetadata={event => {
-            const video = event.currentTarget;
-            if (position.current > 0) video.currentTime = Math.min(position.current, video.duration);
-            setStreamError('');
-          }}
-          onTimeUpdate={event => {
-            const video = event.currentTarget;
-            const previous = lastTick.current;
-            lastTick.current = video.currentTime;
-            if (video.seeking || (previous !== undefined && Math.abs(video.currentTime - previous) > 2)) {
-              from.current = undefined;
-              return;
-            }
-            save(video.currentTime, false);
-          }}
-          onSeeking={() => {
-            from.current = undefined;
-            lastTick.current = undefined;
-          }}
-          onSeeked={event => {
-            from.current = undefined;
-            save(event.currentTarget.currentTime, true);
-          }}
-          onPause={event => save(event.currentTarget.currentTime, true)}
-          onEnded={event => save(event.currentTarget.currentTime, true)}
+          onLoadedMetadata={() => setStreamError('')}
+          onEnded={event => void markCompletedOnEnd(event.currentTarget.duration || event.currentTarget.currentTime)}
           onError={() => setStreamError('Video could not be played. Check the file format and storage connection.')}
         >
           {tracks.data && <track kind="captions" src={resolveMediaUrl(tracks.data.url)} srcLang="en" label="English" />}

@@ -4,6 +4,7 @@ import {
   Post, Query, Req, Res, ServiceUnavailableException, UnauthorizedException, UseGuards
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { cpus, freemem, loadavg, totalmem } from 'node:os';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import jwt from 'jsonwebtoken';
@@ -55,10 +56,13 @@ function extractDriveFileId(rawInput: string): string | null {
   } catch {}
   return null;
 }
-const CHUNK_SIZE_BYTES = 64 * 1024 * 1024; // 64 MB Node relay chunks
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB Node relay chunks (safe for 1 GB VPS RAM)
 const DIRECT_CHUNK_SIZE_BYTES = 128 * 1024 * 1024; // 128 MB aligned to 256 KB for full-line-speed direct streaming
-const METADATA_CACHE_TTL_MS = 60_000;
-const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 10));
+const METADATA_CACHE_TTL_MS = 120_000;
+const METADATA_CACHE_MAX = 500;
+const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.GOOGLE_DRIVE_MAX_CONCURRENT_STREAMS ?? 120));
+const DEFAULT_STREAM_RANGE_BYTES = Math.max(512 * 1024, Number(process.env.STREAM_RANGE_WINDOW_BYTES ?? 4 * 1024 * 1024));
+const HIGH_LOAD_STREAM_RANGE_BYTES = Math.max(256 * 1024, Number(process.env.STREAM_HIGH_LOAD_RANGE_BYTES ?? 2 * 1024 * 1024));
 const DEFAULT_MAX_UPLOAD_MB = 6144; // 6 GiB
 const maxUploadBytes = () => Number(process.env.MAX_VIDEO_UPLOAD_MB ?? DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024;
 
@@ -178,13 +182,31 @@ export class GoogleDriveService {
   private readonly fileMetaCache = new Map<string, { data: DriveFileMetadata; expiresAtMs: number }>();
   private activeAccountCache: { row: StorageAccountRow; expiresAtMs: number } | undefined;
   private activePlaybackSessions = 0;
+  private peakPlaybackSessions = 0;
   private totalStreamedBytes = 0;
+  private totalStreamRequests = 0;
+  private failedStreamRequests = 0;
   private googleApiErrors = 0;
+  private startupSampleCount = 0;
+  private startupTotalMs = 0;
 
   constructor(@Inject(Db) private readonly db: Db) {}
 
   invalidateAccountCache() {
     this.activeAccountCache = undefined;
+  }
+
+  private pruneMetadataCache() {
+    if (this.fileMetaCache.size < METADATA_CACHE_MAX) return;
+    const now = Date.now();
+    for (const [k, v] of this.fileMetaCache.entries()) {
+      if (v.expiresAtMs <= now) this.fileMetaCache.delete(k);
+    }
+    while (this.fileMetaCache.size >= METADATA_CACHE_MAX) {
+      const oldest = this.fileMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.fileMetaCache.delete(oldest);
+    }
   }
 
   warmActiveToken() {
@@ -194,9 +216,14 @@ export class GoogleDriveService {
   getRuntimeMetrics() {
     return {
       activePlaybackSessions: this.activePlaybackSessions,
+      peakPlaybackSessions: this.peakPlaybackSessions,
       maxConcurrentStreams: MAX_CONCURRENT_STREAMS,
       totalStreamedBytes: this.totalStreamedBytes,
-      googleApiErrors: this.googleApiErrors
+      totalStreamRequests: this.totalStreamRequests,
+      failedStreamRequests: this.failedStreamRequests,
+      googleApiErrors: this.googleApiErrors,
+      metadataCacheSize: this.fileMetaCache.size,
+      avgStreamStartupMs: this.startupSampleCount > 0 ? Math.round(this.startupTotalMs / this.startupSampleCount) : null
     };
   }
 
@@ -643,6 +670,7 @@ export class GoogleDriveService {
     if (!res.ok) throw new ServiceUnavailableException(`Failed to fetch video metadata from Google Drive (HTTP ${res.status})`);
     const data = (await res.json()) as DriveFileMetadata;
     if (data.trashed) throw new NotFoundException('Video file has been trashed in Google Drive');
+    this.pruneMetadataCache();
     this.fileMetaCache.set(fileId, { data, expiresAtMs: Date.now() + METADATA_CACHE_TTL_MS });
     return data;
   }
@@ -778,10 +806,26 @@ export class GoogleDriveService {
       throw new ServiceUnavailableException('Concurrent playback capacity reached. Please retry in a few seconds.');
     }
     this.activePlaybackSessions += 1;
+    this.totalStreamRequests += 1;
+    if (this.activePlaybackSessions > this.peakPlaybackSessions) {
+      this.peakPlaybackSessions = this.activePlaybackSessions;
+    }
+    const streamStartedAt = performance.now();
     try {
       const headers: Record<string, string> = {};
+      const maxWindow = this.activePlaybackSessions >= 20 ? HIGH_LOAD_STREAM_RANGE_BYTES : DEFAULT_STREAM_RANGE_BYTES;
       if (rangeHeader) {
-        headers['Range'] = rangeHeader;
+        const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/i);
+        if (m) {
+          const start = Number(m[1]);
+          const requestedEnd = m[2] ? Number(m[2]) : start + maxWindow - 1;
+          const cappedEnd = Math.min(requestedEnd, start + maxWindow - 1);
+          headers['Range'] = `bytes=${start}-${cappedEnd}`;
+        } else {
+          headers['Range'] = rangeHeader;
+        }
+      } else if (!cacheable) {
+        headers['Range'] = `bytes=0-${maxWindow - 1}`;
       }
       const upstream = await this.driveFetch(
         account,
@@ -793,6 +837,15 @@ export class GoogleDriveService {
       if (upstream.status === 403) throw new ForbiddenException('Google Drive access denied for this file');
       if (!upstream.ok && upstream.status !== 206) {
         throw new ServiceUnavailableException(`Google Drive stream failed (HTTP ${upstream.status})`);
+      }
+
+      const startupMs = performance.now() - streamStartedAt;
+      this.startupSampleCount += 1;
+      this.startupTotalMs += startupMs;
+      // Keep running average bounded
+      if (this.startupSampleCount > 500) {
+        this.startupTotalMs = (this.startupTotalMs / this.startupSampleCount) * 100;
+        this.startupSampleCount = 100;
       }
 
       res.status(upstream.status);
@@ -817,6 +870,7 @@ export class GoogleDriveService {
       await pipeline(Readable.fromWeb(upstream.body as never), res, { signal: abortSignal });
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || abortSignal.aborted) return;
+      this.failedStreamRequests += 1;
       throw err;
     } finally {
       this.activePlaybackSessions = Math.max(0, this.activePlaybackSessions - 1);
@@ -865,6 +919,61 @@ export class StorageManagementController {
     const actor = userFrom(req);
     if (!has(actor, 'ADMIN', 'PRINCIPAL', 'VICE_PRINCIPAL')) throw new ForbiddenException('Only administrators and management can manage Google Drive storage.');
     return actor;
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('performance')
+  async performance(@Req() req: AuthRequest) {
+    this.assertAdmin(req);
+    const dbStart = performance.now();
+    let dbOk = true;
+    let activeSessions = 0;
+    try {
+      await this.db.healthCheck();
+      const sessionRow = await this.db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS "cnt" FROM "Session" WHERE "expiresAt" > NOW()`
+      );
+      activeSessions = sessionRow?.cnt ?? 0;
+    } catch {
+      dbOk = false;
+    }
+    const dbLatencyMs = Math.round(performance.now() - dbStart);
+    const mem = process.memoryUsage();
+    const totalMemBytes = totalmem();
+    const freeMemBytes = freemem();
+    const usedMemBytes = Math.max(0, totalMemBytes - freeMemBytes);
+    const memPercent = totalMemBytes > 0 ? Math.round((usedMemBytes / totalMemBytes) * 100) : 0;
+    const driveMetrics = this.drive.getRuntimeMetrics();
+    const load = loadavg();
+
+    return {
+      status: dbOk ? 'ok' : 'degraded',
+      uptimeSeconds: Math.round(process.uptime()),
+      nodeVersion: process.version,
+      cpuCount: cpus().length,
+      loadAvg: load.map(v => Number(v.toFixed(2))),
+      memory: {
+        processRssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+        heapTotalBytes: mem.heapTotal,
+        systemTotalBytes: totalMemBytes,
+        systemFreeBytes: freeMemBytes,
+        systemUsedPercent: memPercent
+      },
+      database: {
+        ok: dbOk,
+        latencyMs: dbLatencyMs,
+        activeSessions
+      },
+      streaming: driveMetrics,
+      warnings: {
+        highMemory: memPercent >= 85 || mem.rss >= 450 * 1024 * 1024,
+        highStreams: driveMetrics.activePlaybackSessions >= Math.floor(driveMetrics.maxConcurrentStreams * 0.8),
+        driveErrors: driveMetrics.googleApiErrors > 0 || driveMetrics.failedStreamRequests > 0,
+        highDbLatency: dbLatencyMs >= 500
+      },
+      sampledAt: new Date().toISOString()
+    };
   }
 
   @UseGuards(AuthGuard)
@@ -1648,8 +1757,11 @@ export class VideosController {
     this.drive.warmActiveToken();
     const expiresIn = Number(process.env.PLAYBACK_URL_EXPIRY_SECONDS ?? 3600);
     const ticket = createStreamTicket(actor.id, req.sessionId!, videoId, expiresIn);
+    const embedUrl = `https://drive.google.com/file/d/${encodeURIComponent(video.googleDriveFileId)}/preview`;
     return {
       url: `/api/videos/${videoId}/stream?ticket=${encodeURIComponent(ticket)}`,
+      embedUrl,
+      deliveryMode: 'google_drive_embed',
       expiresIn
     };
   }

@@ -1,11 +1,19 @@
 import { Link, useParams } from 'react-router-dom';
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CheckCircle2, Download, Edit3, FileSpreadsheet, FolderTree, HardDrive, Layers, Mail, Phone, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import { Activity, Building2, CheckCircle2, Download, Edit3, FileSpreadsheet, FolderTree, HardDrive, Layers, Mail, Phone, Search, ShieldCheck, Trash2, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { academicDate, academicDeadline, api, label } from './api';
 import { GoogleDriveStorageDashboard } from './google-drive';
 import type { CourseDetail, StudentAlert } from './types';
 import { Action, Area, Empty, ErrorMessage, Field, Form, Loading, PageTitle } from './ui';
+
+function formatPerfBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(0)} KB`;
+  return `${Math.round(value)} B`;
+}
 
 type Submission = { id: string; body: string; score: number | null; feedback: string | null; user: { name: string } };
 type Assignment = { id: string; title: string; instructions: string; deadline: string; submissions: Submission[] };
@@ -864,6 +872,41 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
   });
   const contactMessagesQ = useQuery({ queryKey: ['admin-contact-messages'], queryFn: () => api<AdminContactMessage[]>('/admin/contact-messages') });
   const storage = useQuery({ queryKey: ['storage'], queryFn: () => api<StorageUsage>('/storage/usage') });
+  const perfQ = useQuery({
+    queryKey: ['system-performance'],
+    queryFn: () => api<{
+      status: string;
+      uptimeSeconds: number;
+      nodeVersion: string;
+      cpuCount: number;
+      loadAvg: number[];
+      memory: {
+        processRssBytes: number;
+        heapUsedBytes: number;
+        heapTotalBytes: number;
+        systemTotalBytes: number;
+        systemFreeBytes: number;
+        systemUsedPercent: number;
+      };
+      database: { ok: boolean; latencyMs: number; activeSessions: number };
+      streaming: {
+        activePlaybackSessions: number;
+        peakPlaybackSessions: number;
+        maxConcurrentStreams: number;
+        totalStreamedBytes: number;
+        totalStreamRequests: number;
+        failedStreamRequests: number;
+        googleApiErrors: number;
+        metadataCacheSize: number;
+        avgStreamStartupMs: number | null;
+      };
+      warnings: { highMemory: boolean; highStreams: boolean; driveErrors: boolean; highDbLatency: boolean };
+      sampledAt: string;
+    }>('/storage/performance'),
+    enabled: isTopExec && activeKey === 'storage',
+    staleTime: 15_000,
+    refetchOnWindowFocus: false
+  });
 
   const [smtpTestTo, setSmtpTestTo] = useState('');
   const [smtpTestMsg, setSmtpTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -1730,6 +1773,65 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
 
         {activeKey === 'storage' && (
           <div className="stack">
+            {isTopExec && (
+              <section className="panel stack">
+                <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>
+                  <div className="profile-card-head" style={{ marginBottom: 0 }}>
+                    <span className="profile-card-icon"><Activity size={18} /></span>
+                    <div>
+                      <h3>System Performance</h3>
+                      <small className="muted">Live measured backend, database, and streaming metrics (Oracle VPS + Neon + Google Drive).</small>
+                    </div>
+                  </div>
+                  <button type="button" className="secondary" onClick={() => void perfQ.refetch()}>
+                    Refresh metrics
+                  </button>
+                </div>
+                {perfQ.data ? (
+                  <div className="stack" style={{ gap: 10 }}>
+                    <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <span className={`pill ${perfQ.data.status === 'ok' ? 'done' : 'pending'}`}>
+                        API: {perfQ.data.status.toUpperCase()}
+                      </span>
+                      <span className={`pill ${perfQ.data.warnings.highMemory ? 'pending' : 'done'}`}>
+                        System RAM: {perfQ.data.memory.systemUsedPercent}% ({formatPerfBytes(perfQ.data.memory.systemTotalBytes - perfQ.data.memory.systemFreeBytes)} / {formatPerfBytes(perfQ.data.memory.systemTotalBytes)})
+                      </span>
+                      <span className="pill">
+                        Node RSS: {formatPerfBytes(perfQ.data.memory.processRssBytes)} (Heap {formatPerfBytes(perfQ.data.memory.heapUsedBytes)})
+                      </span>
+                      <span className="pill">
+                        Streams: {perfQ.data.streaming.activePlaybackSessions} active / {perfQ.data.streaming.maxConcurrentStreams} max (peak {perfQ.data.streaming.peakPlaybackSessions})
+                      </span>
+                      <span className={`pill ${perfQ.data.warnings.highDbLatency ? 'pending' : 'done'}`}>
+                        DB Latency: {perfQ.data.database.latencyMs} ms ({perfQ.data.database.activeSessions} sessions)
+                      </span>
+                      <span className="pill">
+                        CPU Load: {perfQ.data.loadAvg.join(' / ')} ({perfQ.data.cpuCount} cores)
+                      </span>
+                      <span className="pill">
+                        Streamed: {formatPerfBytes(perfQ.data.streaming.totalStreamedBytes)} ({perfQ.data.streaming.totalStreamRequests} reqs)
+                      </span>
+                      {perfQ.data.streaming.avgStreamStartupMs !== null && (
+                        <span className="pill">Avg Startup: {perfQ.data.streaming.avgStreamStartupMs} ms</span>
+                      )}
+                      <span className={`pill ${perfQ.data.warnings.driveErrors ? 'pending' : 'done'}`}>
+                        Drive/Stream Errors: {perfQ.data.streaming.googleApiErrors} / {perfQ.data.streaming.failedStreamRequests}
+                      </span>
+                      <span className="pill">
+                        Uptime: {Math.floor(perfQ.data.uptimeSeconds / 60)}m · {perfQ.data.nodeVersion}
+                      </span>
+                    </div>
+                    <small className="muted">
+                      Metadata cache entries: {perfQ.data.streaming.metadataCacheSize} · Sampled: {new Date(perfQ.data.sampledAt).toLocaleString()}
+                    </small>
+                  </div>
+                ) : perfQ.isPending ? (
+                  <Loading />
+                ) : (
+                  <ErrorMessage error={perfQ.error} />
+                )}
+              </section>
+            )}
             <GoogleDriveStorageDashboard />
             <section className="panel stack">
             <div className="panel-head" style={{ flexWrap: 'wrap', gap: 12 }}>

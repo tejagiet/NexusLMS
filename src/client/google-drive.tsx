@@ -1065,39 +1065,66 @@ export function GoogleDriveVideoPlayer({
   onProgressSaved?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [useFallbackStream, setUseFallbackStream] = useState(false);
   const [streamError, setStreamError] = useState('');
-  const lastSavedAt = useRef(0);
-  const restored = useRef(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const markedStartedRef = useRef<string>('');
 
   const playbackQ = useQuery({
     queryKey: ['drive-playback', video.id],
-    queryFn: () => api<{ url: string; expiresIn: number }>(`/videos/${video.id}/playback-url`),
-    initialData: video.playbackUrl ? { url: video.playbackUrl, expiresIn: video.playbackUrlExpiresIn ?? 3600 } : undefined,
-    initialDataUpdatedAt: video.playbackUrl ? Date.now() : undefined,
+    queryFn: () => api<{ url: string; embedUrl?: string; expiresIn: number }>(`/videos/${video.id}/playback-url`),
     staleTime: 30 * 60_000,
-    refetchOnWindowFocus: false,
-    refetchInterval: q => (q.state.data ? Math.max(30_000, (q.state.data.expiresIn - 60) * 1000) : false)
+    refetchOnWindowFocus: false
   });
 
-  const streamUrl = playbackQ.data?.url ? resolveMediaUrl(playbackQ.data.url) : '';
+  const embedUrl = playbackQ.data?.embedUrl || '';
+  const streamUrl = playbackQ.data?.url ? resolveMediaUrl(playbackQ.data.url) : (video.playbackUrl ? resolveMediaUrl(video.playbackUrl) : '');
+  const showEmbed = Boolean(embedUrl && !useFallbackStream);
 
   useEffect(() => {
     setStreamError('');
-  }, [streamUrl]);
+    setIsBuffering(false);
+    setUseFallbackStream(false);
+  }, [video.id]);
 
-  async function saveProgress(currentTime: number, duration: number, force = false) {
-    const now = Date.now();
-    if (!force && now - lastSavedAt.current < 5000) return;
-    lastSavedAt.current = now;
-    try {
-      await api(`/videos/${video.id}/progress`, 'POST', {
-        playbackPosition: currentTime,
-        watchedDuration: currentTime,
-        duration: Number.isFinite(duration) ? duration : undefined,
-        completed: duration > 0 && currentTime / duration >= 0.9
-      });
-      onProgressSaved?.();
-    } catch {}
+  // Mark lesson as "In Progress" once on open (no continuous heartbeats or second-by-second tracking).
+  useEffect(() => {
+    if (markedStartedRef.current === video.id) return;
+    markedStartedRef.current = video.id;
+    void api(`/videos/${video.id}/progress`, 'POST', {
+      playbackPosition: 0,
+      watchedDuration: 0,
+      completed: Boolean(video.isCompleted)
+    })
+      .then(() => onProgressSaved?.())
+      .catch(() => {});
+  }, [video.id]);
+
+  // Release fallback stream immediately when switching lessons or leaving page.
+  useEffect(() => {
+    return () => {
+      const el = videoRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
+    };
+  }, [video.id, useFallbackStream]);
+
+  function skipBy(seconds: number) {
+    const el = videoRef.current;
+    if (!el || !Number.isFinite(el.duration)) return;
+    el.currentTime = Math.min(Math.max(0, el.currentTime + seconds), el.duration);
+  }
+
+  function toggleFullscreen() {
+    const el = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    if (!el) return;
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else if (el.requestFullscreen) void el.requestFullscreen();
+    else el.webkitEnterFullscreen?.();
   }
 
   return (
@@ -1107,60 +1134,113 @@ export function GoogleDriveVideoPlayer({
           {lessonTitle && <strong className="inline"><Play size={15} /> {lessonTitle}</strong>}
           {video.description && <small className="muted" style={{ display: 'block' }}>{video.description}</small>}
         </div>
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => {
-            const el = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-            if (!el) return;
-            if (el.requestFullscreen) void el.requestFullscreen();
-            else el.webkitEnterFullscreen?.();
-          }}
-        >
-          Fullscreen
-        </button>
+        <div className="inline" style={{ flexWrap: 'wrap', gap: 6 }}>
+          {!showEmbed && (
+            <>
+              <button type="button" className="secondary" onClick={() => skipBy(-10)} title="Back 10 seconds">
+                -10s
+              </button>
+              <button type="button" className="secondary" onClick={() => skipBy(10)} title="Forward 10 seconds">
+                +10s
+              </button>
+              <select
+                aria-label="Playback speed"
+                value={playbackRate}
+                onChange={e => {
+                  const rate = Number(e.target.value);
+                  setPlaybackRate(rate);
+                  if (videoRef.current) videoRef.current.playbackRate = rate;
+                }}
+                style={{ width: 'auto', minHeight: 34, padding: '4px 8px' }}
+              >
+                {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(rate => (
+                  <option key={rate} value={rate}>{rate}x</option>
+                ))}
+              </select>
+              <button type="button" className="secondary" onClick={toggleFullscreen}>
+                Fullscreen
+              </button>
+            </>
+          )}
+          {embedUrl && streamUrl && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setStreamError('');
+                setUseFallbackStream(prev => !prev);
+              }}
+            >
+              {showEmbed ? 'Use fallback stream' : 'Use Drive player'}
+            </button>
+          )}
+        </div>
       </div>
 
       <ErrorMessage error={playbackQ.error} />
-      {playbackQ.isPending && <Loading />}
-      {streamUrl && (
-        <video
-          key={video.id}
-          ref={videoRef}
-          src={streamUrl}
-          controls
-          playsInline
-          controlsList="nodownload noplaybackrate"
-          disablePictureInPicture
-          preload="auto"
-          style={{ width: '100%', borderRadius: 10, background: '#0b1220' }}
-          onLoadedMetadata={e => {
-            const el = e.currentTarget;
-            setStreamError('');
-            const actualDuration = Number.isFinite(el.duration) && el.duration >= 1 ? Math.round(el.duration) : 0;
-            if (!restored.current && video.playbackPosition && video.playbackPosition > 0 && Number.isFinite(el.duration)) {
-              restored.current = true;
-              el.currentTime = Math.min(video.playbackPosition, Math.max(0, el.duration - 2));
-            }
-            if (actualDuration > 0 && actualDuration !== Math.round(video.duration ?? 0)) {
-              void saveProgress(el.currentTime || 0, actualDuration, true);
-            }
-          }}
-          onTimeUpdate={e => {
-            const el = e.currentTarget;
-            void saveProgress(el.currentTime, el.duration, false);
-          }}
-          onPause={e => {
-            const el = e.currentTarget;
-            void saveProgress(el.currentTime, el.duration, true);
-          }}
-          onEnded={e => {
-            const el = e.currentTarget;
-            void saveProgress(el.duration || el.currentTime, el.duration, true);
-          }}
-          onError={() => setStreamError('Unable to stream video from Google Drive. Verify connection and permissions.')}
-        />
-      )}
+      {playbackQ.isPending && !embedUrl && <Loading />}
+
+      {showEmbed ? (
+        <div className="stack" style={{ gap: 6 }}>
+          <div style={{ position: 'relative', width: '100%', paddingTop: '56.25%', borderRadius: 10, overflow: 'hidden', background: '#0b1220' }}>
+            <iframe
+              key={embedUrl}
+              src={embedUrl}
+              title={lessonTitle || video.title || 'Course video'}
+              allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0 }}
+            />
+          </div>
+          <small className="muted">
+            Playing directly from Google Drive. After watching, click <strong>Mark completed</strong> below. If Google Drive asks for permission, tap <strong>Use fallback stream</strong>.
+          </small>
+        </div>
+      ) : streamUrl ? (
+        <>
+          {isBuffering && !streamError && (
+            <small className="muted">Buffering video stream…</small>
+          )}
+          <video
+            key={video.id}
+            ref={videoRef}
+            src={streamUrl}
+            controls
+            playsInline
+            controlsList="nodownload"
+            preload="metadata"
+            style={{ width: '100%', borderRadius: 10, background: '#0b1220' }}
+            onLoadedMetadata={e => {
+              e.currentTarget.playbackRate = playbackRate;
+              setStreamError('');
+              setIsBuffering(false);
+            }}
+            onWaiting={() => setIsBuffering(true)}
+            onStalled={() => setIsBuffering(true)}
+            onPlaying={() => {
+              setIsBuffering(false);
+              setStreamError('');
+            }}
+            onCanPlay={() => setIsBuffering(false)}
+            onEnded={e => {
+              const duration = Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : undefined;
+              void api(`/videos/${video.id}/progress`, 'POST', {
+                playbackPosition: duration ?? 0,
+                watchedDuration: duration ?? 0,
+                duration,
+                completed: true
+              })
+                .then(() => onProgressSaved?.())
+                .catch(() => {});
+            }}
+            onError={() => {
+              setIsBuffering(false);
+              setStreamError('Unable to stream video right now. Check your internet connection and tap Retry.');
+            }}
+          />
+        </>
+      ) : null}
 
       {(streamError || playbackQ.error) && (
         <div className="row wrap">
