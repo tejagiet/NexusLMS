@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { FileText, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { resolveMediaUrl } from './api';
+import { getAuthHeaders, resolveMediaUrl } from './api';
 import { ErrorMessage, Loading } from './ui';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -31,7 +31,7 @@ export function InAppPdfViewer({
       setError('');
       try {
         const resolved = resolveMediaUrl(url);
-        const res = await fetch(resolved, { credentials: 'include' });
+        const res = await fetch(resolved, { credentials: 'include', headers: getAuthHeaders() });
         if (!res.ok) {
           throw new Error(`Unable to open PDF (${res.status})`);
         }

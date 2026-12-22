@@ -6,9 +6,13 @@
   "observability": {
     "enabled": true
   },
+  "vars": {
+    "NEXUS_API_ORIGIN": "https://api.nexusgpoly.in"
+  },
   "assets": {
     "directory": "./dist",
     "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/auth/callback"],
     "binding": "ASSETS"
   }
 }

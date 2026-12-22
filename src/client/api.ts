@@ -1,4 +1,4 @@
-const DEFAULT_MOBILE_SERVER = 'https://nexusgpoly.in';
+const DEFAULT_MOBILE_SERVER = 'https://api.nexusgpoly.in';
 
 try {
   if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
@@ -202,17 +202,31 @@ export function syncNativeStatusBar(style: 'LIGHT' | 'DARK') {
   void cap?.Plugins?.SystemBars?.setStyle?.({ style, bar: 'StatusBar' }).catch(() => {});
 }
 
+function normalizeApiBase(raw: string): string {
+  const cleaned = raw.trim().replace(/\/+$/, '');
+  if (!cleaned) return '/api';
+  return cleaned.endsWith('/api') ? cleaned : `${cleaned}/api`;
+}
+
 export function getServerBaseUrl(): string {
   if (!isNativeApp()) {
     const envUrl = import.meta.env.VITE_API_URL;
-    return envUrl ? envUrl.replace(/\/api\/?$/, '') : '';
+    return envUrl ? envUrl.trim().replace(/\/api\/?$/, '').replace(/\/+$/, '') : '';
   }
   return DEFAULT_MOBILE_SERVER;
 }
 
 export function getApiOrigin(): string {
-  if (isNativeApp()) return DEFAULT_MOBILE_SERVER + '/api';
-  return import.meta.env.VITE_API_URL || '/api';
+  if (isNativeApp()) return normalizeApiBase(DEFAULT_MOBILE_SERVER);
+  const envUrl = import.meta.env.VITE_API_URL;
+  return envUrl ? normalizeApiBase(envUrl) : '/api';
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  return {
+    ...(token ? { Authorization: 'Bearer ' + token } : {}),
+    ...(activeRole ? { 'X-Nexus-Role': activeRole } : {})
+  };
 }
 
 export function resolveMediaUrl(url: string): string {
@@ -258,13 +272,34 @@ async function request(path: string, method: string, data?: unknown, signal?: Ab
 }
 async function checked(response: Response) {
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    if (response.status === 429) {
-      throw new Error(error.message || 'Server is temporarily busy (429). Please wait a moment and try again.');
+    const contentType = response.headers.get('content-type') || '';
+    const isHtml = contentType.includes('text/html');
+    const error = isHtml ? {} : await response.json().catch(() => ({}));
+    if (error && (error.message || Array.isArray(error.message))) {
+      throw new Error(Array.isArray(error.message) ? error.message.join(', ') : String(error.message));
     }
-    throw new Error(Array.isArray(error.message) ? error.message.join(', ') : error.message || 'Request failed (' + response.status + ')');
+    if (response.status === 413) throw new Error('The uploaded file or request is too large (413).');
+    if (response.status === 429) throw new Error('Server is temporarily busy (429). Please wait a moment and try again.');
+    if (response.status === 502) throw new Error('Backend server is temporarily unavailable (502). Please retry in a moment.');
+    if (response.status === 503) throw new Error('Service is temporarily unavailable (503). Please retry shortly.');
+    if (response.status === 504) throw new Error('The request timed out waiting for the backend (504).');
+    if (isHtml) throw new Error('Received an unexpected HTML response from the API endpoint (' + response.status + ').');
+    throw new Error('Request failed (' + response.status + ')');
   }
   return response;
+}
+async function parseJsonResponse<T>(response: Response): Promise<T> {
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new Error('Received an unexpected HTML page instead of JSON from the API. Check the backend proxy configuration.');
+  }
+  const text = await response.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error('Invalid JSON response from server.');
+  }
 }
 export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const upperMethod = method.toUpperCase();
@@ -278,7 +313,7 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
     await new Promise(resolve => setTimeout(resolve, retryAfterDelayMs(response, attempt)));
     response = await request(path, method, data);
   }
-  return (await checked(response)).json();
+  return parseJsonResponse<T>(await checked(response));
 }
 
 export async function apiUploadChunk<T>(

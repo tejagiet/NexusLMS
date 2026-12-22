@@ -45,13 +45,17 @@ final class NotificationHelper {
     private static final String KEY_API_BASE = "notifApiBase";
     private static final String KEY_SEEN_IDS = "notifSeenIds";
     private static final String KEY_BACKOFF_UNTIL = "notifBackoffUntilMs";
-    static final String DEFAULT_API_BASE = "https://nexusgpoly.in/api";
+    static final String DEFAULT_API_BASE = "https://api.nexusgpoly.in/api";
     private static final long ALARM_INTERVAL_MS = 180_000L;
     private static final int ALARM_REQ_CODE = 4401;
 
     static String resolveApiBase(Context context) {
         String apiBase = prefs(context).getString(KEY_API_BASE, DEFAULT_API_BASE);
-        if (apiBase == null || !apiBase.startsWith("https://") || apiBase.contains("lms.gietpoly.in")) {
+        if (apiBase == null
+            || !apiBase.startsWith("https://")
+            || apiBase.contains("lms.gietpoly.in")
+            || apiBase.equals("https://nexusgpoly.in/api")
+            || apiBase.equals("https://nexusgpoly.in/api/")) {
             apiBase = DEFAULT_API_BASE;
             prefs(context).edit().putString(KEY_API_BASE, DEFAULT_API_BASE).apply();
         }
@@ -120,7 +124,11 @@ final class NotificationHelper {
     }
 
     static void saveSession(Context context, String userId, String token, String apiBase, String seenIdsJson) {
-        String cleanBase = apiBase != null && apiBase.startsWith("https://") && !apiBase.contains("lms.gietpoly.in")
+        String cleanBase = apiBase != null
+            && apiBase.startsWith("https://")
+            && !apiBase.contains("lms.gietpoly.in")
+            && !apiBase.equals("https://nexusgpoly.in/api")
+            && !apiBase.equals("https://nexusgpoly.in/api/")
             ? apiBase.replaceAll("/+$", "")
             : DEFAULT_API_BASE;
         prefs(context).edit()
