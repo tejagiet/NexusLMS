@@ -422,10 +422,21 @@ export class AuthController {
     const encryptedProfile = current
       ? encryptUserProfilePayload({ ...current, mobile, roles: actor.roles })
       : null;
-    return this.db.queryOne<{ mobile: string | null }>(
+    const result = await this.db.queryOne<{ mobile: string | null }>(
       `UPDATE "User" SET "mobile" = $1, "encrypted_profile" = COALESCE($3, "encrypted_profile") WHERE "id" = $2 RETURNING "mobile"`,
       [mobile, actor.id, encryptedProfile]
     );
+    if (current?.email && this.mailer.isConfigured()) {
+      void this.mailer.sendAccountUpdatedEmail({
+        to: current.email,
+        name: current.name,
+        heading: 'Contact Information Updated',
+        summary: 'Your mobile number on NEXUS LMS has been updated.',
+        changes: [{ label: 'Mobile Number', value: mobile || 'Removed' }],
+        websiteUrl: defaultWebsiteUrl()
+      }).catch(() => undefined);
+    }
+    return result;
   }
 
   @Post('profile')
@@ -467,6 +478,21 @@ export class AuthController {
       [data.name, data.email, nextMobile, encryptedProfile, actor.id, check.password]
     );
     invalidateSessionCache({ userId: actor.id });
+    if (updated && this.mailer.isConfigured()) {
+      const changes: Array<{ label: string; value: string }> = [
+        { label: 'Full Name', value: updated.name },
+        { label: 'Email ID', value: updated.email }
+      ];
+      if (data.mobile !== undefined) changes.push({ label: 'Mobile Number', value: nextMobile || 'Removed' });
+      void this.mailer.sendAccountUpdatedEmail({
+        to: updated.email,
+        name: updated.name,
+        heading: 'Profile Information Updated',
+        summary: 'Your NEXUS LMS profile details were updated successfully.',
+        changes,
+        websiteUrl: defaultWebsiteUrl()
+      }).catch(() => undefined);
+    }
     return updated ? { ...updated, roles: parseRoles(updated.roles) } : null;
   }
 
@@ -608,6 +634,16 @@ export class AuthController {
     });
     invalidateSessionCache({ userId: actor.id });
     res.clearCookie(refreshCookie, cookieOptions());
+    if (this.mailer.isConfigured()) {
+      void this.mailer.sendAccountUpdatedEmail({
+        to: actor.email,
+        name: actor.name,
+        heading: 'Password Changed',
+        summary: 'Your NEXUS LMS password was changed successfully. All previous sessions have been signed out for your security.',
+        changes: [{ label: 'Updated At', value: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) }],
+        websiteUrl: defaultWebsiteUrl()
+      }).catch(() => undefined);
+    }
     return { ok: true };
   }
 
@@ -765,6 +801,22 @@ export class AuthController {
     });
     invalidateSessionCache({ userId });
     res.clearCookie(refreshCookie, cookieOptions());
+    if (this.mailer.isConfigured()) {
+      const targetUser = await this.db.queryOne<{ name: string; email: string }>(
+        `SELECT "name", "email" FROM "User" WHERE "id" = $1`,
+        [userId]
+      );
+      if (targetUser?.email) {
+        void this.mailer.sendAccountUpdatedEmail({
+          to: targetUser.email,
+          name: targetUser.name,
+          heading: 'Password Reset Successful',
+          summary: 'Your NEXUS LMS password was reset using your 4-digit OTP. All previous sessions have been signed out for your security.',
+          changes: [{ label: 'Reset At', value: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) }],
+          websiteUrl: defaultWebsiteUrl()
+        }).catch(() => undefined);
+      }
+    }
     return { ok: true, message: 'Password reset successfully. You can now sign in.' };
   }
 

@@ -2775,7 +2775,7 @@ export class OperationsController {
       )}`
     );
 
-    return this.db.transaction(async tx => {
+    const updated = await this.db.transaction(async tx => {
       const user = await tx.queryOne<{
         id: string; name: string; email: string; roles: Role[]; departmentId: string | null;
         sectionId: string | null; employeeId: string | null; pin: string | null; mobile: string | null; active: boolean;
@@ -2811,6 +2811,43 @@ export class OperationsController {
       );
       return user;
     });
+
+    if (updated && this.mailer.isConfigured()) {
+      const changes: Array<{ label: string; value: string }> = [];
+      if (data.name !== undefined && nextName !== existing.name) changes.push({ label: 'Full Name', value: nextName });
+      if (data.email !== undefined && nextEmail !== existing.email) changes.push({ label: 'Email ID', value: nextEmail });
+      if (nextPinInfo !== undefined && nextPin !== existing.pin) changes.push({ label: 'Student PIN', value: nextPin || 'Removed' });
+      if (data.employeeId !== undefined && nextEmployeeId !== existing.employeeId) changes.push({ label: 'Employee ID', value: nextEmployeeId || 'Removed' });
+      if (data.mobile !== undefined && nextMobile !== existing.mobile) changes.push({ label: 'Mobile Number', value: nextMobile || 'Removed' });
+      if (data.roles !== undefined) changes.push({ label: 'Role(s)', value: nextRoles.map(formatRoleLabel).join(', ') });
+      if (data.active !== undefined && data.active !== existing.active) changes.push({ label: 'Account Status', value: data.active ? 'Active' : 'Deactivated' });
+      if (data.password) changes.push({ label: 'New Password', value: data.password });
+
+      if (changes.length) {
+        const websiteUrl = defaultWebsiteUrl();
+        void this.mailer.sendAccountUpdatedEmail({
+          to: updated.email,
+          name: updated.name,
+          heading: 'Account Information Updated',
+          summary: 'Your NEXUS LMS account details have been updated by Administration. Here is a summary of your updated information:',
+          changes,
+          websiteUrl
+        }).catch(() => undefined);
+
+        if (data.email !== undefined && existing.email && existing.email.toLowerCase() !== updated.email.toLowerCase()) {
+          void this.mailer.sendAccountUpdatedEmail({
+            to: existing.email,
+            name: updated.name,
+            heading: 'Email Address Changed',
+            summary: `Your NEXUS LMS login email was changed to ${updated.email} by Administration.`,
+            changes: [{ label: 'New Email ID', value: updated.email }],
+            websiteUrl
+          }).catch(() => undefined);
+        }
+      }
+    }
+
+    return updated;
   }
 
   @UseGuards(AuthGuard)

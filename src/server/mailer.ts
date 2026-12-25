@@ -62,6 +62,15 @@ export interface NoticeEmailInput {
   websiteUrl?: string;
 }
 
+export interface AccountUpdatedEmailInput {
+  to: string;
+  name: string;
+  heading?: string;
+  summary: string;
+  changes: Array<{ label: string; value: string }>;
+  websiteUrl?: string;
+}
+
 export interface MailSendResult {
   sent: boolean;
   messageId?: string;
@@ -567,6 +576,78 @@ export class MailerService {
       }
     }
     return { sentCount, failedCount, skippedCount: 0, errors };
+  }
+
+  async sendAccountUpdatedEmail(input: AccountUpdatedEmailInput): Promise<MailSendResult> {
+    if (!this.isConfigured()) {
+      return { sent: false, error: 'SMTP server is not configured' };
+    }
+    const websiteUrl = (input.websiteUrl || defaultWebsiteUrl()).replace(/\/+$/, '');
+    const heading = input.heading || 'Account Information Updated';
+    const subject = `NEXUS LMS — ${heading}`;
+    const changeLines = input.changes.map(c => `${c.label}: ${c.value}`);
+    const text = [
+      `Hello ${input.name},`,
+      '',
+      input.summary,
+      '',
+      ...(changeLines.length ? ['--- Updated Details ---', ...changeLines, ''] : []),
+      `Portal: ${websiteUrl}/login`,
+      `Website: ${websiteUrl}`,
+      '',
+      'If you did not authorize this change, please contact your department HOD immediately.',
+      '— NEXUS LMS Team'
+    ].join('\n');
+    const htmlRows = input.changes
+      .map(
+        c => `
+      <tr>
+        <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;color:#475569;font-size:13px;font-weight:600;width:38%;background:#f8fafc;">${escapeHtml(c.label)}</td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;color:#0f172a;font-size:14px;font-family:'Segoe UI',Roboto,monospace;word-break:break-word;">${escapeHtml(c.value)}</td>
+      </tr>`
+      )
+      .join('');
+    const html = `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+    <tr>
+      <td style="background:#0f5132;padding:18px 24px;color:#ffffff;">
+        <div style="font-size:18px;font-weight:700;">NEXUS LMS</div>
+        <div style="font-size:12px;opacity:0.9;">GIET Polytechnic College · ${escapeHtml(heading)}</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <p style="margin:0 0 10px;font-size:15px;">Hello <strong>${escapeHtml(input.name)}</strong>,</p>
+        <p style="margin:0 0 18px;font-size:14px;line-height:1.55;color:#334155;">${escapeHtml(input.summary)}</p>
+        ${htmlRows ? `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border:1px solid #e2e8f0;border-radius:8px;border-collapse:separate;overflow:hidden;margin-bottom:18px;">${htmlRows}</table>` : ''}
+        <div style="text-align:center;margin:18px 0;">
+          <a href="${escapeHtml(websiteUrl)}/login" style="display:inline-block;background:#0f5132;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:11px 22px;border-radius:8px;">
+            Open NEXUS LMS
+          </a>
+        </div>
+        <p style="margin:0 0 6px;font-size:12px;color:#64748b;">If you did not authorize this change, please contact your department HOD immediately.</p>
+        <p style="margin:0;font-size:12px;color:#64748b;">Website: <a href="${escapeHtml(websiteUrl)}" style="color:#0f5132;font-weight:600;text-decoration:none;">${escapeHtml(websiteUrl)}</a></p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    try {
+      const { transporter, config } = this.getTransporter();
+      const info = await transporter.sendMail({
+        from: config.from,
+        to: input.to,
+        replyTo: config.replyTo,
+        subject,
+        text,
+        html
+      });
+      return { sent: true, messageId: info.messageId };
+    } catch (error) {
+      return { sent: false, error: error instanceof Error ? error.message : 'Failed to send account update email' };
+    }
   }
 
   async sendTestEmail(to: string, actorName: string): Promise<MailSendResult> {
