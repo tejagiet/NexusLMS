@@ -586,6 +586,7 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                       <th>Progress</th>
                       <th>Status</th>
                       <th>Last Watched</th>
+                      <th>Action</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -627,6 +628,38 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                           </span>
                         </td>
                         <td><small className="muted">{r.lastWatchedAt ? new Date(r.lastWatchedAt).toLocaleDateString() : '—'}</small></td>
+                        <td>
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={r.totalVideos === 0}
+                            onClick={async () => {
+                              const inputVal = window.prompt(
+                                `Set completed videos for ${r.studentName} (${r.pin || r.email}) in ${r.courseTitle} (0–${r.totalVideos}):`,
+                                String(r.completedVideos)
+                              );
+                              if (inputVal === null) return;
+                              const nextCount = Number(inputVal.trim());
+                              if (!Number.isInteger(nextCount) || nextCount < 0 || nextCount > r.totalVideos) {
+                                setEnrollMsg(`Enter a whole number between 0 and ${r.totalVideos}.`);
+                                return;
+                              }
+                              try {
+                                await api('/monitoring/viewing-analytics/override', 'POST', {
+                                  studentId: r.studentId,
+                                  courseId: r.courseId,
+                                  completedCount: nextCount
+                                });
+                                setEnrollMsg(`Updated ${r.studentName} to ${nextCount}/${r.totalVideos} completed videos (audit-logged).`);
+                                await viewing.refetch();
+                              } catch (err) {
+                                setEnrollMsg(err instanceof Error ? err.message : 'Unable to update video completion');
+                              }
+                            }}
+                          >
+                            Update
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

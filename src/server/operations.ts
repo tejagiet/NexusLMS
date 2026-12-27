@@ -3091,4 +3091,69 @@ export class OperationsController {
     );
     return { ok: true, courseId: cleanCourseId, courseTitle: course.title, newlyEnrolled: inserted };
   }
+
+  @UseGuards(AuthGuard)
+  @Post('monitoring/viewing-analytics/override')
+  async overrideStudentVideoCompletion(@Req() req: AuthRequest, @Body() body: unknown) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const data = input(z.object({
+      studentId: identifier,
+      courseId: identifier,
+      completedCount: z.coerce.number().int().min(0).max(500)
+    }).strict(), body);
+
+    const student = await this.db.queryOne<{ id: string; departmentId: string | null }>(
+      `SELECT "id", "departmentId" FROM "User" WHERE "id" = $1 AND "active" = TRUE`,
+      [data.studentId]
+    );
+    if (!student) throw new NotFoundException('Student not found');
+    if (!scopeAuth.top && student.departmentId !== scopeAuth.departmentId) {
+      throw new ForbiddenException('Student is outside your department scope');
+    }
+
+    const videos = await this.db.queryAll<{ id: string; duration: number | null }>(
+      `SELECT "id", "duration" FROM "video_assets"
+       WHERE "course_id" = $1 AND "deleted_at" IS NULL
+       ORDER BY "created_at" ASC`,
+      [data.courseId]
+    );
+    if (!videos.length) throw new BadRequestException('No videos found for this course');
+
+    const targetCount = Math.min(data.completedCount, videos.length);
+    await this.db.transaction(async tx => {
+      for (let i = 0; i < videos.length; i++) {
+        const v = videos[i];
+        if (i < targetCount) {
+          const dur = Number(v.duration ?? 0) || 0;
+          await tx.execute(
+            `INSERT INTO "video_progress" (
+               "id", "student_id", "video_id", "playback_position", "watched_duration",
+               "completion_percentage", "is_completed", "last_watched_at"
+             ) VALUES ($1, $2, $3, $4, $4, 100, TRUE, NOW())
+             ON CONFLICT ("student_id", "video_id") DO UPDATE SET
+               "playback_position" = GREATEST("video_progress"."playback_position", EXCLUDED."playback_position"),
+               "watched_duration" = GREATEST("video_progress"."watched_duration", EXCLUDED."watched_duration"),
+               "completion_percentage" = 100,
+               "is_completed" = TRUE,
+               "last_watched_at" = NOW()`,
+            [randomUUID(), data.studentId, v.id, dur]
+          );
+        } else if (data.completedCount === 0) {
+          await tx.execute(
+            `UPDATE "video_progress"
+             SET "is_completed" = FALSE, "completion_percentage" = 0, "last_watched_at" = NOW()
+             WHERE "student_id" = $1 AND "video_id" = $2`,
+            [data.studentId, v.id]
+          );
+        }
+      }
+      await tx.execute(
+        `INSERT INTO "Audit" ("id", "actorId", "action", "target") VALUES ($1, $2, 'MANUAL_VIDEO_COMPLETION_OVERRIDE', $3)`,
+        [randomUUID(), actor.id, `${data.studentId}:${data.courseId}:${targetCount}`]
+      );
+    });
+
+    return { ok: true, studentId: data.studentId, courseId: data.courseId, completedCount: targetCount, totalVideos: videos.length };
+  }
 }
