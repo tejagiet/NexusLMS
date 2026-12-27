@@ -546,8 +546,11 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                 Status
                 <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
                   <option value="">All statuses</option>
-                  <option value="completed">Completed</option>
-                  <option value="in_progress">In Progress (1+)</option>
+                  <option value="completed">Completed (All videos)</option>
+                  <option value="3_4">3–4+ Videos Completed</option>
+                  <option value="1_2">1–2 Videos Watched</option>
+                  <option value="1_plus">1+ Videos (Any Activity)</option>
+                  <option value="in_progress">In Progress</option>
                   <option value="not_started">Not Started (0)</option>
                 </select>
               </label>
@@ -597,7 +600,12 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                         </td>
                         <td>{r.courseTitle}</td>
                         <td><span className="pill done">{r.enrolled ? 'Enrolled' : 'No'}</span></td>
-                        <td><strong>{r.completedVideos} / {r.totalVideos}</strong></td>
+                        <td>
+                          <strong>{r.completedVideos} / {r.totalVideos}</strong>
+                          {r.completedVideos === 0 && r.inProgressVideos > 0 && (
+                            <small className="muted" style={{ display: 'block' }}>{r.inProgressVideos} started</small>
+                          )}
+                        </td>
                         <td>{r.remainingVideos}</td>
                         <td style={{ minWidth: 120 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

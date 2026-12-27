@@ -3028,6 +3028,9 @@ export class OperationsController {
         if (statusFilter === 'completed') return r.status === 'COMPLETED';
         if (statusFilter === 'in_progress') return r.status === 'IN_PROGRESS';
         if (statusFilter === 'not_started') return r.status === 'NOT_STARTED';
+        if (statusFilter === '1_plus') return r.completedVideos > 0 || r.inProgressVideos > 0;
+        if (statusFilter === '1_2') return (r.completedVideos >= 1 && r.completedVideos <= 2) || (r.completedVideos === 0 && r.inProgressVideos >= 1 && r.inProgressVideos <= 2);
+        if (statusFilter === '3_4') return r.completedVideos >= 3;
         return true;
       });
 
