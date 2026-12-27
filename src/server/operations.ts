@@ -3096,7 +3096,9 @@ export class OperationsController {
   @Post('monitoring/viewing-analytics/override')
   async overrideStudentVideoCompletion(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
-    const scopeAuth = assertManageAuthority(actor);
+    if (!has(actor, 'ADMIN')) {
+      throw new ForbiddenException('Only System Administrators can manually update video completion');
+    }
     const data = input(z.object({
       studentId: identifier,
       courseId: identifier,
@@ -3108,9 +3110,6 @@ export class OperationsController {
       [data.studentId]
     );
     if (!student) throw new NotFoundException('Student not found');
-    if (!scopeAuth.top && student.departmentId !== scopeAuth.departmentId) {
-      throw new ForbiddenException('Student is outside your department scope');
-    }
 
     const videos = await this.db.queryAll<{ id: string; duration: number | null }>(
       `SELECT "id", "duration" FROM "video_assets"

@@ -427,6 +427,7 @@ function exportViewingCsv(rows: ViewingAnalyticsResponse['rows']) {
 }
 
 export function ExecutiveDashboardPage({ role }: { role: string }) {
+  const isAdmin = role === 'ADMIN';
   const [tab, setTab] = useState<'overview' | 'viewing'>('overview');
   const [courseId, setCourseId] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -586,7 +587,7 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                       <th>Progress</th>
                       <th>Status</th>
                       <th>Last Watched</th>
-                      <th>Action</th>
+                      {isAdmin && <th>Action</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -628,6 +629,7 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                           </span>
                         </td>
                         <td><small className="muted">{r.lastWatchedAt ? new Date(r.lastWatchedAt).toLocaleDateString() : '—'}</small></td>
+                        {isAdmin && (
                         <td>
                           <button
                             type="button"
@@ -660,6 +662,7 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                             Update
                           </button>
                         </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
