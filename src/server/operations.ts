@@ -2952,6 +2952,9 @@ export class OperationsController {
       totalVideos: number;
       completedVideos: number;
       inProgressVideos: number;
+      sumVideoPct: number;
+      maxVideoPct: number;
+      watchedSeconds: number;
       lastWatchedAt: Date | null;
     }>(
       `WITH course_videos AS (
@@ -2964,7 +2967,10 @@ export class OperationsController {
          SELECT vp."student_id",
                 va."course_id",
                 COUNT(*) FILTER (WHERE vp."is_completed" = TRUE OR vp."completion_percentage" >= 90)::int AS "completedVideos",
-                COUNT(*) FILTER (WHERE vp."is_completed" = FALSE AND (vp."playback_position" > 0 OR vp."watched_duration" > 0))::int AS "inProgressVideos",
+                COUNT(*) FILTER (WHERE vp."is_completed" = FALSE AND (vp."playback_position" > 0 OR vp."watched_duration" > 0 OR vp."completion_percentage" > 0))::int AS "inProgressVideos",
+                COALESCE(SUM(CASE WHEN vp."is_completed" = TRUE THEN 100 ELSE LEAST(100, GREATEST(0, vp."completion_percentage")) END), 0)::int AS "sumVideoPct",
+                COALESCE(MAX(LEAST(100, GREATEST(0, vp."completion_percentage"))), 0)::int AS "maxVideoPct",
+                COALESCE(SUM(vp."watched_duration"), 0)::int AS "watchedSeconds",
                 MAX(vp."last_watched_at") AS "lastWatchedAt"
          FROM "video_progress" vp
          JOIN "video_assets" va ON va."id" = vp."video_id"
@@ -2984,6 +2990,9 @@ export class OperationsController {
               COALESCE(cv."totalVideos", 0)::int AS "totalVideos",
               COALESCE(svs."completedVideos", 0)::int AS "completedVideos",
               COALESCE(svs."inProgressVideos", 0)::int AS "inProgressVideos",
+              COALESCE(svs."sumVideoPct", 0)::int AS "sumVideoPct",
+              COALESCE(svs."maxVideoPct", 0)::int AS "maxVideoPct",
+              COALESCE(svs."watchedSeconds", 0)::int AS "watchedSeconds",
               svs."lastWatchedAt"
        FROM "User" u
        JOIN "Enrollment" e ON e."userId" = u."id"
@@ -3005,7 +3014,7 @@ export class OperationsController {
     const mapped = rawRows
       .map(r => {
         const remainingVideos = Math.max(0, r.totalVideos - r.completedVideos);
-        const completionPct = r.totalVideos > 0 ? Math.min(100, Math.round((r.completedVideos / r.totalVideos) * 100)) : 0;
+        const completionPct = r.totalVideos > 0 ? Math.min(100, Math.round(r.sumVideoPct / r.totalVideos)) : 0;
         const status: 'COMPLETED' | 'IN_PROGRESS' | 'NOT_STARTED' =
           r.totalVideos > 0 && r.completedVideos >= r.totalVideos
             ? 'COMPLETED'

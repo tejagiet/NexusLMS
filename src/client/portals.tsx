@@ -383,6 +383,8 @@ type ViewingAnalyticsResponse = {
     totalVideos: number;
     completedVideos: number;
     inProgressVideos: number;
+    maxVideoPct?: number;
+    watchedSeconds?: number;
     remainingVideos: number;
     completionPct: number;
     status: 'COMPLETED' | 'IN_PROGRESS' | 'NOT_STARTED';
@@ -602,8 +604,11 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                         <td><span className="pill done">{r.enrolled ? 'Enrolled' : 'No'}</span></td>
                         <td>
                           <strong>{r.completedVideos} / {r.totalVideos}</strong>
-                          {r.completedVideos === 0 && r.inProgressVideos > 0 && (
-                            <small className="muted" style={{ display: 'block' }}>{r.inProgressVideos} started</small>
+                          {(r.inProgressVideos > 0 || (r.watchedSeconds ?? 0) > 0) && (
+                            <small className="muted" style={{ display: 'block' }}>
+                              {r.inProgressVideos > 0 ? `${r.inProgressVideos} started` : ''}
+                              {(r.watchedSeconds ?? 0) > 0 ? `${r.inProgressVideos > 0 ? ' · ' : ''}${Math.round((r.watchedSeconds ?? 0) / 60)}m watched` : ''}
+                            </small>
                           )}
                         </td>
                         <td>{r.remainingVideos}</td>
@@ -612,6 +617,9 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
                             <progress value={r.completionPct} max={100} style={{ width: 64 }} />
                             <small>{r.completionPct}%</small>
                           </div>
+                          {(r.maxVideoPct ?? 0) > 0 && r.completedVideos === 0 && (
+                            <small className="muted" style={{ display: 'block' }}>Best video: {r.maxVideoPct}%</small>
+                          )}
                         </td>
                         <td>
                           <span className={`pill ${r.status === 'COMPLETED' ? 'done' : 'pending'}`}>
