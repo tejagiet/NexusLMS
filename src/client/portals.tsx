@@ -359,8 +359,92 @@ type ExecutiveSummary = {
   }[];
 };
 
+type ViewingAnalyticsResponse = {
+  courses: { id: string; title: string; videoCount: number; enrolledCount: number }[];
+  summary: {
+    totalRows: number;
+    enrolledStudents: number;
+    completedCount: number;
+    inProgressCount: number;
+    notStartedCount: number;
+    avgCompletionPct: number;
+  };
+  rows: {
+    studentId: string;
+    studentName: string;
+    pin: string | null;
+    email: string;
+    departmentName: string | null;
+    branchName: string | null;
+    sectionName: string | null;
+    courseId: string;
+    courseTitle: string;
+    enrolled: boolean;
+    totalVideos: number;
+    completedVideos: number;
+    inProgressVideos: number;
+    remainingVideos: number;
+    completionPct: number;
+    status: 'COMPLETED' | 'IN_PROGRESS' | 'NOT_STARTED';
+    lastWatchedAt: string | null;
+  }[];
+};
+
+function exportViewingCsv(rows: ViewingAnalyticsResponse['rows']) {
+  const esc = (v: unknown) => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ['PIN', 'Student Name', 'Email', 'Department', 'Branch', 'Section', 'Course', 'Enrolled', 'Completed Videos', 'Total Videos', 'Remaining Videos', 'Completion %', 'Status', 'Last Watched'];
+  const lines = [
+    header.join(','),
+    ...rows.map(r => [
+      r.pin ?? '',
+      r.studentName,
+      r.email,
+      r.departmentName ?? '',
+      r.branchName ?? '',
+      r.sectionName ?? '',
+      r.courseTitle,
+      r.enrolled ? 'Yes' : 'No',
+      r.completedVideos,
+      r.totalVideos,
+      r.remainingVideos,
+      r.completionPct,
+      r.status,
+      r.lastWatchedAt ? new Date(r.lastWatchedAt).toLocaleString() : ''
+    ].map(esc).join(','))
+  ];
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'student-viewing-analytics.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function ExecutiveDashboardPage({ role }: { role: string }) {
+  const [tab, setTab] = useState<'overview' | 'viewing'>('overview');
+  const [courseId, setCourseId] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [search, setSearch] = useState('');
+  const [enrollMsg, setEnrollMsg] = useState('');
+  const [enrollBusy, setEnrollBusy] = useState(false);
+
   const exec = useQuery({ queryKey: ['monitoring-executive'], queryFn: () => api<ExecutiveSummary>('/monitoring/executive') });
+  const viewing = useQuery({
+    queryKey: ['monitoring-viewing-analytics', courseId, statusFilter, search],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (courseId) params.set('courseId', courseId);
+      if (statusFilter) params.set('status', statusFilter);
+      if (search.trim()) params.set('search', search.trim());
+      const qs = params.toString();
+      return api<ViewingAnalyticsResponse>(`/monitoring/viewing-analytics${qs ? `?${qs}` : ''}`);
+    },
+    enabled: tab === 'viewing'
+  });
   const [reportBusy, setReportBusy] = useState(false);
 
   if (exec.isLoading) return <Loading />;
@@ -377,13 +461,168 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
     }
   }
 
+  async function handleEnrollAll() {
+    if (!courseId) return;
+    setEnrollBusy(true);
+    setEnrollMsg('');
+    try {
+      const res = await api<{ newlyEnrolled: number; courseTitle: string }>(`/monitoring/courses/${courseId}/enroll-all`, 'POST');
+      setEnrollMsg(
+        res.newlyEnrolled > 0
+          ? `Enrolled ${res.newlyEnrolled} additional student(s) in ${res.courseTitle}.`
+          : `All active students are already enrolled in ${res.courseTitle}.`
+      );
+      await viewing.refetch();
+    } catch (err) {
+      setEnrollMsg(err instanceof Error ? err.message : 'Unable to enroll students');
+    } finally {
+      setEnrollBusy(false);
+    }
+  }
+
   return (
     <>
       <PageTitle
         tag={label(role)}
         title="GIET Polytechnic Institutional Monitoring"
-        description="Live department, section, physical notebook verification, and academic result telemetry from Neon PostgreSQL."
+        description="Live department, section, physical notebook verification, student video viewing analytics, and academic result telemetry."
       />
+
+      <div className="tabs" style={{ marginBottom: 16 }}>
+        <button type="button" className={tab === 'overview' ? 'active' : ''} onClick={() => setTab('overview')}>
+          Institutional Overview
+        </button>
+        <button type="button" className={tab === 'viewing' ? 'active' : ''} onClick={() => setTab('viewing')}>
+          Student Viewing Analytics
+        </button>
+      </div>
+
+      {tab === 'viewing' ? (
+        <div className="stack">
+          {viewing.data && (
+            <div className="cards">
+              <article className="card stat-card"><span className="eyebrow">Enrolled Students</span><strong>{viewing.data.summary.enrolledStudents}</strong><span className="muted">{viewing.data.summary.totalRows} enrollments shown</span></article>
+              <article className="card stat-card"><span className="eyebrow">Completed</span><strong>{viewing.data.summary.completedCount}</strong><span className="muted">All videos completed</span></article>
+              <article className="card stat-card"><span className="eyebrow">In Progress</span><strong>{viewing.data.summary.inProgressCount}</strong><span className="muted">Started (1+ videos)</span></article>
+              <article className="card stat-card"><span className="eyebrow">Not Started (0)</span><strong>{viewing.data.summary.notStartedCount}</strong><span className="muted">Avg progress: {viewing.data.summary.avgCompletionPct}%</span></article>
+            </div>
+          )}
+
+          <section className="panel stack">
+            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <h3>Student Video Viewing &amp; Completion</h3>
+              <div className="row wrap" style={{ gap: 8 }}>
+                {courseId && (
+                  <button type="button" className="secondary" disabled={enrollBusy} onClick={() => void handleEnrollAll()}>
+                    {enrollBusy ? 'Enrolling…' : 'Ensure All Enrolled'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={!viewing.data?.rows.length}
+                  onClick={() => viewing.data && exportViewingCsv(viewing.data.rows)}
+                >
+                  <Download size={14} /> Export CSV
+                </button>
+              </div>
+            </div>
+
+            {enrollMsg && <small className="success">{enrollMsg}</small>}
+
+            <div className="form-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <label style={{ flex: '1 1 220px' }}>
+                Course
+                <select value={courseId} onChange={e => { setCourseId(e.target.value); setEnrollMsg(''); }}>
+                  <option value="">All courses</option>
+                  {viewing.data?.courses.map(c => (
+                    <option key={c.id} value={c.id}>
+                      {c.title} ({c.videoCount} videos · {c.enrolledCount} enrolled)
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ flex: '1 1 180px' }}>
+                Status
+                <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+                  <option value="">All statuses</option>
+                  <option value="completed">Completed</option>
+                  <option value="in_progress">In Progress (1+)</option>
+                  <option value="not_started">Not Started (0)</option>
+                </select>
+              </label>
+              <label style={{ flex: '2 1 240px' }}>
+                Search
+                <input
+                  type="search"
+                  placeholder="Search name, PIN, email, section…"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                />
+              </label>
+            </div>
+
+            {viewing.isLoading ? (
+              <Loading />
+            ) : viewing.error ? (
+              <ErrorMessage error={viewing.error} />
+            ) : viewing.data && viewing.data.rows.length > 0 ? (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>PIN</th>
+                      <th>Student</th>
+                      <th>Dept / Section</th>
+                      <th>Course</th>
+                      <th>Enrolled</th>
+                      <th>Completed</th>
+                      <th>Remaining</th>
+                      <th>Progress</th>
+                      <th>Status</th>
+                      <th>Last Watched</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {viewing.data.rows.map(r => (
+                      <tr key={`${r.studentId}-${r.courseId}`}>
+                        <td><strong>{r.pin || '—'}</strong></td>
+                        <td>
+                          <div><strong>{r.studentName}</strong></div>
+                          <small className="muted">{r.email}</small>
+                        </td>
+                        <td>
+                          {r.departmentName || '—'}
+                          {r.sectionName ? ` · ${r.sectionName}` : ''}
+                        </td>
+                        <td>{r.courseTitle}</td>
+                        <td><span className="pill done">{r.enrolled ? 'Enrolled' : 'No'}</span></td>
+                        <td><strong>{r.completedVideos} / {r.totalVideos}</strong></td>
+                        <td>{r.remainingVideos}</td>
+                        <td style={{ minWidth: 120 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <progress value={r.completionPct} max={100} style={{ width: 64 }} />
+                            <small>{r.completionPct}%</small>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`pill ${r.status === 'COMPLETED' ? 'done' : 'pending'}`}>
+                            {r.status === 'COMPLETED' ? 'Completed' : r.status === 'IN_PROGRESS' ? 'In Progress' : 'Not Started'}
+                          </span>
+                        </td>
+                        <td><small className="muted">{r.lastWatchedAt ? new Date(r.lastWatchedAt).toLocaleDateString() : '—'}</small></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Empty title="No student viewing records found" />
+            )}
+          </section>
+        </div>
+      ) : (
+      <>
 
       <div className="cards">
         <article className="card stat-card"><span className="eyebrow">Hierarchy</span><strong>{totals.departments} Depts / {totals.branches} Branches</strong><span className="muted">{totals.sections} active sections</span></article>
@@ -435,6 +674,8 @@ export function ExecutiveDashboardPage({ role }: { role: string }) {
           </tbody>
         </table>
       </section>
+      </>
+      )}
     </>
   );
 }

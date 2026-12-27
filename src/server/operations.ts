@@ -2908,4 +2908,175 @@ export class OperationsController {
     invalidateSessionCache({ userId: cleanId });
     return { ok: true, id: cleanId };
   }
+
+  @UseGuards(AuthGuard)
+  @Get('monitoring/viewing-analytics')
+  async viewingAnalytics(
+    @Req() req: AuthRequest,
+    @Query('courseId') courseId?: string,
+    @Query('status') statusFilter?: string,
+    @Query('search') search?: string
+  ) {
+    const actor = userFrom(req);
+    if (!canCreate(actor)) throw new ForbiddenException();
+    const topExec = isTopManagement(actor);
+    const deptScope = topExec ? null : actor.departmentId;
+
+    const courses = await this.db.queryAll<{
+      id: string; title: string; videoCount: number; enrolledCount: number;
+    }>(
+      `SELECT c."id", c."title",
+              (SELECT COUNT(*)::int FROM "video_assets" va WHERE va."course_id" = c."id" AND va."deleted_at" IS NULL) AS "videoCount",
+              (SELECT COUNT(*)::int FROM "Enrollment" e WHERE e."courseId" = c."id") AS "enrolledCount"
+       FROM "Course" c
+       WHERE c."status" IN ('PUBLISHED', 'ACTIVE', 'DRAFT')
+         AND ($1::text IS NULL OR c."departmentId" = $1 OR c."college_wide" = TRUE)
+       ORDER BY c."title" ASC`,
+      [deptScope]
+    );
+
+    const selectedCourseId = courseId?.trim() && courses.some(c => c.id === courseId.trim()) ? courseId.trim() : null;
+    const cleanSearch = search?.trim().toLowerCase() || '';
+
+    const rawRows = await this.db.queryAll<{
+      studentId: string;
+      studentName: string;
+      pin: string | null;
+      email: string;
+      departmentName: string | null;
+      branchName: string | null;
+      sectionName: string | null;
+      courseId: string;
+      courseTitle: string;
+      enrolled: boolean;
+      totalVideos: number;
+      completedVideos: number;
+      inProgressVideos: number;
+      lastWatchedAt: Date | null;
+    }>(
+      `WITH course_videos AS (
+         SELECT va."course_id", COUNT(*)::int AS "totalVideos"
+         FROM "video_assets" va
+         WHERE va."deleted_at" IS NULL
+         GROUP BY va."course_id"
+       ),
+       student_video_stats AS (
+         SELECT vp."student_id",
+                va."course_id",
+                COUNT(*) FILTER (WHERE vp."is_completed" = TRUE OR vp."completion_percentage" >= 90)::int AS "completedVideos",
+                COUNT(*) FILTER (WHERE vp."is_completed" = FALSE AND (vp."playback_position" > 0 OR vp."watched_duration" > 0))::int AS "inProgressVideos",
+                MAX(vp."last_watched_at") AS "lastWatchedAt"
+         FROM "video_progress" vp
+         JOIN "video_assets" va ON va."id" = vp."video_id"
+         WHERE va."deleted_at" IS NULL
+         GROUP BY vp."student_id", va."course_id"
+       )
+       SELECT u."id" AS "studentId",
+              u."name" AS "studentName",
+              u."pin",
+              u."email",
+              d."name" AS "departmentName",
+              b."name" AS "branchName",
+              s."name" AS "sectionName",
+              c."id" AS "courseId",
+              c."title" AS "courseTitle",
+              (e."id" IS NOT NULL) AS "enrolled",
+              COALESCE(cv."totalVideos", 0)::int AS "totalVideos",
+              COALESCE(svs."completedVideos", 0)::int AS "completedVideos",
+              COALESCE(svs."inProgressVideos", 0)::int AS "inProgressVideos",
+              svs."lastWatchedAt"
+       FROM "User" u
+       JOIN "Enrollment" e ON e."userId" = u."id"
+       JOIN "Course" c ON c."id" = e."courseId"
+       LEFT JOIN "Department" d ON d."id" = u."departmentId"
+       LEFT JOIN "AcademicSection" s ON s."id" = u."sectionId"
+       LEFT JOIN "Branch" b ON b."id" = s."branchId"
+       LEFT JOIN course_videos cv ON cv."course_id" = c."id"
+       LEFT JOIN student_video_stats svs ON svs."student_id" = u."id" AND svs."course_id" = c."id"
+       WHERE u."active" = TRUE
+         AND 'STUDENT'::"Role" = ANY(u."roles")
+         AND ($1::text IS NULL OR c."id" = $1)
+         AND ($2::text IS NULL OR u."departmentId" = $2 OR c."departmentId" = $2)
+       ORDER BY c."title" ASC, COALESCE(u."pin", u."name") ASC
+       LIMIT 1000`,
+      [selectedCourseId, deptScope]
+    );
+
+    const mapped = rawRows
+      .map(r => {
+        const remainingVideos = Math.max(0, r.totalVideos - r.completedVideos);
+        const completionPct = r.totalVideos > 0 ? Math.min(100, Math.round((r.completedVideos / r.totalVideos) * 100)) : 0;
+        const status: 'COMPLETED' | 'IN_PROGRESS' | 'NOT_STARTED' =
+          r.totalVideos > 0 && r.completedVideos >= r.totalVideos
+            ? 'COMPLETED'
+            : r.completedVideos > 0 || r.inProgressVideos > 0
+              ? 'IN_PROGRESS'
+              : 'NOT_STARTED';
+        return {
+          ...r,
+          remainingVideos,
+          completionPct,
+          status,
+          lastWatchedAt: r.lastWatchedAt ? new Date(r.lastWatchedAt).toISOString() : null
+        };
+      })
+      .filter(r => {
+        if (cleanSearch) {
+          const hay = `${r.studentName} ${r.pin ?? ''} ${r.email} ${r.departmentName ?? ''} ${r.sectionName ?? ''} ${r.courseTitle}`.toLowerCase();
+          if (!hay.includes(cleanSearch)) return false;
+        }
+        if (statusFilter === 'completed') return r.status === 'COMPLETED';
+        if (statusFilter === 'in_progress') return r.status === 'IN_PROGRESS';
+        if (statusFilter === 'not_started') return r.status === 'NOT_STARTED';
+        return true;
+      });
+
+    const completedCount = mapped.filter(r => r.status === 'COMPLETED').length;
+    const inProgressCount = mapped.filter(r => r.status === 'IN_PROGRESS').length;
+    const notStartedCount = mapped.filter(r => r.status === 'NOT_STARTED').length;
+    const avgCompletionPct = mapped.length
+      ? Math.round(mapped.reduce((sum, r) => sum + r.completionPct, 0) / mapped.length)
+      : 0;
+    const uniqueStudents = new Set(mapped.map(r => r.studentId)).size;
+
+    return {
+      courses,
+      summary: {
+        totalRows: mapped.length,
+        enrolledStudents: uniqueStudents,
+        completedCount,
+        inProgressCount,
+        notStartedCount,
+        avgCompletionPct
+      },
+      rows: mapped
+    };
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('monitoring/courses/:courseId/enroll-all')
+  async enrollAllStudentsInCourse(@Req() req: AuthRequest, @Param('courseId') courseId: string) {
+    const actor = userFrom(req);
+    const scopeAuth = assertManageAuthority(actor);
+    const cleanCourseId = input(identifier, courseId);
+    const course = await this.db.queryOne<{ id: string; title: string; departmentId: string | null }>(
+      `SELECT "id", "title", "departmentId" FROM "Course" WHERE "id" = $1`,
+      [cleanCourseId]
+    );
+    if (!course) throw new NotFoundException('Course not found');
+    if (!scopeAuth.top && course.departmentId && course.departmentId !== scopeAuth.departmentId) {
+      throw new ForbiddenException('Course is outside your department scope');
+    }
+    const inserted = await this.db.execute(
+      `INSERT INTO "Enrollment" ("id", "courseId", "userId")
+       SELECT md5($1 || ':' || u."id")::text, $1, u."id"
+       FROM "User" u
+       WHERE u."active" = TRUE
+         AND 'STUDENT'::"Role" = ANY(u."roles")
+         AND ($2::text IS NULL OR u."departmentId" = $2)
+       ON CONFLICT ("courseId", "userId") DO NOTHING`,
+      [cleanCourseId, scopeAuth.top ? null : scopeAuth.departmentId]
+    );
+    return { ok: true, courseId: cleanCourseId, courseTitle: course.title, newlyEnrolled: inserted };
+  }
 }
