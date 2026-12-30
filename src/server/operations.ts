@@ -116,10 +116,10 @@ const studentRegistration = z.object({
 
 const DEFAULT_MOBILE_RELEASE = {
   appId: 'edu.giet.nexuslms',
-  versionCode: 16,
-  versionName: '1.7.1',
+  versionCode: 17,
+  versionName: '1.7.2',
   apkUrl: 'https://nexusgpoly.in/downloads/NEXUS-LMS.apk',
-  releaseNotes: 'Public Contact form (no sign-in required), 4-digit OTP Forgot Password, notice email delivery, Oracle API, and Google Drive embedded playback (v1.7.1).',
+  releaseNotes: 'Restored direct HTML5 video player settings, added Student Viewing Analytics with real watch metrics and admin-only override, and account/profile update email notifications (v1.7.2).',
   mandatory: false
 };
 
