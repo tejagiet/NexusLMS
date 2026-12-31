@@ -2675,7 +2675,8 @@ export class OperationsController {
       roles: z.array(z.enum(ALL_ROLES)).min(1).optional(),
       departmentId: z.union([identifier, z.literal(''), z.null()]).optional(),
       sectionId: z.union([identifier, z.literal(''), z.null()]).optional(),
-      password: z.union([z.string().min(8).max(256), z.literal('')]).optional()
+      password: z.union([z.string().min(8).max(256), z.literal('')]).optional(),
+      sendUpdateEmail: z.boolean().optional().default(true)
     }), body);
 
     if (actor.id === cleanId && data.active === false) {
@@ -2719,19 +2720,28 @@ export class OperationsController {
 
     const nextDeptId = data.departmentId !== undefined ? (data.departmentId || null) : existing.departmentId;
     const nextSectionId = data.sectionId !== undefined ? (data.sectionId || null) : existing.sectionId;
+    let nextDeptName: string | null | undefined;
+    let nextSectionLabel: string | null | undefined;
     if (data.departmentId !== undefined && nextDeptId) {
-      const dept = await this.db.queryOne<{ id: string }>(`SELECT "id" FROM "Department" WHERE "id" = $1`, [nextDeptId]);
+      const dept = await this.db.queryOne<{ id: string; name: string }>(`SELECT "id", "name" FROM "Department" WHERE "id" = $1`, [nextDeptId]);
       if (!dept) throw new ForbiddenException('Choose an existing department');
+      nextDeptName = dept.name;
+    } else if (data.departmentId !== undefined) {
+      nextDeptName = null;
     }
     if (data.sectionId !== undefined && nextSectionId) {
-      const sec = await this.db.queryOne<{ id: string; departmentId: string }>(
-        `SELECT s."id", b."departmentId" FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1`,
+      const sec = await this.db.queryOne<{ id: string; departmentId: string; branchName: string; semester: string; name: string }>(
+        `SELECT s."id", b."departmentId", b."name" AS "branchName", s."semester", s."name"
+         FROM "AcademicSection" s JOIN "Branch" b ON b."id" = s."branchId" WHERE s."id" = $1`,
         [nextSectionId]
       );
       if (!sec) throw new ForbiddenException('Choose an existing section');
       if (nextDeptId && sec.departmentId !== nextDeptId) {
         throw new ForbiddenException('Selected section belongs to a different department');
       }
+      nextSectionLabel = `${sec.branchName} · ${sec.semester} · ${sec.name}`;
+    } else if (data.sectionId !== undefined) {
+      nextSectionLabel = null;
     }
 
     const passwordHash = data.password ? await hash(data.password) : null;
@@ -2801,8 +2811,9 @@ export class OperationsController {
         }
         invalidateSessionCache({ userId: cleanId });
       }
+      const changedKeys = Object.keys(data).filter(k => k !== 'sendUpdateEmail');
       const auditAction =
-        Object.keys(data).length === 1 && data.active !== undefined
+        changedKeys.length === 1 && data.active !== undefined
           ? (data.active ? 'ACTIVATE_ACCOUNT' : 'DEACTIVATE_ACCOUNT')
           : 'UPDATE_USER';
       await tx.execute(
@@ -2812,42 +2823,60 @@ export class OperationsController {
       return user;
     });
 
-    if (updated && this.mailer.isConfigured()) {
+    let emailSent = false;
+    let emailError: string | undefined;
+    if (updated && data.sendUpdateEmail !== false) {
       const changes: Array<{ label: string; value: string }> = [];
       if (data.name !== undefined && nextName !== existing.name) changes.push({ label: 'Full Name', value: nextName });
       if (data.email !== undefined && nextEmail !== existing.email) changes.push({ label: 'Email ID', value: nextEmail });
       if (nextPinInfo !== undefined && nextPin !== existing.pin) changes.push({ label: 'Student PIN', value: nextPin || 'Removed' });
       if (data.employeeId !== undefined && nextEmployeeId !== existing.employeeId) changes.push({ label: 'Employee ID', value: nextEmployeeId || 'Removed' });
       if (data.mobile !== undefined && nextMobile !== existing.mobile) changes.push({ label: 'Mobile Number', value: nextMobile || 'Removed' });
-      if (data.roles !== undefined) changes.push({ label: 'Role(s)', value: nextRoles.map(formatRoleLabel).join(', ') });
+      if (data.departmentId !== undefined && nextDeptId !== existing.departmentId) {
+        changes.push({ label: 'Department', value: nextDeptName || 'Unassigned' });
+      }
+      if (data.sectionId !== undefined && nextSectionId !== existing.sectionId) {
+        changes.push({ label: 'Section', value: nextSectionLabel || 'Unassigned' });
+      }
+      const prevRolesKey = [...existing.roles].sort().join(',');
+      const nextRolesKey = [...nextRoles].sort().join(',');
+      if (data.roles !== undefined && nextRolesKey !== prevRolesKey) {
+        changes.push({ label: 'Role(s)', value: nextRoles.map(formatRoleLabel).join(', ') });
+      }
       if (data.active !== undefined && data.active !== existing.active) changes.push({ label: 'Account Status', value: data.active ? 'Active' : 'Deactivated' });
       if (data.password) changes.push({ label: 'New Password', value: data.password });
 
       if (changes.length) {
-        const websiteUrl = defaultWebsiteUrl();
-        void this.mailer.sendAccountUpdatedEmail({
-          to: updated.email,
-          name: updated.name,
-          heading: 'Account Information Updated',
-          summary: 'Your NEXUS LMS account details have been updated by Administration. Here is a summary of your updated information:',
-          changes,
-          websiteUrl
-        }).catch(() => undefined);
-
-        if (data.email !== undefined && existing.email && existing.email.toLowerCase() !== updated.email.toLowerCase()) {
-          void this.mailer.sendAccountUpdatedEmail({
-            to: existing.email,
+        if (!this.mailer.isConfigured()) {
+          emailError = 'SMTP server is not configured';
+        } else {
+          const websiteUrl = defaultWebsiteUrl();
+          const mailResult = await this.mailer.sendAccountUpdatedEmail({
+            to: updated.email,
             name: updated.name,
-            heading: 'Email Address Changed',
-            summary: `Your NEXUS LMS login email was changed to ${updated.email} by Administration.`,
-            changes: [{ label: 'New Email ID', value: updated.email }],
+            heading: 'Account Information Updated',
+            summary: 'Your NEXUS LMS account details have been updated by Administration. Here is a summary of your updated information:',
+            changes,
             websiteUrl
-          }).catch(() => undefined);
+          });
+          emailSent = mailResult.sent;
+          emailError = mailResult.error;
+
+          if (data.email !== undefined && existing.email && existing.email.toLowerCase() !== updated.email.toLowerCase()) {
+            await this.mailer.sendAccountUpdatedEmail({
+              to: existing.email,
+              name: updated.name,
+              heading: 'Email Address Changed',
+              summary: `Your NEXUS LMS login email was changed to ${updated.email} by Administration.`,
+              changes: [{ label: 'New Email ID', value: updated.email }],
+              websiteUrl
+            }).catch(() => undefined);
+          }
         }
       }
     }
 
-    return updated;
+    return updated ? { ...updated, emailSent, emailError } : null;
   }
 
   @UseGuards(AuthGuard)

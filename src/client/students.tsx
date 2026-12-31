@@ -638,6 +638,8 @@ export function Students({ administrator }: { administrator: boolean }) {
   const [search, setSearch] = useState('');
   const [editingStudent, setEditingStudent] = useState<StudentRow | null>(null);
   const [editDeptId, setEditDeptId] = useState('');
+  const [editSendEmail, setEditSendEmail] = useState(true);
+  const [editStatusMsg, setEditStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const students = useQuery({
     queryKey: ['students'],
@@ -992,6 +994,11 @@ export function Students({ administrator }: { administrator: boolean }) {
           </div>
 
           <ErrorMessage error={students.error} />
+          {editStatusMsg && (
+            <div className={editStatusMsg.ok ? 'banner success' : 'banner warning'} role="status">
+              <small>{editStatusMsg.text}</small>
+            </div>
+          )}
           {students.isPending && <Loading />}
 
           {administrator && editingStudent && (
@@ -1011,15 +1018,24 @@ export function Students({ administrator }: { administrator: boolean }) {
                 text="Save student changes"
                 submit={async form => {
                   const pw = String(form.get('password') ?? '').trim();
-                  await api('/admin/users/' + editingStudent.id, 'PATCH', {
+                  const nextEmail = String(form.get('email') ?? '').trim();
+                  const res = await api<{ emailSent?: boolean; emailError?: string }>('/admin/users/' + editingStudent.id, 'PATCH', {
                     name: String(form.get('name') ?? '').trim(),
-                    email: String(form.get('email') ?? '').trim(),
+                    email: nextEmail,
                     pin: String(form.get('pin') ?? '').trim() || null,
                     mobile: String(form.get('mobile') ?? '').trim() || null,
                     departmentId: String(form.get('departmentId') ?? '').trim() || null,
                     sectionId: String(form.get('sectionId') ?? '').trim() || null,
+                    sendUpdateEmail: editSendEmail,
                     ...(pw ? { password: pw } : {})
                   });
+                  setEditStatusMsg(
+                    editSendEmail
+                      ? res.emailSent
+                        ? { ok: true, text: `Student updated and notification email sent to ${nextEmail}.` }
+                        : { ok: false, text: res.emailError ? `Student updated, but email failed: ${res.emailError}` : 'Student updated (no changed fields required an email).' }
+                      : { ok: true, text: `Student updated for ${nextEmail}.` }
+                  );
                   setEditingStudent(null);
                   await students.refetch();
                 }}
@@ -1063,6 +1079,10 @@ export function Students({ administrator }: { administrator: boolean }) {
                   </label>
                   <Field name="password" title="Reset password (leave blank to keep)" type="password" required={false} />
                 </div>
+                <label className="inline" style={{ gap: 8, fontSize: 13 }}>
+                  <input type="checkbox" checked={editSendEmail} onChange={e => setEditSendEmail(e.target.checked)} />
+                  <span>Send updated account details email to student</span>
+                </label>
               </Form>
             </div>
           )}

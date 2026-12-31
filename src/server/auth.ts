@@ -444,9 +444,9 @@ export class AuthController {
   async profile(@Req() req: AuthRequest, @Body() body: unknown) {
     const actor = userFrom(req);
     const check = await this.db.queryOne<{
-      id: string; password: string; roles: Role[] | string; mobile: string | null; employeeId: string | null; pin: string | null;
+      id: string; email: string; password: string; roles: Role[] | string; mobile: string | null; employeeId: string | null; pin: string | null;
     }>(
-      `SELECT "id", "password", "roles"::text[] AS "roles", "mobile", "employeeId", "pin" FROM "User" WHERE "id" = $1`,
+      `SELECT "id", "email", "password", "roles"::text[] AS "roles", "mobile", "employeeId", "pin" FROM "User" WHERE "id" = $1`,
       [actor.id]
     );
     if (!check) throw new UnauthorizedException();
@@ -492,6 +492,16 @@ export class AuthController {
         changes,
         websiteUrl: defaultWebsiteUrl()
       }).catch(() => undefined);
+      if (check.email && check.email.toLowerCase() !== updated.email.toLowerCase()) {
+        void this.mailer.sendAccountUpdatedEmail({
+          to: check.email,
+          name: updated.name,
+          heading: 'Email Address Changed',
+          summary: `Your NEXUS LMS login email was changed to ${updated.email}.`,
+          changes: [{ label: 'New Email ID', value: updated.email }],
+          websiteUrl: defaultWebsiteUrl()
+        }).catch(() => undefined);
+      }
     }
     return updated ? { ...updated, roles: parseRoles(updated.roles) } : null;
   }

@@ -493,10 +493,11 @@ function ManagedUserEditor({
   availableRoles: readonly string[];
   isSelf: boolean;
   onClose: () => void;
-  onSaved: () => Promise<unknown>;
+  onSaved: (msg?: { ok: boolean; text: string }) => Promise<unknown>;
 }) {
   const [selectedRoles, setSelectedRoles] = useState<string[]>(target.roles);
   const [deptId, setDeptId] = useState<string>(target.departmentId ?? '');
+  const [sendUpdateEmail, setSendUpdateEmail] = useState(true);
   const sections = useMemo(
     () =>
       departments
@@ -530,19 +531,26 @@ function ManagedUserEditor({
         text="Save user changes"
         submit={async form => {
           const password = String(form.get('password') ?? '').trim();
-          await api('/admin/users/' + target.id, 'PATCH', {
+          const nextEmail = String(form.get('email') ?? '').trim();
+          const res = await api<{ emailSent?: boolean; emailError?: string }>('/admin/users/' + target.id, 'PATCH', {
             name: String(form.get('name') ?? '').trim(),
-            email: String(form.get('email') ?? '').trim(),
+            email: nextEmail,
             pin: String(form.get('pin') ?? '').trim() || null,
             employeeId: String(form.get('employeeId') ?? '').trim() || null,
             mobile: String(form.get('mobile') ?? '').trim() || null,
             departmentId: String(form.get('departmentId') ?? '').trim() || null,
             sectionId: String(form.get('sectionId') ?? '').trim() || null,
             roles: selectedRoles,
+            sendUpdateEmail,
             ...(isSelf ? {} : { active: form.get('active') === 'true' }),
             ...(password ? { password } : {})
           });
-          await onSaved();
+          const msg = sendUpdateEmail
+            ? res.emailSent
+              ? { ok: true, text: `Account updated and notification email sent to ${nextEmail}.` }
+              : { ok: false, text: res.emailError ? `Account updated, but email failed: ${res.emailError}` : 'Account updated (no changed fields required an email).' }
+            : { ok: true, text: `Account updated for ${nextEmail}.` };
+          await onSaved(msg);
           onClose();
         }}
       >
@@ -587,6 +595,10 @@ function ManagedUserEditor({
           </div>
         </div>
         <Field name="password" title="Reset password (min 8 chars, leave blank to keep)" type="password" required={false} />
+        <label className="inline" style={{ gap: 8, fontSize: 13 }}>
+          <input type="checkbox" checked={sendUpdateEmail} onChange={e => setSendUpdateEmail(e.target.checked)} />
+          <span>Send updated account details email to user</span>
+        </label>
       </Form>
     </div>
   );
@@ -1263,8 +1275,14 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                   availableRoles={creatableRoles}
                   isSelf={editingUser.id === userId}
                   onClose={() => setEditingUser(null)}
-                  onSaved={refreshUsers}
+                  onSaved={async msg => {
+                    if (msg) setCredShareMsg(msg);
+                    await refreshUsers();
+                  }}
                 />
+              )}
+              {credShareMsg && (
+                <small className={credShareMsg.ok ? 'success' : 'error'}>{credShareMsg.text}</small>
               )}
               <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
                 <input
@@ -1459,8 +1477,14 @@ export function Administration({ userId, role = 'ADMIN' }: { userId: string; rol
                   availableRoles={creatableRoles}
                   isSelf={editingUser.id === userId}
                   onClose={() => setEditingUser(null)}
-                  onSaved={refreshUsers}
+                  onSaved={async msg => {
+                    if (msg) setCredShareMsg(msg);
+                    await refreshUsers();
+                  }}
                 />
+              )}
+              {credShareMsg && (
+                <small className={credShareMsg.ok ? 'success' : 'error'}>{credShareMsg.text}</small>
               )}
               <div className="toolbar" style={{ margin: 0, flexWrap: 'wrap' }}>
                 <input
